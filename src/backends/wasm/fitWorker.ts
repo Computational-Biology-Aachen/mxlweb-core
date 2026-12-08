@@ -43,13 +43,17 @@ import {
 } from "./fitExperiments.js";
 import {
   compileModel,
+  isWasmTrap,
   loadRadau,
+  RuntimeSlot,
   type EmscriptenModule,
 } from "./wasmLoader.js";
 export {}; // make it a module
 
 let basePath = "";
-let radauPromise: Promise<EmscriptenModule> | null = null;
+// Created on __INIT__; rebuilt after a trap (RuntimeSlot), which also ends the
+// fit session, see the catch in onmessage.
+let radau: RuntimeSlot<EmscriptenModule> | null = null;
 
 // Every outgoing message carries an explicit `type` — fitStore.ts (mxlweb)
 // dispatches on it rather than guessing from field presence. A previous
@@ -687,7 +691,8 @@ function handleFitFree(req: FitFreeRequest, mod: EmscriptenModule) {
 onmessage = async function (event: MessageEvent) {
   if (event.data.type === "__INIT__") {
     basePath = event.data.basePath || "";
-    radauPromise = loadRadau(basePath);
+    radau = new RuntimeSlot(() => loadRadau(basePath));
+    void radau.get();
     return;
   }
 
@@ -716,30 +721,38 @@ onmessage = async function (event: MessageEvent) {
     }
   }
 
-  const mod = await radauPromise;
-  if (!mod) {
+  if (!radau) {
     reportFatal(
       "RADAU5 WASM module not loaded — static/wasm/radau5.js and radau5.wasm must be present (run npm run build:wasm). Check the browser console for fetch errors.",
     );
     return;
   }
-  registerProgressFn(mod);
 
   try {
-    switch (event.data.type) {
-      case "FIT_INIT":
-        await handleFitInit(event.data as FitInitRequest, mod);
-        break;
-      case "FIT_CHUNK":
-        handleFitChunk(event.data as FitChunkRequest, mod);
-        break;
-      case "FIT_FREE":
-        handleFitFree(event.data as FitFreeRequest, mod);
-        break;
-      default:
-        break;
-    }
+    await radau.run(async (mod) => {
+      registerProgressFn(mod);
+      switch (event.data.type) {
+        case "FIT_INIT":
+          await handleFitInit(event.data as FitInitRequest, mod);
+          break;
+        case "FIT_CHUNK":
+          handleFitChunk(event.data as FitChunkRequest, mod);
+          break;
+        case "FIT_FREE":
+          handleFitFree(event.data as FitFreeRequest, mod);
+          break;
+        default:
+          break;
+      }
+    });
   } catch (e) {
+    if (isWasmTrap(e)) {
+      // radau.run dropped the instance; its session, table slots and progress
+      // callback went with it, so the next FIT_INIT starts from scratch.
+      session = null;
+      progressFnIdx = null;
+      currentChunkRequestId = null;
+    }
     reportFatal(e instanceof Error ? e.message : String(e));
   }
 };

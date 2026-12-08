@@ -278,6 +278,48 @@ export function loadCvode(base: string): Promise<CvodeModule> {
   return loadRuntime(base, "cvode");
 }
 
+/** Whether `e` is a WebAssembly trap (unreachable, out-of-bounds access, ...,
+ * and Emscripten's `abort()`, which throws the same type). */
+export function isWasmTrap(e: unknown): e is WebAssembly.RuntimeError {
+  return e instanceof WebAssembly.RuntimeError;
+}
+
+/**
+ * A lazily instantiated runtime that is rebuilt after a trap. A trap aborts the
+ * C code mid-call, so its globals (fit sessions, static buffers, the output
+ * slot) may be half updated: the instance is dropped and the next call
+ * instantiates a fresh one (MxlPy's rule for its wasm solver, since #278).
+ * Pointers, table indices and sessions of the old instance are gone with it.
+ */
+export class RuntimeSlot<T> {
+  private promise: Promise<T> | null = null;
+
+  constructor(private readonly load: () => Promise<T>) {}
+
+  /** The current instance, instantiating one on first use or after `drop`. */
+  get(): Promise<T> {
+    return (this.promise ??= this.load());
+  }
+
+  /** Forget the instance (or a failed load): the next `get` loads a new one. */
+  drop(): void {
+    this.promise = null;
+  }
+
+  /** Runs `fn` on the instance; a trap drops it, then is rethrown. */
+  async run<R>(fn: (mod: T) => R | Promise<R>): Promise<R> {
+    const promise = this.get();
+    const mod = await promise;
+    try {
+      return await fn(mod);
+    } catch (e) {
+      // Only drop the instance that trapped, not one a later call already rebuilt
+      if (isWasmTrap(e) && this.promise === promise) this.promise = null;
+      throw e;
+    }
+  }
+}
+
 // ------------------------------------------------------------
 // WAT text → WASM binary, via the vendored `wat-compiler` CJS bundle
 // (static/wasm/wat-compiler.js).

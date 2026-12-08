@@ -27,14 +27,16 @@ import {
   compileModel,
   loadCvode,
   loadRadau,
+  RuntimeSlot,
   type SimulationModule,
 } from "./wasmLoader.js";
 import { runtimeFor, simulate } from "./simulate.js";
 export {}; // make it a module
 
 let basePath = "";
-let radauPromise: Promise<SimulationModule> | null = null;
-let cvodePromise: Promise<SimulationModule> | null = null;
+// Rebuilt after a trap (RuntimeSlot), so a trapped solve can't poison the next
+const radau = new RuntimeSlot<SimulationModule>(() => loadRadau(basePath));
+const cvode = new RuntimeSlot<SimulationModule>(() => loadCvode(basePath));
 
 function postError(requestId: string, err: SimulationError) {
   postMessage({ time: [], values: [], requestId, err } as SimulationResult);
@@ -43,18 +45,19 @@ function postError(requestId: string, err: SimulationError) {
 onmessage = async function (event: MessageEvent) {
   if (event.data.type === "__INIT__") {
     basePath = event.data.basePath || "";
-    radauPromise = loadRadau(basePath);
+    radau.drop();
+    void radau.get();
     return;
   }
 
   const req = event.data as SimulationRequest;
   const { requestId } = req;
   const runtime = runtimeFor(req.method);
+  const slot = runtime === "cvode" ? cvode : radau;
 
   let mod: SimulationModule | null;
   try {
-    if (runtime === "cvode") cvodePromise ??= loadCvode(basePath);
-    mod = await (runtime === "cvode" ? cvodePromise : radauPromise);
+    mod = await slot.get();
   } catch (e) {
     console.error(e);
     mod = null;
@@ -67,13 +70,13 @@ onmessage = async function (event: MessageEvent) {
         "Check the browser console for fetch errors",
       ],
     });
-    if (runtime === "cvode") cvodePromise = null; // retry on the next request
+    if (runtime === "cvode") cvode.drop(); // retry on the next request
     return;
   }
 
   try {
-    const result = await simulate(mod, req, (wat) =>
-      compileModel(wat, mod, basePath),
+    const result = await slot.run((m) =>
+      simulate(m, req, (wat) => compileModel(wat, m, basePath)),
     );
     const message: SimulationResult = { ...result, requestId };
     postMessage(message);
