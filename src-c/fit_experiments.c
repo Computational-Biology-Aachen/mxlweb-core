@@ -359,6 +359,7 @@ typedef struct {
   double *fvec;
   double *model_out;
   double *derived_out;
+  int n_penalised;
 } ResidualCtx;
 
 static void residual_point(void *vctx, int e, int seg, int j, double t, const double *y,
@@ -378,13 +379,19 @@ static void residual_point(void *vctx, int e, int seg, int j, double t, const do
     c->fvec[idx] = isnan(data_v)        ? 0.0
                    : !isfinite(model_v) ? EXP_PENALTY
                                         : (model_v - data_v) / P->target_scale[k];
+    if (!isnan(data_v) && !isfinite(model_v)) c->n_penalised++;
     if (c->model_out) c->model_out[idx] = model_v;
   }
 }
 
 int exp_residuals(const ExpProblem *P, ModelFn fn, const double *pars_trial, double *fvec,
                   double *model_out) {
-  ResidualCtx c = {P, fvec, model_out, NULL};
+  return exp_residuals_counted(P, fn, pars_trial, fvec, model_out, NULL);
+}
+
+int exp_residuals_counted(const ExpProblem *P, ModelFn fn, const double *pars_trial, double *fvec,
+                          double *model_out, int *n_penalised) {
+  ResidualCtx c = {P, fvec, model_out, NULL, 0};
   double *y = (double *)malloc((size_t)P->n_y * sizeof(double));
   if (P->n_derived > 0) c.derived_out = (double *)malloc((size_t)P->n_derived * sizeof(double));
   if (!y || (P->n_derived > 0 && !c.derived_out)) {
@@ -407,6 +414,7 @@ int exp_residuals(const ExpProblem *P, ModelFn fn, const double *pars_trial, dou
         for (int j = 0; j < P->exp_n_points[e]; j++) {
           size_t idx = exp_index(P, e, k, j);
           fvec[idx] = isnan(P->data_y[idx]) ? 0.0 : EXP_PENALTY;
+          if (!isnan(P->data_y[idx])) c.n_penalised++;
           if (model_out) model_out[idx] = NAN;
         }
       }
@@ -414,5 +422,6 @@ int exp_residuals(const ExpProblem *P, ModelFn fn, const double *pars_trial, dou
   }
   free(y);
   free(c.derived_out);
+  if (n_penalised) *n_penalised = c.n_penalised;
   return rc;
 }

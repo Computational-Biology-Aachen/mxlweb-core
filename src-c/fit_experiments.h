@@ -167,4 +167,9 @@ int exp_walk(const ExpProblem *P, int e, ModelFn fn, int n, double *y,
 int exp_residuals(const ExpProblem *P, ModelFn fn, const double *pars_trial, double *fvec,
                   double *model_out);
 
+/* exp_residuals, also counting the EXP_PENALTY entries (failed experiments and non-finite model
+ * values, NaN data excluded) into *n_penalised if non-NULL. */
+int exp_residuals_counted(const ExpProblem *P, ModelFn fn, const double *pars_trial, double *fvec,
+                          double *model_out, int *n_penalised);
+
 #endif

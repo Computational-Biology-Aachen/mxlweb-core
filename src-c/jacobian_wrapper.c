@@ -48,6 +48,14 @@
  *   - Derived targets use `g_derived_grad_fn` (fit_experiments.h): their
  *     Jacobian row is ∂d/∂y · s + ∂d/∂θ.
  *
+ *   - Priors (jacobian_set_priors) are extra residual rows after the data
+ *     rows, one per prior: r = mult * f(T(theta)), f zero inside [lo, hi]
+ *     and (u - bound) / scale outside, so a Normal prior is lo = hi = loc
+ *     and a hard box is scale = 0. A trial point where a row is infeasible
+ *     (outside a hard box, theta <= 0 under a logarithm, non-finite) gets
+ *     the whole residual vector set to one large value, which lmder always
+ *     rejects, so its trust region shrinks back (see prior_rows).
+ *
  *   - lmder's own MINPACK `info` codes (0-8) mean exactly what lmdif's do
  *     (same underlying convergence tests) — fitWorker.ts's existing
  *     `infoToReason` mapping for the "lm" backend applies unchanged, no new
@@ -80,6 +88,98 @@ void jacobian_set_progress_fn(intptr_t table_idx) {
   g_progress_fn = (ProgressFn)(intptr_t)table_idx;
 }
 
+/* Polled after every evaluation inside jacobian_fcn (the iflag==1 residuals
+ * and the iflag==2 Jacobian, where report_jacobian_progress runs): non-zero
+ * stops the fit with FIT_CANCELLED, leaving the parameters at lmder's last
+ * accepted point. A separate hook, not a return value of ProgressFn: callers
+ * already register void progress functions, and calling one through an int
+ * function type traps in wasm (call_indirect checks the signature).
+ * Registered once, globally; 0 (NULL) never cancels. */
+typedef int (*CancelFn)(void);
+static CancelFn g_cancel_fn = NULL;
+void jacobian_set_cancel_fn(intptr_t table_idx) {
+  g_cancel_fn = (CancelFn)(intptr_t)table_idx;
+}
+
+/* ------------------------------------------------------------------ */
+/* Priors: extra residual rows after the data rows.                    */
+/* ------------------------------------------------------------------ */
+
+/* The transform T of a prior row: u = T(theta). */
+#define PRIOR_ID 0
+#define PRIOR_LN 1
+#define PRIOR_LOG10 2
+
+typedef struct {
+  int n;
+  int *col;       /* index into theta (0 .. n_theta-1) */
+  int *transform; /* PRIOR_ID / PRIOR_LN / PRIOR_LOG10 */
+  double *lo, *hi, *scale, *mult;
+} PriorTable;
+
+static void prior_table_free(PriorTable *t) {
+  free(t->col);
+  free(t->transform);
+  free(t->lo);
+  free(t->hi);
+  free(t->scale);
+  free(t->mult);
+  memset(t, 0, sizeof *t);
+}
+
+/* Set by jacobian_set_priors, taken over (and cleared) by the next
+ * jacobian_init, so a later fit without the setter has no priors. */
+static PriorTable g_pending_priors = {0};
+
+/*
+ * jacobian_set_priors — the prior rows of the next jacobian_init (copied).
+ * Row i is r_i = mult[i] * f(T(theta[col[i]])), with T given by transform[i]
+ * (0 identity, 1 ln, 2 log10) and
+ *   f(u) = (u - hi) / scale above hi, (u - lo) / scale below lo, 0 between
+ * (bounds inclusive). scale = 0 makes [lo, hi] a hard box: a trial point
+ * outside it is infeasible. lo = hi = loc gives a Normal prior. n = 0 clears
+ * the table. The table is checked by jacobian_init (-8). Returns 0, or -1 on
+ * allocation failure (the table is cleared then).
+ */
+int jacobian_set_priors(int n, int *col, int *transform, double *lo, double *hi, double *scale,
+                        double *mult) {
+  prior_table_free(&g_pending_priors);
+  if (n <= 0) return 0;
+  PriorTable *t = &g_pending_priors;
+  const size_t ni = (size_t)n * sizeof(int), nd = (size_t)n * sizeof(double);
+  t->col = (int *)malloc(ni);
+  t->transform = (int *)malloc(ni);
+  t->lo = (double *)malloc(nd);
+  t->hi = (double *)malloc(nd);
+  t->scale = (double *)malloc(nd);
+  t->mult = (double *)malloc(nd);
+  if (!t->col || !t->transform || !t->lo || !t->hi || !t->scale || !t->mult) {
+    prior_table_free(t);
+    return -1;
+  }
+  memcpy(t->col, col, ni);
+  memcpy(t->transform, transform, ni);
+  memcpy(t->lo, lo, nd);
+  memcpy(t->hi, hi, nd);
+  memcpy(t->scale, scale, nd);
+  memcpy(t->mult, mult, nd);
+  t->n = n;
+  return 0;
+}
+
+/* 0 if the table is valid for n_theta fit parameters. */
+static int prior_table_check(const PriorTable *t, int n_theta) {
+  for (int i = 0; i < t->n; i++) {
+    if (t->col[i] < 0 || t->col[i] >= n_theta) return -1;
+    if (t->transform[i] < PRIOR_ID || t->transform[i] > PRIOR_LOG10) return -1;
+    /* NaN fails every comparison; lo = -inf or hi = +inf means one-sided */
+    if (!(t->lo[i] <= t->hi[i]) || isnan(t->lo[i]) || isnan(t->hi[i])) return -1;
+    if (!isfinite(t->scale[i]) || t->scale[i] < 0.0) return -1;
+    if (!isfinite(t->mult[i]) || t->mult[i] < 0.0) return -1;
+  }
+  return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Fit session state — persists across jacobian_chunk() calls.        */
 /* ------------------------------------------------------------------ */
@@ -89,6 +189,9 @@ void jacobian_set_progress_fn(intptr_t table_idx) {
  * it as an early-abort iflag, distinct from -1's genuine allocation
  * failure). */
 #define FIT_TARGET_REACHED (-2)
+/* The registered cancel function asked to stop (g_cancel_fn). Negative for the
+ * same reason: lmder aborts on a negative iflag and returns it as info. */
+#define FIT_CANCELLED (-3)
 
 typedef struct {
   ExpProblem P; /* y0, targets, experiments, solver settings */
@@ -112,6 +215,14 @@ typedef struct {
    * fit_wrapper.c's identical fields for the full rationale. */
   int progress_interval;
   int chunk_nfev;
+
+  PriorTable priors; /* rows after the data rows, see jacobian_set_priors */
+  /* The value of every residual at an infeasible trial point: at least 1e3
+   * times the largest residual of any finite evaluation, the penalty rows of
+   * failed solves left out (so lmder's actred test always rejects it), 1e5 at
+   * least. Grows only, so
+   * it stays above the residuals of the accepted point across chunks. */
+  double infeasible_value;
 } JacobianSession;
 
 static JacobianSession *g_jac = NULL;
@@ -123,7 +234,77 @@ static void jacobian_session_free(JacobianSession *s) {
   free(s->theta_idx);
   free(s->log_flags);
   free(s->x);
+  prior_table_free(&s->priors);
   free(s);
+}
+
+/* All residuals: the data rows, then one row per prior. */
+static int session_m(const JacobianSession *s) { return exp_m(&s->P) + s->priors.n; }
+
+/* One prior row at x: r and dr = d r / d x[col], x being ln theta for a
+ * log-fitted column. For such a column T is applied to x directly (ln theta
+ * = x, log10 theta = x / ln 10), never through exp(x): LM steps in x are
+ * unbounded, and exp(x) under- or overflowing must not turn into ln 0 or
+ * inf * 0. Returns 1, or 0 if the row is infeasible at x: outside a hard
+ * box, theta <= 0 under a logarithm, or anything non-finite. At a kink (u ==
+ * lo or u == hi with lo < hi) the slope is the one inside, 0; with lo == hi
+ * (a Normal prior) f is linear and has no kink. */
+static int prior_row(const JacobianSession *s, int i, const double *x, double *r, double *dr) {
+  static const double LN10 = 2.302585092994045684;
+  const PriorTable *t = &s->priors;
+  const int col = t->col[i], tr = t->transform[i];
+  const double xc = x[col];
+  double u, du;
+  if (s->log_flags[col]) {
+    if (tr == PRIOR_LN) {
+      u = xc;
+      du = 1.0;
+    } else if (tr == PRIOR_LOG10) {
+      u = xc / LN10;
+      du = 1.0 / LN10;
+    } else {
+      u = exp(xc);
+      du = u;
+    }
+  } else if (tr == PRIOR_ID) {
+    u = xc;
+    du = 1.0;
+  } else {
+    if (!(xc > 0.0)) return 0;
+    u = tr == PRIOR_LN ? log(xc) : log10(xc);
+    du = tr == PRIOR_LN ? 1.0 / xc : 1.0 / (xc * LN10);
+  }
+  if (!isfinite(u) || !isfinite(du)) return 0;
+  const double lo = t->lo[i], hi = t->hi[i], sc = t->scale[i], mult = t->mult[i];
+  double f, fp;
+  if (u > hi || u < lo) {
+    if (sc == 0.0) return 0; /* outside a hard box */
+    f = (u - (u > hi ? hi : lo)) / sc;
+    fp = 1.0 / sc;
+  } else {
+    f = 0.0;
+    fp = (lo == hi && sc > 0.0) ? 1.0 / sc : 0.0;
+  }
+  *r = mult * f;
+  *dr = mult * fp * du;
+  return isfinite(*r) && isfinite(*dr);
+}
+
+/* Writes the prior rows at x into fvec[m_data + i] (if fvec) and their
+ * Jacobian entries into fjac (if fjac; column-major, ldfjac rows, the data
+ * rows untouched). Returns 1, or 0 if any row is infeasible at x (then what
+ * was written is meaningless). Residuals and Jacobian come from the same
+ * evaluation, so both iflags agree on feasibility. */
+static int prior_rows(const JacobianSession *s, const double *x, double *fvec, double *fjac,
+                      int ldfjac) {
+  const int m_data = exp_m(&s->P);
+  for (int i = 0; i < s->priors.n; i++) {
+    double r, dr;
+    if (!prior_row(s, i, x, &r, &dr)) return 0;
+    if (fvec) fvec[m_data + i] = r;
+    if (fjac) fjac[(size_t)(m_data + i) + (size_t)s->priors.col[i] * (size_t)ldfjac] = dr;
+  }
+  return 1;
 }
 
 void jacobian_free(void) {
@@ -188,10 +369,11 @@ static void jacobian_point(void *vctx, int e, int seg, int j, double t, const do
   }
 }
 
-/* Fills fjac (m x n_theta, column-major) at pars_full. Returns 0, or -1 on
+/* Fills fjac (session_m x n_theta, column-major: the data rows, then the
+ * prior rows) at x / pars_full, the point being feasible. Returns 0, or -1 on
  * allocation failure. */
-static int compute_jacobian(const JacobianSession *s, const double *pars_full, double *fjac,
-                            int ldfjac) {
+static int compute_jacobian(const JacobianSession *s, const double *x, const double *pars_full,
+                            double *fjac, int ldfjac) {
   const ExpProblem *P = &s->P;
   const int n_aug = P->n_y * (1 + s->n_theta);
   memset(fjac, 0, (size_t)ldfjac * (size_t)s->n_theta * sizeof(double));
@@ -231,6 +413,9 @@ static int compute_jacobian(const JacobianSession *s, const double *pars_full, d
   }
   free(y_aug);
   free(c.grad_out);
+  /* After the memset and the experiments' rows, which never touch the prior
+   * rows (exp_index counts data rows only). */
+  if (rc == 0) prior_rows(s, x, NULL, fjac, ldfjac);
   return rc;
 }
 
@@ -259,17 +444,51 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
   JacobianSession *s = g_jac;
   s->chunk_nfev++;
 
+  /* Infeasible trial point (a prior row, see prior_row): the whole residual
+   * vector becomes infeasible_value and the Jacobian zero, like the scipy
+   * path does for a non-finite residual. Since infeasible_value >= 1e3 times
+   * every residual of the accepted point, lmder's actred is -1 and it
+   * shrinks its trust region. Checked before the ODE walk, so it costs no
+   * simulation; it is still an evaluation (progress, cancel poll). */
+  if (!prior_rows(s, x, iflag == 1 ? fvec : NULL, NULL, ldfjac)) {
+    if (iflag == 1) {
+      for (int k = 0; k < m; k++) fvec[k] = s->infeasible_value;
+    } else {
+      memset(fjac, 0, (size_t)ldfjac * (size_t)s->n_theta * sizeof(double));
+    }
+    report_jacobian_progress(s, m, fvec);
+    if (g_cancel_fn && g_cancel_fn()) return FIT_CANCELLED;
+    return 1;
+  }
+
   double *pars_full = (double *)malloc((size_t)(s->n_pars > 0 ? s->n_pars : 1) * sizeof(double));
   if (!pars_full) return -1;
   build_pars_full(s, x, pars_full);
 
   if (iflag == 1) {
-    if (exp_residuals(&s->P, g_plain_fn, pars_full, fvec, NULL) < 0) {
+    int n_penalised = 0;
+    if (exp_residuals_counted(&s->P, g_plain_fn, pars_full, fvec, NULL, &n_penalised) < 0) {
       free(pars_full);
       return -1;
     }
     free(pars_full);
+    /* From the other rows when some are penalised (a failed ODE solve): those
+     * must not inflate it, but large residuals next to them must still raise
+     * it. P >= 1e5 = 100 * EXP_PENALTY keeps it above the penalty rows. */
+    {
+      double big = 1.0;
+      int finite = 1;
+      for (int k = 0; k < m; k++) {
+        if (!isfinite(fvec[k])) finite = 0;
+        else if (n_penalised > 0 && fabs(fvec[k]) == EXP_PENALTY) continue;
+        else if (fabs(fvec[k]) > big) big = fabs(fvec[k]);
+      }
+      if (finite && 1e3 * big > s->infeasible_value) s->infeasible_value = 1e3 * big;
+    }
     report_jacobian_progress(s, m, fvec);
+    /* lmder evaluates trial points into a work array and only copies them
+     * into x on acceptance, so x stays at the last accepted point. */
+    if (g_cancel_fn && g_cancel_fn()) return FIT_CANCELLED;
 
     /* Same target-reached short-circuit as fit_wrapper.c's fit_fcn, checked
      * only on the real trial-point evaluation (iflag==1). */
@@ -287,10 +506,11 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
 
   /* iflag == 2: analytic Jacobian via one augmented (forward-sensitivity)
    * walk per experiment — see this file's own doc comment. */
-  int rc = compute_jacobian(s, pars_full, fjac, ldfjac);
+  int rc = compute_jacobian(s, x, pars_full, fjac, ldfjac);
   free(pars_full);
   if (rc < 0) return -1;
   report_jacobian_progress(s, m, fvec);
+  if (g_cancel_fn && g_cancel_fn()) return FIT_CANCELLED;
   return 1;
 }
 
@@ -310,8 +530,11 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
  * layout is inconsistent, -4 if a fitted parameter is also a
  * protocol/condition override, -5 if derived targets lack
  * set_derived_fn/set_derived_grad_fn, -6 if theta_idx has an index out of
- * range or a repeated one, -7 if there are fewer residuals than fitted
- * parameters.
+ * range or a repeated one, -7 if there are fewer residuals (data rows plus
+ * prior rows) than fitted parameters, -8 if the prior table of
+ * jacobian_set_priors is invalid. -2 also covers a start outside the support
+ * of a prior (see prior_row). The pending prior table is taken over on every
+ * path, so it never carries over to a later init.
  */
 int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
                   int *theta_idx, int *log_flags, int n_targets, int *target_kind,
@@ -323,10 +546,19 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
                   int progress_interval) {
   jacobian_free();
 
-  if (n_derived > 0 && (!g_derived_fn || !g_derived_grad_fn)) return -5;
-
   JacobianSession *s = (JacobianSession *)calloc(1, sizeof(JacobianSession));
-  if (!s) return -1;
+  if (!s) {
+    prior_table_free(&g_pending_priors);
+    return -1;
+  }
+  s->priors = g_pending_priors;
+  memset(&g_pending_priors, 0, sizeof g_pending_priors);
+
+  if (n_derived > 0 && (!g_derived_fn || !g_derived_grad_fn)) {
+    prior_table_free(&s->priors);
+    free(s);
+    return -5;
+  }
 
   int rc = exp_problem_init(&s->P, n_y, y0, n_pars, n_targets, target_kind, target_index,
                             target_scale, n_derived, n_ovr, ovr_idx, n_exp, exp_kind,
@@ -334,11 +566,13 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
                             n_points, data_t, data_y, solver_id, rtol, atol, ss_tol,
                             ss_t_max);
   if (rc != 0) {
+    prior_table_free(&s->priors);
     free(s);
     return rc;
   }
   rc = exp_check_fit_idx(&s->P, n_theta, theta_idx);
-  if (rc == 0 && exp_m(&s->P) < n_theta) rc = -7; /* lmder needs m >= n */
+  if (rc == 0 && prior_table_check(&s->priors, n_theta) != 0) rc = -8;
+  if (rc == 0 && session_m(s) < n_theta) rc = -7; /* lmder needs m >= n */
   if (rc != 0) {
     jacobian_session_free(s);
     return rc;
@@ -368,6 +602,7 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
   s->chunk_nfev = 0;
   s->last_info = 0;
   s->last_residual_norm = 0.0;
+  s->infeasible_value = 1e5;
 
   for (int i = 0; i < n_theta; i++) {
     double v = pars[theta_idx[i]];
@@ -381,13 +616,17 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
       s->x[i] = v;
     }
   }
+  if (!prior_rows(s, s->x, NULL, NULL, 0)) {
+    jacobian_session_free(s);
+    return -2;
+  }
 
   g_jac = s;
 
   /* Evaluate the initial residual so the caller has a real "before
    * optimization" data point, nfev=0 like fit_wrapper.c's fit_init. */
   {
-    int m = exp_m(&s->P);
+    int m = session_m(s);
     double *fvec0 = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
     if (fvec0) {
       jacobian_fcn(NULL, m, n_theta, s->x, fvec0, NULL, m, 1);
@@ -414,7 +653,9 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
  *
  * Return codes: identical meaning to fit_wrapper.c's fit_chunk (5 = budget
  * exhausted; 1-4 = converged; 0,6,7,8 = stopped without full convergence;
- * FIT_TARGET_REACHED = -2; -1 = allocation failure).
+ * FIT_TARGET_REACHED = -2; -1 = allocation failure), plus FIT_CANCELLED = -3
+ * when the registered cancel function asked to stop (jacobian_set_cancel_fn;
+ * the parameters stay at the last accepted point).
  */
 int jacobian_chunk(int maxfev) {
   JacobianSession *s = g_jac;
@@ -425,7 +666,7 @@ int jacobian_chunk(int maxfev) {
   s->chunk_nfev = 0;
 
   const int n = s->n_theta;
-  const int m = exp_m(&s->P);
+  const int m = session_m(s);
 
   /* At least one element each: malloc(0) may return NULL, which isn't a failure. */
   const size_t mm = (size_t)(m > 0 ? m : 1), nn = (size_t)(n > 0 ? n : 1);
@@ -497,6 +738,7 @@ int jacobian_chunk(int maxfev) {
     budgetLeft -= nfev;
     if (info == 5) break;
     if (info == FIT_TARGET_REACHED) break;
+    if (info == FIT_CANCELLED) break;
 
     double diff = 0.0, base = 0.0;
     for (int i = 0; i < n; i++) {
@@ -540,7 +782,8 @@ void jacobian_get_params(double *out) {
 }
 
 /* Writes the analytic Jacobian of the residual at the current estimate
- * (m x n_theta, column-major, in x's possibly-log space) into out — mainly
+ * (m x n_theta, column-major, in x's possibly-log space; m = the data rows,
+ * then the prior rows) into out — mainly
  * for tests/debugging, like adjoint_get_grad. Returns 0, or -1 without a
  * session / on allocation failure. */
 int jacobian_get_jacobian(double *out) {
@@ -549,7 +792,7 @@ int jacobian_get_jacobian(double *out) {
   double *pars_full = (double *)malloc((size_t)(s->n_pars > 0 ? s->n_pars : 1) * sizeof(double));
   if (!pars_full) return -1;
   build_pars_full(s, s->x, pars_full);
-  int rc = compute_jacobian(s, pars_full, out, exp_m(&s->P));
+  int rc = compute_jacobian(s, s->x, pars_full, out, session_m(s));
   free(pars_full);
   return rc;
 }
