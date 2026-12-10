@@ -3,8 +3,9 @@
  * (fit_wrapper.c lmdif, jacobian_wrapper.c lmder, adjoint_wrapper.c Adam):
  * a list of time courses (piecewise-constant parameter protocols) and steady
  * states (per-condition parameter overrides), all starting from y0 — see
- * docs/adrs/0009-fit-experiment-kinds.md and fit_init's doc comment for the
- * flat-array layout.
+ * fit_wrapper.c's fit_init doc comment for the flat-array layout. Every experiment is
+ * lowered onto an op tree (op_tree.h) by exp_problem_init and walked by the op-tree
+ * executor, the one walk implementation (MxlPy #296).
  */
 #ifndef FIT_EXPERIMENTS_H
 #define FIT_EXPERIMENTS_H
@@ -27,7 +28,17 @@ extern DerivedFn g_derived_grad_fn;
 /* Exported from radau5_wrapper.c. */
 extern ModelFn get_model_fn(void);
 
-enum { SOLVER_RADAU5 = 0, SOLVER_DOP853 = 1, SOLVER_DOPRI5 = 2, SOLVER_LSODA = 3 };
+/* SOLVER_CVODE_*: CVODES (cvodes_wrapper.c), BDF or Adams-Moulton. An augmented walk
+ * (n = n_y (1 + n_s)) with it integrates the sensitivities with CVODES' own corrector
+ * (run_cvode_sens), the augmented RHS as its sensitivity RHS, if plain_fn is set. */
+enum {
+  SOLVER_RADAU5 = 0,
+  SOLVER_DOP853 = 1,
+  SOLVER_DOPRI5 = 2,
+  SOLVER_LSODA = 3,
+  SOLVER_CVODE_BDF = 4,
+  SOLVER_CVODE_ADAMS = 5
+};
 
 #define TARGET_STATE 0
 #define TARGET_DERIVED 1
@@ -35,12 +46,13 @@ enum { SOLVER_RADAU5 = 0, SOLVER_DOP853 = 1, SOLVER_DOPRI5 = 2, SOLVER_LSODA = 3
 #define EXP_TIME_COURSE 0
 #define EXP_STEADY_STATE 1
 
-/* exp_walk's failure codes, besides a negative integrator IDID. */
+/* exp_walk's failure codes, besides a negative integrator IDID (and the other negative
+ * OT_* codes of op_tree.h, whose values these equal). */
 #define EXP_NOT_CONVERGED (-100)
 #define EXP_NO_MEMORY (-101)
 
-/* Failed integration / non-converged steady state: the residual every
- * observation of that experiment gets (lmdif/lmder back away from it). */
+/* adjoint_wrapper.c: the squared-residual penalty of a failed steady state in its loss.
+ * The LM drivers reject a failed evaluation as a step instead (exp_residuals' *failed). */
 #define EXP_PENALTY 1.0e3
 
 typedef struct {
@@ -77,9 +89,28 @@ typedef struct {
   double *data_y;
 
   int solver_id;
+  /* The states' RHS for SOLVER_CVODE_*'s sensitivity solves (NULL: an augmented walk
+   * integrates the augmented system as it is). Set by the caller after exp_problem_init. */
+  ModelFn plain_fn;
   double rtol, atol;
   double ss_tol;   /* steady state: ||f|| / max(||y||, 1) below this */
   double ss_t_max; /* steady state: give up past this time */
+
+  /* The fitted parameters, the directions of an augmented exp_walk (n = n_y (1 + n_fit),
+   * fn the augmented RHS; borrowed). Set by the caller after exp_problem_init. */
+  int n_fit;
+  const int *fit_idx;
+
+  /* The experiments as op trees (op_tree.h), one node each, built by exp_problem_init:
+   * experiment e's ops are ot_start[e] .. ot_start[e] + ot_count[e]; ot_seg maps an op to
+   * its global segment. */
+  int *ot_start, *ot_count;
+  int ot_n_ops;
+  int *ot_code, *ot_iarg, *ot_darg, *ot_seg;
+  int ot_n_iargs;
+  int *ot_iargs;
+  int ot_n_dargs;
+  double *ot_dargs;
 } ExpProblem;
 
 /* Copies every array. Returns 0, -1 on allocation failure, -3 if the
@@ -159,17 +190,47 @@ int exp_walk(const ExpProblem *P, int e, ModelFn fn, int n, double *y,
 
 /*
  * The residual (model - data) / scale for every observation under
- * pars_trial (0 for NaN data, EXP_PENALTY for an experiment that failed),
- * plus the raw model values (NaN when failed) into model_out if non-NULL.
- * fn is the forward model; derived targets use g_derived_fn.
- * Returns 0, or -1 on allocation failure.
+ * pars_trial (0 for NaN data and for every observation of a failed
+ * experiment), plus the raw model values (NaN for a failed walk) into
+ * model_out if non-NULL. An experiment fails if its walk fails or a model
+ * value behind a non-NaN observation isn't finite; *failed (if non-NULL)
+ * receives the first failed experiment, -1 if none. The LM drivers reject
+ * such an evaluation as a step. fn is the forward model; derived targets use
+ * g_derived_fn. Returns 0, or -1 on allocation failure.
  */
 int exp_residuals(const ExpProblem *P, ModelFn fn, const double *pars_trial, double *fvec,
-                  double *model_out);
+                  double *model_out, int *failed);
 
-/* exp_residuals, also counting the EXP_PENALTY entries (failed experiments and non-finite model
- * values, NaN data excluded) into *n_penalised if non-NULL. */
-int exp_residuals_counted(const ExpProblem *P, ModelFn fn, const double *pars_trial, double *fvec,
-                          double *model_out, int *n_penalised);
+/* ------------------------------------------------------------------ */
+/* Rejected steps (the LM drivers)                                     */
+/* ------------------------------------------------------------------ */
+/* A trial point whose evaluation fails (exp_residuals' *failed, or an infeasible prior row)
+ * is a rejected step: every residual becomes infeasible_value, which lmdif / lmder always
+ * reject (actred = -1), so they shrink the trust region and try a shorter step. After
+ * EXP_MAX_REJECTED failed evaluations in a row the driver stops with EXP_EVAL_FAILED (as
+ * pyPESTO / scipy's TRF give up on a non-finite objective). Replaces the EXP_PENALTY rows,
+ * whose plateau lmdif / lmder could converge on. Each rejection cuts the trust region at
+ * least 10x, so MINPACK's xtol test (delta <= xtol ||x||) can end the run first, with info
+ * 2 at the last accepted point: after a run of rejections that means the fit is boxed in by
+ * failing evaluations, not converged. The cap is low so it usually comes first. */
+#define EXP_MAX_REJECTED 8
+/* fit_chunk / jacobian_chunk: failed evaluations kept coming (see exp_rejection_failed). */
+#define EXP_EVAL_FAILED (-4)
+
+typedef struct {
+  /* At least 1e3 times the largest residual of any feasible evaluation, 1e5 at least; grows
+   * only, so it stays above the residuals of the accepted point across chunks. */
+  double infeasible_value;
+  int consecutive; /* failed evaluations in a row */
+  int failed_exp;  /* experiment of the last failed evaluation, -1 */
+} ExpRejection;
+
+void exp_rejection_init(ExpRejection *r);
+/* After an evaluation of m residuals into fvec: failed is exp_residuals' *failed (-1:
+ * none), infeasible 1 for an infeasible prior row. A feasible evaluation raises
+ * infeasible_value and resets the count; a failed one overwrites fvec with
+ * infeasible_value. Returns 0, or EXP_EVAL_FAILED once EXP_MAX_REJECTED failed
+ * evaluations came in a row. */
+int exp_rejection_apply(ExpRejection *r, int m, double *fvec, int failed, int infeasible);
 
 #endif

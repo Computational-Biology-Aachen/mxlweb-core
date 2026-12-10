@@ -10,6 +10,7 @@ dist/
 static/
 tmp/
 src-c/
+tests/vendor/
 
 # Local Claude Code settings
 .claude/

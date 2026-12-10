@@ -1,7 +1,6 @@
 /*
  * -----------------------------------------------------------------
- * Programmer(s): Scott D. Cohen, Alan C. Hindmarsh and
- *                Radu Serban @ LLNL
+ * Programmer(s): Radu Serban @ LLNL
  * -----------------------------------------------------------------
  * SUNDIALS Copyright Start
  * Copyright (c) 2025-2026, Lawrence Livermore National Security,
@@ -20,10 +19,10 @@
  * -----------------------------------------------------------------
  */
 
-#ifndef _CVDIAG_IMPL_H
-#define _CVDIAG_IMPL_H
+#ifndef _CVSDIAG_IMPL_H
+#define _CVSDIAG_IMPL_H
 
-#include <cvode/cvode_diag.h>
+#include <cvodes/cvodes_diag.h>
 
 #ifdef __cplusplus /* wrapper to enable C++ usage */
 extern "C" {
@@ -40,8 +39,7 @@ extern "C" {
 
 typedef struct
 {
-  sunrealtype di_gammasv; /* gammasv = gamma at the last call to setup */
-                          /* or solve                                  */
+  sunrealtype di_gammasv; /* gammasv = gamma at the last call to setup or solve */
 
   N_Vector di_M; /* M = (I - gamma J)^{-1} , gamma = h / l1   */
 
@@ -50,20 +48,23 @@ typedef struct
   N_Vector di_bitcomp; /* temporary storage vector                  */
 
   long int di_nfeDI; /* no. of calls to f due to difference
-                          quotient diagonal Jacobian approximation  */
+			  quotient diagonal Jacobian approximation  */
 
-  long int di_last_flag; /* last error return flag               */
+  long int di_last_flag; /* last error return flag                  */
 
 } CVDiagMemRec, *CVDiagMem;
 
 /* Error Messages */
 
 #define MSGDG_CVMEM_NULL  "Integrator memory is NULL."
-#define MSGDG_BAD_NVECTOR "A required vector operation is not implemented."
 #define MSGDG_MEM_FAIL    "A memory request failed."
+#define MSGDG_BAD_NVECTOR "A required vector operation is not implemented."
 #define MSGDG_LMEM_NULL   "CVDIAG memory is NULL."
 #define MSGDG_RHSFUNC_FAILED \
   "The right-hand side routine failed in an unrecoverable manner."
+
+#define MSGDG_NO_ADJ    "Illegal attempt to call before calling CVodeAdjMalloc."
+#define MSGDG_BAD_WHICH "Illegal value for which."
 
 #ifdef __cplusplus
 }

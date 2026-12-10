@@ -1,7 +1,43 @@
-/* Vendored from devernay/cminpack (BSD-like, see COPYRIGHT.txt) — do not hand-edit numerics. */
 #include "cminpack.h"
 #include <math.h>
 #include "cminpackP.h"
+
+/* lmdif: lmcore (in lmder.c) with a Jacobian approximated by forward
+   differences (fdjac2). In the CUDA port, the user function is the device
+   function fcn_mn, not an argument. */
+
+typedef struct {
+#ifndef __CUDACC__
+    cminpack_func_mn fcn_mn;
+#endif
+    void *p;
+    real epsfcn;
+} lmdif_data;
+
+__cminpack_attr__
+static int lmdif_fcn(void *data, int m, int n, const real *x, real *fvec,
+	int iflag)
+{
+    lmdif_data *d = (lmdif_data *)data;
+#ifndef __CUDACC__
+    cminpack_func_mn fcn_mn = d->fcn_mn;
+#endif
+
+    return fcn_mn(d->p, m, n, x, fvec, iflag);
+}
+
+__cminpack_attr__
+static int lmdif_jac(void *data, int m, int n, real *x, real *fvec,
+	real *fjac, int ldfjac, real *wa)
+{
+    lmdif_data *d = (lmdif_data *)data;
+#ifndef __CUDACC__
+    cminpack_func_mn fcn_mn = d->fcn_mn;
+#endif
+
+    return __cminpack_func__(fdjac2)(__cminpack_param_fcn_mn__ d->p, m, n, x,
+	fvec, fjac, ldfjac, d->epsfcn, wa);
+}
 
 __cminpack_attr__
 int __cminpack_func__(lmdif)(__cminpack_decl_fcn_mn__ void *p, int m, int n, real *x, 
@@ -12,28 +48,8 @@ int __cminpack_func__(lmdif)(__cminpack_decl_fcn_mn__ void *p, int m, int n, rea
 	qtf, real *wa1, real *wa2, real *wa3, real *
 	wa4)
 {
-    /* Initialized data */
-
-#define p1 ((real).1)
-#define p5 ((real).5)
-#define p25 ((real).25)
-#define p75 .75
-#define p0001 1e-4
-
-    /* System generated locals */
-    real d1, d2;
-
-    /* Local variables */
-    int i, j, l;
-    real par, sum;
-    int iter;
-    real temp, temp1, temp2;
-    int iflag;
-    real delta = 0.;
-    real ratio;
-    real fnorm, gnorm;
-    real pnorm, xnorm = 0., fnorm1, actred, dirder, epsmch, prered;
-    int info;
+    lmdif_data data;
+    int njev;   /* counted by lmcore, not returned by lmdif */
 
 /*     ********** */
 
@@ -216,316 +232,153 @@ int __cminpack_func__(lmdif)(__cminpack_decl_fcn_mn__ void *p, int m, int n, rea
 
 /*     ********** */
 
-/*     epsmch is the machine precision. */
-
-    epsmch = __cminpack_func__(dpmpar)(1);
-
-    info = 0;
-    iflag = 0;
-    *nfev = 0;
-
-/*     check the input parameters for errors. */
-
-    if (n <= 0 || m < n || ldfjac < m || ftol < 0. || xtol < 0. || 
-	    gtol < 0. || maxfev <= 0 || factor <= 0.) {
-	goto TERMINATE;
-    }
-    if (mode == 2) {
-        for (j = 0; j < n; ++j) {
-            if (diag[j] <= 0.) {
-                goto TERMINATE;
-            }
-        }
-    }
-
-/*     evaluate the function at the starting point */
-/*     and calculate its norm. */
-
-    iflag = fcn_mn(p, m, n, x, fvec, 1);
-    *nfev = 1;
-    if (iflag < 0) {
-	goto TERMINATE;
-    }
-    fnorm = __cminpack_func__(enorm)(m, fvec);
-
-/*     initialize levenberg-marquardt parameter and iteration counter. */
-
-    par = 0.;
-    iter = 1;
-
-/*     beginning of the outer loop. */
-
-    for (;;) {
-
-/*        calculate the jacobian matrix. */
-
-        iflag = __cminpack_func__(fdjac2)(__cminpack_param_fcn_mn__ p, m, n, x, fvec, fjac, ldfjac,
-                       epsfcn, wa4);
-        *nfev += n;
-        if (iflag < 0) {
-            goto TERMINATE;
-        }
-
-/*        if requested, call fcn to enable printing of iterates. */
-
-        if (nprint > 0) {
-            iflag = 0;
-            if ((iter - 1) % nprint == 0) {
-                iflag = fcn_mn(p, m, n, x, fvec, 0);
-            }
-            if (iflag < 0) {
-                goto TERMINATE;
-            }
-        }
-
-/*        compute the qr factorization of the jacobian. */
-
-        __cminpack_func__(qrfac)(m, n, fjac, ldfjac, TRUE_, ipvt, n,
-              wa1, wa2, wa3);
-
-/*        on the first iteration and if mode is 1, scale according */
-/*        to the norms of the columns of the initial jacobian. */
-
-        if (iter == 1) {
-            if (mode != 2) {
-                for (j = 0; j < n; ++j) {
-                    diag[j] = wa2[j];
-                    if (wa2[j] == 0.) {
-                        diag[j] = 1.;
-                    }
-                }
-            }
-
-/*        on the first iteration, calculate the norm of the scaled x */
-/*        and initialize the step bound delta. */
-
-            for (j = 0; j < n; ++j) {
-                wa3[j] = diag[j] * x[j];
-            }
-            xnorm = __cminpack_func__(enorm)(n, wa3);
-            delta = factor * xnorm;
-            if (delta == 0.) {
-                delta = factor;
-            }
-        }
-
-/*        form (q transpose)*fvec and store the first n components in */
-/*        qtf. */
-
-        for (i = 0; i < m; ++i) {
-            wa4[i] = fvec[i];
-        }
-        for (j = 0; j < n; ++j) {
-            if (fjac[j + j * ldfjac] != 0.) {
-                sum = 0.;
-                for (i = j; i < m; ++i) {
-                    sum += fjac[i + j * ldfjac] * wa4[i];
-                }
-                temp = -sum / fjac[j + j * ldfjac];
-                for (i = j; i < m; ++i) {
-                    wa4[i] += fjac[i + j * ldfjac] * temp;
-                }
-            }
-            fjac[j + j * ldfjac] = wa1[j];
-            qtf[j] = wa4[j];
-        }
-
-/*        compute the norm of the scaled gradient. */
-
-        gnorm = 0.;
-        if (fnorm != 0.) {
-            for (j = 0; j < n; ++j) {
-                l = ipvt[j]-1;
-                if (wa2[l] != 0.) {
-                    sum = 0.;
-                    for (i = 0; i <= j; ++i) {
-                        sum += fjac[i + j * ldfjac] * (qtf[i] / fnorm);
-                    }
-                    /* Computing MAX */
-                    d1 = fabs(sum / wa2[l]);
-                    gnorm = max(gnorm,d1);
-                }
-            }
-        }
-
-/*        test for convergence of the gradient norm. */
-
-        if (gnorm <= gtol) {
-            info = 4;
-        }
-        if (info != 0) {
-            goto TERMINATE;
-        }
-
-/*        rescale if necessary. */
-
-        if (mode != 2) {
-            for (j = 0; j < n; ++j) {
-                /* Computing MAX */
-                d1 = diag[j], d2 = wa2[j];
-                diag[j] = max(d1,d2);
-            }
-        }
-
-/*        beginning of the inner loop. */
-
-        do {
-
-/*           determine the levenberg-marquardt parameter. */
-
-            __cminpack_func__(lmpar)(n, fjac, ldfjac, ipvt, diag, qtf, delta,
-                  &par, wa1, wa2, wa3, wa4);
-
-/*           store the direction p and x + p. calculate the norm of p. */
-
-            for (j = 0; j < n; ++j) {
-                wa1[j] = -wa1[j];
-                wa2[j] = x[j] + wa1[j];
-                wa3[j] = diag[j] * wa1[j];
-            }
-            pnorm = __cminpack_func__(enorm)(n, wa3);
-
-/*           on the first iteration, adjust the initial step bound. */
-
-            if (iter == 1) {
-                delta = min(delta,pnorm);
-            }
-
-/*           evaluate the function at x + p and calculate its norm. */
-
-            iflag = fcn_mn(p, m, n, wa2, wa4, 1);
-            ++(*nfev);
-            if (iflag < 0) {
-                goto TERMINATE;
-            }
-            fnorm1 = __cminpack_func__(enorm)(m, wa4);
-
-/*           compute the scaled actual reduction. */
-
-            actred = -1.;
-            if (p1 * fnorm1 < fnorm) {
-                /* Computing 2nd power */
-                d1 = fnorm1 / fnorm;
-                actred = 1 - d1 * d1;
-            }
-
-/*           compute the scaled predicted reduction and */
-/*           the scaled directional derivative. */
-
-            for (j = 0; j < n; ++j) {
-                wa3[j] = 0.;
-                l = ipvt[j]-1;
-                temp = wa1[l];
-                for (i = 0; i <= j; ++i) {
-                    wa3[i] += fjac[i + j * ldfjac] * temp;
-                }
-            }
-            temp1 = __cminpack_func__(enorm)(n, wa3) / fnorm;
-            temp2 = (sqrt(par) * pnorm) / fnorm;
-            prered = temp1 * temp1 + temp2 * temp2 / p5;
-            dirder = -(temp1 * temp1 + temp2 * temp2);
-
-/*           compute the ratio of the actual to the predicted */
-/*           reduction. */
-
-            ratio = 0.;
-            if (prered != 0.) {
-                ratio = actred / prered;
-            }
-
-/*           update the step bound. */
-
-            if (ratio <= p25) {
-                if (actred >= 0.) {
-                    temp = p5;
-                } else {
-                    temp = p5 * dirder / (dirder + p5 * actred);
-                }
-                if (p1 * fnorm1 >= fnorm || temp < p1) {
-                    temp = p1;
-                }
-                /* Computing MIN */
-                d1 = pnorm / p1;
-                delta = temp * min(delta,d1);
-                par /= temp;
-            } else {
-                if (par == 0. || ratio >= p75) {
-                    delta = pnorm / p5;
-                    par = p5 * par;
-                }
-            }
-
-/*           test for successful iteration. */
-
-            if (ratio >= p0001) {
-
-/*           successful iteration. update x, fvec, and their norms. */
-
-                for (j = 0; j < n; ++j) {
-                    x[j] = wa2[j];
-                    wa2[j] = diag[j] * x[j];
-                }
-                for (i = 0; i < m; ++i) {
-                    fvec[i] = wa4[i];
-                }
-                xnorm = __cminpack_func__(enorm)(n, wa2);
-                fnorm = fnorm1;
-                ++iter;
-            }
-
-/*           tests for convergence. */
-
-            if (fabs(actred) <= ftol && prered <= ftol && p5 * ratio <= 1.) {
-                info = 1;
-            }
-            if (delta <= xtol * xnorm) {
-                info = 2;
-            }
-            if (fabs(actred) <= ftol && prered <= ftol && p5 * ratio <= 1. && info == 2) {
-                info = 3;
-            }
-            if (info != 0) {
-                goto TERMINATE;
-            }
-
-/*           tests for termination and stringent tolerances. */
-
-            if (*nfev >= maxfev) {
-                info = 5;
-            }
-            if (fabs(actred) <= epsmch && prered <= epsmch && p5 * ratio <= 1.) {
-                info = 6;
-            }
-            if (delta <= epsmch * xnorm) {
-                info = 7;
-            }
-            if (gnorm <= epsmch) {
-                info = 8;
-            }
-            if (info != 0) {
-                goto TERMINATE;
-            }
-
-/*           end of the inner loop. repeat if iteration unsuccessful. */
-
-        } while (ratio < p0001);
-
-/*        end of the outer loop. */
-
-    }
-TERMINATE:
-
-/*     termination, either normal or user imposed. */
-
-    if (iflag < 0) {
-	info = iflag;
-    }
-    if (nprint > 0) {
-	fcn_mn(p, m, n, x, fvec, 0);
-    }
-    return info;
+#ifndef __CUDACC__
+    data.fcn_mn = fcn_mn;
+#endif
+    data.p = p;
+    data.epsfcn = epsfcn;
+    return __cminpack_func__(lmcore)(lmdif_fcn, lmdif_jac, &data, n, m, n,
+	x, fvec, fjac, ldfjac, ftol, xtol, gtol, maxfev, diag, mode, factor,
+	nprint, nfev, &njev, ipvt, qtf, wa1, wa2, wa3, wa4, NULL, NULL, NULL);
 
 /*     last card of subroutine lmdif. */
 
 } /* lmdif_ */
 
+/* lmdif_bc: lmdif with bounds lb <= x <= ub (see cminpack.h). The function
+   is never evaluated outside the box: lmcore keeps its trial points in the
+   box, and lmdif_bc_jac takes each difference step towards the inside. */
+
+typedef struct {
+    lmdif_data d;   /* first, so that lmdif_fcn can be used */
+    const real *lb, *ub;
+    int *nfev;      /* lmdif_bc_jac adds its evaluations to *nfev */
+} lmdif_bc_data;
+
+/* the point x[j] + h of the difference step for variable j, taken towards
+   the inside of the box: if x[j] + h is above ub[j], the step is -h, and if
+   the box is narrower than h on both sides, the step goes to the farther
+   bound. */
+__cminpack_attr__
+static real lmdif_bc_point(real xj, real h, real lb, real ub)
+{
+    if (xj + h > ub) {
+        if (xj - h >= lb) {
+            h = -h;
+        } else if (ub - xj >= xj - lb) {
+            h = ub - xj;
+        } else {
+            h = lb - xj;
+        }
+    }
+    xj += h;
+    if (xj < lb) {
+        xj = lb;
+    }
+    if (xj > ub) {
+        xj = ub;
+    }
+    return xj;
+}
+
+/* fdjac2 with bounds. A fixed variable (lb[j] == ub[j]) gets a zero column
+   without evaluating fcn_mn. Column j divides by the actual step
+   xj - x[j], which may differ from h (rounding, or a step clamped to the
+   box). If |x[j]| < 1 and the step h = eps |x[j]| changed no f_i by more
+   than 10 rounding errors (10 epsmch |f_i|), the column is mostly rounding
+   noise, or zero: this happens when a step onto a bound leaves x[j] tiny,
+   and would stop lmcore at a wrong point. The column is then computed again
+   once, with h = eps. Every evaluation is added to *d->nfev. */
+__cminpack_attr__
+static int lmdif_bc_jac(void *data, int m, int n, real *x, real *fvec,
+	real *fjac, int ldfjac, real *wa)
+{
+    lmdif_bc_data *d = (lmdif_bc_data *)data;
+    const real lbinf = -HUGE_VAL, ubinf = HUGE_VAL;
+    const real *lb = d->lb, *ub = d->ub;
+#ifndef __CUDACC__
+    cminpack_func_mn fcn_mn = d->d.fcn_mn;
+#endif
+    real h, eps, temp, xj, xprev, lbj, ubj, epsmch;
+    int i, j, iflag, retry, lost;
+
+    epsmch = __cminpack_func__(dpmpar)(1);
+    eps = sqrt((max(d->d.epsfcn,epsmch)));
+    for (j = 0; j < n; ++j) {
+        temp = x[j];
+        lbj = lb != NULL ? lb[j] : lbinf;
+        ubj = ub != NULL ? ub[j] : ubinf;
+        if (lbj == ubj) {
+            for (i = 0; i < m; ++i) {
+                fjac[i + j * ldfjac] = 0.;
+            }
+            continue;
+        }
+        h = eps * fabs(temp);
+        if (h == 0.) {
+            h = eps;
+        }
+        xj = lmdif_bc_point(temp, h, lbj, ubj);
+        for (retry = 0; ; retry = 1) {
+            x[j] = xj;
+            iflag = fcn_mn(d->d.p, m, n, x, wa, 2);
+            ++*d->nfev;
+            x[j] = temp;
+            if (iflag < 0) {
+                return iflag;
+            }
+            h = xj - temp;
+            for (i = 0; i < m; ++i) {
+                fjac[i + j * ldfjac] = (wa[i] - fvec[i]) / h;
+            }
+            lost = !retry && fabs(temp) < 1.;
+            for (i = 0; lost && i < m; ++i) {
+                lost = fabs(wa[i] - fvec[i]) <= 10 * epsmch * fabs(fvec[i]);
+            }
+            xprev = xj;
+            if (lost) {
+                xj = lmdif_bc_point(temp, eps, lbj, ubj);
+            }
+            if (!lost || xj == xprev) {
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+__cminpack_attr__
+int __cminpack_func__(lmdif_bc)(__cminpack_decl_fcn_mn__ void *p, int m,
+	int n, real *x, const real *lb, const real *ub, real *fvec, real ftol,
+	real xtol, real gtol, int maxfev, real epsfcn, real *diag, int mode,
+	real factor, int nprint, int *nfev, real *fjac, int ldfjac, int *ipvt,
+	real *qtf, real *wa1, real *wa2, real *wa3, real *wa4, real *wab)
+{
+    lmdif_bc_data data;
+    int finite;
+    int njev;   /* counted by lmcore, not returned by lmdif_bc */
+
+    *nfev = 0;
+    finite = __cminpack_func__(lmbc_check)(n, x, lb, ub);
+    if (finite < 0 || (finite && wab == NULL)) {
+        return 0;
+    }
+#ifndef __CUDACC__
+    data.d.fcn_mn = fcn_mn;
+#endif
+    data.d.p = p;
+    data.d.epsfcn = epsfcn;
+    if (!finite) {
+        return __cminpack_func__(lmcore)(lmdif_fcn, lmdif_jac, &data.d, n,
+            m, n, x, fvec, fjac, ldfjac, ftol, xtol, gtol, maxfev, diag, mode,
+            factor, nprint, nfev, &njev, ipvt, qtf, wa1, wa2, wa3, wa4,
+            NULL, NULL, NULL);
+    }
+    data.lb = lb;
+    data.ub = ub;
+    data.nfev = nfev;
+    return __cminpack_func__(lmcore)(lmdif_fcn, lmdif_bc_jac, &data,
+        0, m, n, x, fvec, fjac, ldfjac, ftol, xtol, gtol, maxfev,
+        diag, mode, factor, nprint, nfev, &njev, ipvt, qtf, wa1, wa2, wa3,
+        wa4, lb, ub, wab);
+} /* lmdif_bc */

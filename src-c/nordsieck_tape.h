@@ -1,6 +1,6 @@
 /*
  * nordsieck_tape.h — hooks through which the Nordsieck-array solvers (LSODA in
- * lsoda.c, CVODE in sundials/src/cvode/cvode.c) report every operation on
+ * lsoda.c, CVODES in sundials/src/cvodes/cvodes.c) report every operation on
  * their history array, so discrete_adjoint.c can record the solve and
  * differentiate it backwards. Unset (NULL) hooks cost one branch per
  * operation.

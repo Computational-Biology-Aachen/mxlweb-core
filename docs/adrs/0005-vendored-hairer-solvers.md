@@ -60,8 +60,8 @@ repos vendor from:
   solvers in mxl-solvers and re-vendor them instead of editing them here.
 - The wrappers (`*_wrapper.c`), `fit_experiments.*` and `minpack/` stay in this repo.
   _Superseded (2026-11-20):_ they moved to mxl-solvers as well, so MxlPy's native fitting
-  (mxlpy-native) builds the same Levenberg-Marquardt loop. Only `cvode_wrapper.c` is still
-  written here. Two changes came with the move: function setters take `intptr_t` (still
+  (mxlpy-native) builds the same Levenberg-Marquardt loop. `cvode_wrapper.c` followed with CVODES
+  (2026-12-10, `cvodes_wrapper.c`); only `no_cvodes.c` is written here. Two changes came with the move: function setters take `intptr_t` (still
   `i32` in wasm, so the bindings are unchanged), and the residual / Jacobian walks read the
   data points from RADAU5's and LSODA's interpolants (`set_output_grid`) instead of
   linearly interpolating between accepted steps, which limited time-course fits to about

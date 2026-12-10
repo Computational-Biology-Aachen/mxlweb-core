@@ -1,6 +1,6 @@
 /*-----------------------------------------------------------------
  * Programmer(s): Daniel R. Reynolds @ UMBC
- *                Alan C. Hindmarsh and Radu Serban @ LLNL
+ *                Radu Serban @ LLNL
  *-----------------------------------------------------------------
  * SUNDIALS Copyright Start
  * Copyright (c) 2025-2026, Lawrence Livermore National Security,
@@ -15,22 +15,22 @@
  * SPDX-License-Identifier: BSD-3-Clause
  * SUNDIALS Copyright End
  *-----------------------------------------------------------------
- * Implementation header file for CVODE's linear solver interface.
+ * Implementation header file for CVODES' linear solver interface.
  *-----------------------------------------------------------------*/
 
-#ifndef _CVLS_IMPL_H
-#define _CVLS_IMPL_H
+#ifndef _CVSLS_IMPL_H
+#define _CVSLS_IMPL_H
 
-#include <cvode/cvode_ls.h>
+#include <cvodes/cvodes_ls.h>
 
-#include "cvode_impl.h"
+#include "cvodes_impl.h"
 
 #ifdef __cplusplus /* wrapper to enable C++ usage */
 extern "C" {
 #endif
 
 /*-----------------------------------------------------------------
-  CVLS solver constants
+  CVSLS solver constants
 
   CVLS_MSBJ   maximum number of steps between Jacobian and/or
               preconditioner evaluations
@@ -43,6 +43,10 @@ extern "C" {
 #define CVLS_MSBJ  51
 #define CVLS_DGMAX SUN_RCONST(0.2)
 #define CVLS_EPLIN SUN_RCONST(0.05)
+
+/*=================================================================
+  PART I:  Forward Problems
+  =================================================================*/
 
 /*-----------------------------------------------------------------
   Types : CVLsMemRec, CVLsMem
@@ -169,9 +173,49 @@ int cvLsInitializeCounters(CVLsMem cvls_mem);
 int cvLs_AccessLMem(void* cvode_mem, const char* fname, CVodeMem* cv_mem,
                     CVLsMem* cvls_mem);
 
+/*=================================================================
+  PART II:  Backward Problems
+  =================================================================*/
+
 /*-----------------------------------------------------------------
-  Error Messages
+  Types : CVLsMemRecB, CVLsMemB
+
+  CVodeSetLinearSolverB attaches such a structure to the lmemB
+  field of CVodeBMem
   -----------------------------------------------------------------*/
+typedef struct CVLsMemRecB
+{
+  CVLsJacFnB jacB;
+  CVLsJacFnBS jacBS;
+  CVLsJacTimesSetupFnB jtsetupB;
+  CVLsJacTimesSetupFnBS jtsetupBS;
+  CVLsJacTimesVecFnB jtimesB;
+  CVLsJacTimesVecFnBS jtimesBS;
+  CVLsLinSysFnB linsysB;
+  CVLsLinSysFnBS linsysBS;
+  CVLsPrecSetupFnB psetB;
+  CVLsPrecSetupFnBS psetBS;
+  CVLsPrecSolveFnB psolveB;
+  CVLsPrecSolveFnBS psolveBS;
+  void* P_dataB;
+
+}* CVLsMemB;
+
+/*-----------------------------------------------------------------
+  Prototypes of internal functions
+  -----------------------------------------------------------------*/
+
+int cvLsFreeB(CVodeBMem cvb_mem);
+int cvLs_AccessLMemB(void* cvode_mem, int which, const char* fname,
+                     CVodeMem* cv_mem, CVadjMem* ca_mem, CVodeBMem* cvB_mem,
+                     CVLsMemB* cvlsB_mem);
+int cvLs_AccessLMemBCur(void* cvode_mem, const char* fname, CVodeMem* cv_mem,
+                        CVadjMem* ca_mem, CVodeBMem* cvB_mem,
+                        CVLsMemB* cvlsB_mem);
+
+/*=================================================================
+  Error Messages
+  =================================================================*/
 
 #define MSG_LS_CVMEM_NULL  "Integrator memory is NULL."
 #define MSG_LS_MEM_FAIL    "A memory request failed."
@@ -181,6 +225,12 @@ int cvLs_AccessLMem(void* cvode_mem, const char* fname, CVodeMem* cv_mem,
 #define MSG_LS_BAD_SIZES \
   "Illegal bandwidth parameter(s). Must have 0 <=  ml, mu <= N-1."
 #define MSG_LS_BAD_EPLIN "eplifac < 0 illegal."
+#define MSG_LS_BAD_PRETYPE                                             \
+  "Illegal value for pretype. Legal values are PREC_NONE, PREC_LEFT, " \
+  "PREC_RIGHT, and PREC_BOTH."
+#define MSG_LS_PSOLVE_REQ "pretype != PREC_NONE, but PSOLVE = NULL is illegal."
+#define MSG_LS_BAD_GSTYPE \
+  "Illegal value for gstype. Legal values are MODIFIED_GS and CLASSICAL_GS."
 
 #define MSG_LS_PSET_FAILED \
   "The preconditioner setup routine failed in an unrecoverable manner."
@@ -194,6 +244,12 @@ int cvLs_AccessLMem(void* cvode_mem, const char* fname, CVodeMem* cv_mem,
   "The Jacobian routine failed in an unrecoverable manner."
 #define MSG_LS_SUNMAT_FAILED \
   "A SUNMatrix routine failed in an unrecoverable manner."
+
+#define MSG_LS_NO_ADJ    "Illegal attempt to call before calling CVodeAdjMalloc."
+#define MSG_LS_BAD_WHICH "Illegal value for which."
+#define MSG_LS_LMEMB_NULL \
+  "Linear solver memory is NULL for the backward integration."
+#define MSG_LS_BAD_TINTERP "Bad t for interpolation."
 
 #ifdef __cplusplus
 }

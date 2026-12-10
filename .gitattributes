@@ -5,3 +5,7 @@ pixi.lock linguist-language=YAML linguist-generated=true
 *.{cmd,[cC][mM][dD]} text eol=crlf
 *.{bat,[bB][aA][tT]} text eol=crlf
 
+
+# Hashed by tests/vendoredSolvers.test.ts, so checkouts must keep the bytes exactly.
+src-c/** -text
+tests/vendor/** -text

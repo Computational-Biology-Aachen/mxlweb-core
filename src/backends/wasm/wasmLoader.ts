@@ -26,8 +26,8 @@ export interface SimulationModule {
   wasmMemory: WebAssembly.Memory;
 }
 
-/** static/wasm/cvode.{js,wasm}: SUNDIALS' CVODE, loaded only when a `cvode_*`
- * method runs (cvode_wrapper.c). */
+/** static/wasm/cvode.{js,wasm}: SUNDIALS' CVODES, loaded only when a `cvode_*`
+ * method runs (cvodes_wrapper.c). */
 export interface CvodeModule extends SimulationModule {
   /** Same contract as `_run_lsoda`; `adams` = 1 for Adams-Moulton, 0 for BDF. */
   _run_cvode(
@@ -44,7 +44,9 @@ export interface CvodeModule extends SimulationModule {
   ): number;
 }
 
-/** static/wasm/radau5.{js,wasm}: Hairer's solvers, LSODA and the fit drivers. */
+/** static/wasm/radau5.{js,wasm}: Hairer's solvers, LSODA, the fit drivers and
+ * the op-tree executor (op_tree.h; CVODE solver ids fail there, CVODES is only
+ * in cvode.wasm). */
 export interface EmscriptenModule extends SimulationModule {
   _run_radau5(
     n: number,
@@ -245,6 +247,84 @@ export interface EmscriptenModule extends SimulationModule {
   _jacobian_get_predictions(outPtr: number): number;
   /** See `_fit_set_progress_fn`'s doc comment. */
   _jacobian_set_progress_fn(tableIdx: number): void;
+  /** The experiment whose evaluation failed (a failed start: `*_init` -9, or
+   * `*_chunk` -4 after 8 rejected steps in a row); -1 if none. */
+  _fit_failed_experiment(): number;
+  _jacobian_failed_experiment(): number;
+  /** Op-tree executor (op_tree.h): model handles, `ot_run_tree`, its results. */
+  _ot_model_add(
+    nY: number,
+    nPars: number,
+    rhs: number,
+    jac: number,
+    nDirP: number,
+    dirParPtr: number,
+    augDirect: number,
+    augGeneral: number,
+    nLink: number,
+    linkPtr: number,
+    nFns: number,
+    fnsPtr: number,
+    gradsPtr: number,
+    nDerived: number,
+    derived: number,
+    derivedGrad: number,
+  ): number;
+  _ot_model_remove(handle: number): number;
+  _ot_model_clear(): void;
+  _ot_run_tree(
+    nHandles: number,
+    handlesPtr: number,
+    nNodes: number,
+    parentPtr: number,
+    nodeModelPtr: number,
+    flagsPtr: number,
+    opStartPtr: number,
+    opCountPtr: number,
+    nOps: number,
+    opCodePtr: number,
+    opFlagsPtr: number,
+    opTauPtr: number,
+    opIargPtr: number,
+    opDargPtr: number,
+    nIargs: number,
+    iargsPtr: number,
+    nDargs: number,
+    dargsPtr: number,
+    rootXPtr: number,
+    rootPPtr: number,
+    rootSPtr: number,
+    rootPPtrSens: number,
+    rootOffsetPtr: number,
+    solverId: number,
+    rtol: number,
+    atol: number,
+    nmax: number,
+    nWrt: number,
+  ): number;
+  _ot_result_rows(): number;
+  _ot_result_x_len(): number;
+  _ot_result_p_len(): number;
+  _ot_result_get_rows(
+    nodePtr: number,
+    opPtr: number,
+    tOutPtr: number,
+    tLocalPtr: number,
+    xPtr: number,
+    pPtr: number,
+    sPtr: number,
+    pSensPtr: number,
+  ): void;
+  _ot_result_get_status(statusPtr: number): void;
+  _ot_result_get_checkpoint(
+    k: number,
+    xPtr: number,
+    pPtr: number,
+    sPtr: number,
+    pSensPtr: number,
+    offsetClockPtr: number,
+  ): number;
+  _ot_result_free(): void;
   HEAP32: Int32Array;
 }
 
@@ -272,7 +352,7 @@ export function loadRadau(base: string): Promise<EmscriptenModule> {
   return loadRuntime(base, "radau5");
 }
 
-/** Fetches cvode.wasm (~110 kB) on first use only, so sites that never pick
+/** Fetches cvode.wasm (~150 kB) on first use only, so sites that never pick
  * a CVODE method never download it. */
 export function loadCvode(base: string): Promise<CvodeModule> {
   return loadRuntime(base, "cvode");

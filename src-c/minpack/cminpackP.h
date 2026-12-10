@@ -11,17 +11,19 @@
 #endif
 
 #ifdef USE_BLAS
-#ifdef __APPLE__
-#include <Accelerate/Accelerate.h>
-#define __cminpack_blasint__ int
-#else /* !__APPLE__ */
 #ifndef __cminpack_blasint__
 #define __cminpack_blasint__ int
 #endif
-__cminpack_real__ __cminpack_blas__(dot)(
+#if defined(__APPLE__) && defined(__cminpack_float__)
+/* Accelerate's Fortran BLAS returns double from single precision functions */
+#define __cminpack_blasreal__ double
+#else
+#define __cminpack_blasreal__ __cminpack_real__
+#endif
+__cminpack_blasreal__ __cminpack_blas__(dot)(
   const __cminpack_blasint__ *N, const __cminpack_real__ *X, const __cminpack_blasint__ *incX,
   const __cminpack_real__ *Y, const __cminpack_blasint__ *incY);
-__cminpack_real__ __cminpack_blas__(nrm2)(
+__cminpack_blasreal__ __cminpack_blas__(nrm2)(
   const __cminpack_blasint__ *N, const __cminpack_real__ *X, const __cminpack_blasint__ *incX);
 void __cminpack_blas__(swap)(
   const __cminpack_blasint__ *N, __cminpack_real__ *X, const __cminpack_blasint__ *incX,
@@ -34,13 +36,9 @@ void __cminpack_blas__(trsv)(
   const char *TransA, const char *Diag,
   const __cminpack_blasint__ *N, const __cminpack_real__ *A, const __cminpack_blasint__ *lda, __cminpack_real__ *X,
   const __cminpack_blasint__ *incX);
-#endif /* !__APPLE__ */
 #endif /* USE_BLAS */
 
 #ifdef USE_LAPACK
-#ifdef __APPLE__
-#include <Accelerate/Accelerate.h>
-#else /* !__APPLE__ */
 #if defined(__LP64__) /* In LP64 match sizes with the 32 bit ABI */
 typedef int 		__CLPK_integer;
 typedef int 		__CLPK_logical;
@@ -62,8 +60,46 @@ void __cminpack_lapack__(geqp3_)(
 void __cminpack_lapack__(geqrf_)(
   __CLPK_integer *m, __CLPK_integer *n, __cminpack_real__ *a, __CLPK_integer * lda,
   __cminpack_real__ *tau, __cminpack_real__ *work, __CLPK_integer *lwork, __CLPK_integer *info);
-#endif /* !__APPLE__ */
 #endif
+
+/* lmcore and hybcore: the iterations shared by lmdif and lmder (in lmder.c),
+   and by hybrd and hybrj (in hybrj.c). Internal: not part of the API. The
+   callbacks are described in lmder.c and hybrj.c. lmcore also does the
+   bounded iteration of lmder_bc and lmdif_bc: lb, ub and wab are NULL for
+   lmder and lmdif. */
+typedef int (*cminpack_lmcore_fcn)(void *data, int m, int n,
+  const __cminpack_real__ *x, __cminpack_real__ *fvec, int iflag);
+typedef int (*cminpack_lmcore_jac)(void *data, int m, int n,
+  __cminpack_real__ *x, __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+  int ldfjac, __cminpack_real__ *wa);
+__cminpack_attr__
+int __cminpack_func__(lmcore)(cminpack_lmcore_fcn fcn, cminpack_lmcore_jac jac,
+  void *data, int jac_nfev, int m, int n, __cminpack_real__ *x,
+  __cminpack_real__ *fvec, __cminpack_real__ *fjac, int ldfjac,
+  __cminpack_real__ ftol, __cminpack_real__ xtol, __cminpack_real__ gtol,
+  int maxfev, __cminpack_real__ *diag, int mode, __cminpack_real__ factor,
+  int nprint, int *nfev, int *njev, int *ipvt, __cminpack_real__ *qtf,
+  __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+  __cminpack_real__ *wa4, const __cminpack_real__ *lb,
+  const __cminpack_real__ *ub, __cminpack_real__ *wab);
+__cminpack_attr__
+int __cminpack_func__(lmbc_check)(int n, const __cminpack_real__ *x,
+  const __cminpack_real__ *lb, const __cminpack_real__ *ub);
+
+typedef int (*cminpack_hybcore_fcn)(void *data, int n,
+  const __cminpack_real__ *x, __cminpack_real__ *fvec, int iflag);
+typedef int (*cminpack_hybcore_jac)(void *data, int n,
+  __cminpack_real__ *x, __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+  int ldfjac, __cminpack_real__ *wa1, __cminpack_real__ *wa2);
+__cminpack_attr__
+int __cminpack_func__(hybcore)(cminpack_hybcore_fcn fcn, cminpack_hybcore_jac jac,
+  void *data, int jac_nfev, int n, __cminpack_real__ *x,
+  __cminpack_real__ *fvec, __cminpack_real__ *fjac, int ldfjac,
+  __cminpack_real__ xtol, int maxfev, __cminpack_real__ *diag, int mode,
+  __cminpack_real__ factor, int nprint, int *nfev, int *njev,
+  __cminpack_real__ *r, int lr, __cminpack_real__ *qtf,
+  __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+  __cminpack_real__ *wa4);
 
 #include "minpackP.h"
 

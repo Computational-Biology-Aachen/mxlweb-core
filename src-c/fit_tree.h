@@ -1,0 +1,63 @@
+/*
+ * fit_tree.h — fit experiments as op trees (MxlPy #296): the residuals and their Jacobian
+ * of a scenario tree run by the op-tree executor (op_tree.h), for jacobian_wrapper.c's
+ * jacobian_init_tree.
+ *
+ * Every recorded node is one block of observations: its emitted rows, in order, are its
+ * data points obs_off[k] .. obs_off[k] + obs_n[k]. Nodes refer to model handles
+ * (ot_model_add), so conditions with different edits (structures) fit together, each
+ * structure with its own parameter vector: the fitted parameters θ and the targets are
+ * mapped per model (theta_idx, target_index). A shared `from` prefix runs once per
+ * evaluation (ot_run's depth-first walk).
+ *
+ * Data layout as fit_experiments.h, with nodes as experiments: observation (node k, target
+ * t, point j) is data_y[n_targets * obs_off[k] + t * obs_n[k] + j]; NaN is missing.
+ */
+#ifndef FIT_TREE_H
+#define FIT_TREE_H
+
+#include "op_tree.h"
+
+typedef struct TreeProblem TreeProblem;
+
+/*
+ * Copies everything. handles: the models (node_model indexes them). Roots start from
+ * root_x / root_p (concatenated per root, each root's model's sizes); θ is written into
+ * each root's p at theta_idx[model * n_theta + r] (-1: the model has no such parameter),
+ * and dp/dθ starts as that selection. target_index[model * n_targets + t]: the state
+ * (TARGET_STATE) or derived output (TARGET_DERIVED, the model's derived function) of
+ * target t, -1 if the model has none (its observations must be NaN). Nodes with obs_n > 0
+ * are recorded. op_flags / op_tau: ot_run's reserved per-op slots (NULL: 0 / -1; Phase 1
+ * refuses anything else, Phases 2 and 3 use them without a new entry point). Returns 0, -1 out of memory, -3 inconsistent (a bad handle, index, scale or
+ * observation layout, or a tree ot_check refuses), -5 derived targets of a model without
+ * derived functions.
+ */
+int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int n_nodes,
+                      const int *parent, const int *node_model, const int *op_start,
+                      const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                      const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs, const int *iargs, int n_dargs,
+                      const double *dargs, const double *root_x, const double *root_p,
+                      int n_theta, const int *theta_idx, int n_targets, const int *target_kind,
+                      const int *target_index, const double *target_scale, const int *obs_off,
+                      const int *obs_n, int n_points, const double *data_y, int solver_id,
+                      double rtol, double atol);
+void tree_problem_free(TreeProblem *Q);
+
+/* Residual rows, n_targets * n_points. */
+int tree_m(const TreeProblem *Q);
+
+/* As exp_residuals, for θ (natural values): residuals (model - data) / scale (0 for NaN
+ * data and for a failed node's observations), model values into model_out if non-NULL
+ * (NaN for a failed node). A node fails if its op fails or it is skipped (an ancestor
+ * failed), its row count isn't obs_n, or a model value behind non-NaN data isn't finite;
+ * *failed receives the first such node, -1 if none. Returns 0, or -1 out of memory. */
+int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *model_out,
+                   int *failed);
+
+/* The residuals' Jacobian w.r.t. x (θ = exp(x) where log_flags): fjac column-major with
+ * ldfjac rows, the data rows only (the others untouched); a failed node's rows are 0.
+ * Returns 0, or -1 out of memory. */
+int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, double *fjac,
+                  int ldfjac);
+
+#endif

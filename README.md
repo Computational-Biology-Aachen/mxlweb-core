@@ -56,12 +56,12 @@ npm run build:wasm   # emcc → static/wasm/{radau5,cvode}.{js,wasm} (requires E
 
 The WASM backend fetches its Emscripten runtimes from `<base>/wasm/` at runtime, so sites copy `static/wasm/` as is and bundlers never see (or tree-shake) them:
 
-| File               | Solvers                                                                                                        | Loaded                                 |
-| ------------------ | -------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `radau5.{js,wasm}` | RADAU5, DOP853, DOPRI5 (Hairer & Wanner), LSODA (SciPy), plus the fit drivers                                  | when the worker starts                 |
-| `cvode.{js,wasm}`  | CVODE BDF and Adams ([SUNDIALS](https://github.com/LLNL/sundials) v7.9.0), methods `cvode_bdf` / `cvode_adams` | only on the first `cvode_*` simulation |
+| File               | Solvers                                                                                                         | Loaded                                 |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `radau5.{js,wasm}` | RADAU5, DOP853, DOPRI5 (Hairer & Wanner), LSODA (SciPy), plus the fit drivers and the op-tree executor          | when the worker starts                 |
+| `cvode.{js,wasm}`  | CVODES BDF and Adams ([SUNDIALS](https://github.com/LLNL/sundials) v7.9.0), methods `cvode_bdf` / `cvode_adams` | only on the first `cvode_*` simulation |
 
-The solvers are vendored from [mxl-solvers](https://github.com/Computational-Biology-Aachen/mxl-solvers) into `src-c/` (see `src-c/VENDORED`); its README lists the papers to cite for SUNDIALS. `static/wasm/THIRD-PARTY-LICENCES.txt` carries their licences next to the binaries. CVODE is simulation only: fits always run RADAU5.
+The solvers are vendored from [mxl-solvers](https://github.com/Computational-Biology-Aachen/mxl-solvers) into `src-c/` (see `src-c/VENDORED`); its README lists the papers to cite for SUNDIALS. `static/wasm/THIRD-PARTY-LICENCES.txt` carries their licences next to the binaries. CVODE is simulation only: fits and op trees run in `radau5.wasm`, which links `src-c/no_cvodes.c` (the only local file there) instead of SUNDIALS, so they never use a CVODE solver id. `build:wasm` fails if `cvode.wasm` grows by more than 50% over the committed one.
 
 Consumers import the `svelte` export condition (`src/`) at build time but resolve to `dist/` at runtime, so **run `npm run build` after editing `src/`** — `vitest` and dependent sites pick up `dist/`, not `src/`.
 

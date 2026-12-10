@@ -247,9 +247,19 @@ function fitInitError(rc: number): string {
       return "Derived fit targets need derivedWat and derivedGradWat.";
     case -6:
       return "The initial adjoint forward/backward solve failed.";
+    case -9:
+      return "The model fails at the starting parameters (a solve failed or gave non-finite values).";
     default:
       return `fit_init failed (code ${rc}).`;
   }
+}
+
+/** EXP_EVAL_FAILED (-4): the C driver rejects a failed evaluation as a step
+ * and gives up after 8 in a row (fit_experiments.h). */
+function lmChunkError(info: number): string {
+  return info === -4
+    ? "Fit stopped: the model failed at 8 trial parameter sets in a row."
+    : `Fit failed (code ${info}).`;
 }
 
 function readPredictions(
@@ -589,7 +599,7 @@ function handleFitChunk(req: FitChunkRequest, mod: EmscriptenModule) {
     err:
       info < 0 && info !== FIT_TARGET_REACHED
         ? {
-            message: `Fit failed (code ${info}).`,
+            message: lmChunkError(info),
             hints: ["Check the browser console."],
           }
         : undefined,
@@ -629,7 +639,7 @@ function handleJacobianChunk(
     err:
       info < 0 && info !== FIT_TARGET_REACHED
         ? {
-            message: `Fit failed (code ${info}).`,
+            message: lmChunkError(info),
             hints: ["Check the browser console."],
           }
         : undefined,

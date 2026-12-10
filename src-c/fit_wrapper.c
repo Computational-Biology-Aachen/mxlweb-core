@@ -102,7 +102,16 @@ typedef struct {
    * chunk_nfev is the true live count while a chunk is still running. */
   int progress_interval;
   int chunk_nfev;
+
+  /* Rejected steps (fit_experiments.h's ExpRejection), and the last feasible iflag==1
+   * residuals: fdjac2 differences its iflag==2 evaluations against them, so a failed
+   * perturbation copies them, a zero Jacobian column. */
+  ExpRejection rej;
+  double *last_fvec;
 } FitSession;
+
+/* The experiment that failed fit_init's start evaluation (-9), -1 otherwise. */
+static int g_init_failed_exp = -1;
 
 static FitSession *g_fit = NULL;
 
@@ -113,6 +122,7 @@ static void fit_session_free(FitSession *s) {
   free(s->fit_idx);
   free(s->log_flags);
   free(s->x);
+  free(s->last_fvec);
   free(s);
 }
 
@@ -122,10 +132,10 @@ void fit_free(void) {
 }
 
 /* Fills fvec (length n_targets * n_points) for the trial vector x, and
- * model_out with the raw model values (NaN for penalized experiments) when
- * non-NULL. Returns 0, or -1 on allocation failure. */
+ * model_out with the raw model values (NaN for failed experiments) when
+ * non-NULL; *failed as exp_residuals'. Returns 0, or -1 on allocation failure. */
 static int compute_residuals(const FitSession *s, const double *x, double *fvec,
-                             double *model_out) {
+                             double *model_out, int *failed) {
   double *pars_trial = (double *)malloc((size_t)(s->n_pars > 0 ? s->n_pars : 1) * sizeof(double));
   if (!pars_trial) return -1;
   /* Fixed values from s->pars, fitted values from x (undoing the log-space
@@ -134,7 +144,7 @@ static int compute_residuals(const FitSession *s, const double *x, double *fvec,
   for (int i = 0; i < s->n_fit; i++) {
     pars_trial[s->fit_idx[i]] = s->log_flags[i] ? exp(x[i]) : x[i];
   }
-  int rc = exp_residuals(&s->P, s->model_fn, pars_trial, fvec, model_out);
+  int rc = exp_residuals(&s->P, s->model_fn, pars_trial, fvec, model_out, failed);
   free(pars_trial);
   return rc;
 }
@@ -148,7 +158,16 @@ static int fit_fcn(void *p, int m, int n, const double *x, double *fvec, int ifl
   s->chunk_nfev++;
 
   /* fatal: allocation failure, not a numerical hiccup — abort. */
-  if (compute_residuals(s, x, fvec, NULL) < 0) return -1;
+  int failed = -1;
+  if (compute_residuals(s, x, fvec, NULL, &failed) < 0) return -1;
+  if (iflag == 1) {
+    /* a failed trial point is a rejected step (too many in a row stop the fit) */
+    if (exp_rejection_apply(&s->rej, m, fvec, failed, 0) != 0) return EXP_EVAL_FAILED;
+    if (failed < 0) memcpy(s->last_fvec, fvec, (size_t)m * sizeof(double));
+  } else if (failed >= 0) {
+    /* a failed finite-difference perturbation: no information, a zero column */
+    memcpy(fvec, s->last_fvec, (size_t)m * sizeof(double));
+  }
 
   /* Mid-chunk progress — see g_progress_fn's own doc comment. Fires on
    * both iflag==1 and iflag==2, unlike the target-reached check below:
@@ -234,7 +253,7 @@ static int fit_fcn(void *p, int m, int n, const double *x, double *fvec, int ifl
  * override index out of range, or a zero or non-finite target scale), -6 if
  * fit_idx has an index out of range or a repeated one, -7 if there are fewer
  * residuals (n_targets * n_points) than fitted parameters, which lmdif
- * refuses.
+ * refuses, -9 if the start's evaluation fails (fit_failed_experiment()).
  */
 int fit_init(int n_y, double *y0, int n_pars, double *pars, int n_fit, int *fit_idx,
              int *log_flags, int n_targets, int *target_kind, int *target_index,
@@ -271,10 +290,12 @@ int fit_init(int n_y, double *y0, int n_pars, double *pars, int n_fit, int *fit_
   s->fit_idx = (int *)malloc((size_t)(n_fit > 0 ? n_fit : 1) * sizeof(int));
   s->log_flags = (int *)malloc((size_t)(n_fit > 0 ? n_fit : 1) * sizeof(int));
   s->x = (double *)malloc((size_t)(n_fit > 0 ? n_fit : 1) * sizeof(double));
-  if (!s->pars || !s->fit_idx || !s->log_flags || !s->x) {
+  s->last_fvec = (double *)malloc((size_t)(exp_m(&s->P) > 0 ? exp_m(&s->P) : 1) * sizeof(double));
+  if (!s->pars || !s->fit_idx || !s->log_flags || !s->x || !s->last_fvec) {
     fit_session_free(s);
     return -1;
   }
+  exp_rejection_init(&s->rej);
   memcpy(s->pars, pars, (size_t)n_pars * sizeof(double));
   memcpy(s->fit_idx, fit_idx, (size_t)n_fit * sizeof(int));
   memcpy(s->log_flags, log_flags, (size_t)n_fit * sizeof(int));
@@ -300,24 +321,27 @@ int fit_init(int n_y, double *y0, int n_pars, double *pars, int n_fit, int *fit_
     }
   }
 
-  g_fit = s;
-
   /* Evaluate the residual at the starting point so the caller has a real
    * "before optimization" data point (fit_get_residual_norm()/fit_get_nfev()
    * are valid immediately after fit_init, reporting nfev=0 — this evaluation
    * is accounting-invisible, not counted against the optimizer's own budget,
-   * since it exists purely for reporting the initial state). */
+   * since it exists purely for reporting the initial state). A start whose
+   * evaluation fails is an error (-9, fit_failed_experiment names it). */
   {
-    int m = exp_m(&s->P);
-    double *fvec0 = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
-    if (fvec0) {
-      fit_fcn(NULL, m, n_fit, s->x, fvec0, 1);
-      double ss = 0.0;
-      for (int k = 0; k < m; k++) ss += fvec0[k] * fvec0[k];
-      s->last_residual_norm = sqrt(ss);
-      free(fvec0);
+    int m = exp_m(&s->P), failed = -1;
+    rc = compute_residuals(s, s->x, s->last_fvec, NULL, &failed);
+    if (rc != 0 || failed >= 0) {
+      fit_session_free(s);
+      g_init_failed_exp = failed;
+      return rc != 0 ? -1 : -9;
     }
+    exp_rejection_apply(&s->rej, m, s->last_fvec, -1, 0);
+    double ss = 0.0;
+    for (int k = 0; k < m; k++) ss += s->last_fvec[k] * s->last_fvec[k];
+    s->last_residual_norm = sqrt(ss);
   }
+  g_init_failed_exp = -1;
+  g_fit = s;
 
   return 0;
 }
@@ -345,6 +369,9 @@ int fit_init(int n_y, double *y0, int n_pars, double *pars, int n_fit, int *fit_
  *          -2 = FIT_TARGET_REACHED — residual norm crossed the caller's
  *            target_residual_norm (see fit_init); done, not an error,
  *            despite being negative like a real MINPACK failure;
+ *          -4 = EXP_EVAL_FAILED — EXP_MAX_REJECTED failed evaluations in a row
+ *            (fit_failed_experiment()); the parameters stay at the last
+ *            accepted point;
  *          -1 = allocation failure.
  */
 int fit_chunk(int maxfev) {
@@ -420,6 +447,7 @@ int fit_chunk(int maxfev) {
      * own (relative) convergence claims, but crossing the caller's absolute
      * target is a stronger, self-verifying signal that needs none of that. */
     if (info == FIT_TARGET_REACHED) break;
+    if (info == EXP_EVAL_FAILED) break;
 
     double diff = 0.0, base = 0.0;
     for (int i = 0; i < n; i++) {
@@ -466,6 +494,9 @@ int fit_chunk(int maxfev) {
 
 int fit_get_nfev(void) { return g_fit ? g_fit->total_nfev : 0; }
 
+/* As jacobian_failed_experiment, for fit_chunk / fit_init. */
+int fit_failed_experiment(void) { return g_fit ? g_fit->rej.failed_exp : g_init_failed_exp; }
+
 double fit_get_residual_norm(void) { return g_fit ? g_fit->last_residual_norm : 0.0; }
 
 /* Writes the current full parameter vector (fixed values unchanged, fitted
@@ -491,7 +522,7 @@ int fit_get_predictions(double *out) {
   size_t m = (size_t)exp_m(&s->P);
   double *fvec = (double *)malloc((m > 0 ? m : 1) * sizeof(double));
   if (!fvec) return -1;
-  int rc = compute_residuals(s, s->x, fvec, out);
+  int rc = compute_residuals(s, s->x, fvec, out, NULL);
   free(fvec);
   return rc;
 }

@@ -1,6 +1,6 @@
 Third-party code compiled into radau5.wasm and cvode.wasm, with its licences.
 radau5.wasm: RADAU5, DOP853, DOPRI5 (Hairer & Wanner), LSODA (SciPy) and cminpack.
-cvode.wasm: CVODE from SUNDIALS v7.9.0 (https://github.com/LLNL/sundials).
+cvode.wasm: CVODES from SUNDIALS v7.9.0 (https://github.com/LLNL/sundials).
 
 ==== HAIRER-LICENCE.txt ====
 

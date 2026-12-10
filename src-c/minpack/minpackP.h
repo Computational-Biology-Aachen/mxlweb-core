@@ -7,12 +7,21 @@
 #endif
 
 #include <float.h>
-#include <stddef.h> /* size_t, used for overflow-safe size checks */
+/* declare the functions remapped below before defining the macros */
+#include <math.h>
+#include <stdlib.h>
 
 #define double_EPSILON DBL_EPSILON
 #define double_MIN DBL_MIN
 #define double_MAX DBL_MAX
+/* For the IBM double-double long double (e.g. Linux ppc64le), LDBL_EPSILON is
+   the smallest denormal, since 1+x is representable for any x: its machine
+   precision is 2^-105 (106-bit mantissa). */
+#if LDBL_MANT_DIG == 106
+#define long_double_EPSILON 0x1p-105L
+#else
 #define long_double_EPSILON LDBL_EPSILON
+#endif
 #define long_double_MIN LDBL_MIN
 #define long_double_MAX LDBL_MAX
 #define float_EPSILON FLT_EPSILON
@@ -60,6 +69,12 @@
 #define min(a,b) ((a) <= (b) ? (a) : (b))
 #define max(a,b) ((a) >= (b) ? (a) : (b))
 #define abs(x) ((x) >= 0 ? (x) : -(x))
+/* qrfac and qform transform CMINPACK_BLOCK columns at a time (default 4).
+   It can be set at compile time: e.g. -DCMINPACK_BLOCK=8 is faster on arm64,
+   which has more floating-point registers. */
+#ifndef CMINPACK_BLOCK
+#define CMINPACK_BLOCK 4
+#endif
 #define TRUE_ (1)
 #define FALSE_ (0)
 

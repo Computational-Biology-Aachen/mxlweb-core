@@ -1,0 +1,272 @@
+/*
+ * op_tree.h — the op-tree executor shared by MxlPy (mxlpy-native) and mxlweb-core (wasm).
+ *
+ * C port of MxlPy's Python `analysis._ops.Executor`, op by op (MxlPy #296, ADR 0015 §4,
+ * docs/design/op-tree.md). A scenario tree is lowered by the host (Python or TS) to flat
+ * arrays: nodes in preorder, each with a range of ops. ot_run walks the tree depth first;
+ * every node starts from its parent's final state (a `from` continuation), so a shared
+ * prefix runs once. Each node carries:
+ *
+ *   x       the state (n_y)
+ *   p       the parameter vector (n_pars)
+ *   S       forward sensitivities dx/dθ (n_wrt x n_y, direction-major: S[r * n_y + i])
+ *   P       parameter sensitivities dp/dθ (n_wrt x n_pars, P[r * n_pars + q])
+ *   offset  the output clock's offset; clock = the run's local time (0 after RESTART)
+ *   stack   (p, P) saved by PUSH
+ *
+ * One structure per node: Edit is the host's job (it splits the tree there and maps the
+ * checkpoint with `_edit` semantics), so the ops below never change n_y or n_pars. Times
+ * are numbers (the host resolves expression times first).
+ *
+ * Semantics, as the Python executor:
+ *   - Each INTEGRATE / STEADY is a fresh IVP from the carried state. Ops are not coalesced.
+ *   - An INTEGRATE records exactly its grid (local times in [clock, t_end], ascending); a
+ *     time on a step's end belongs to that step (left limit), since the host gives each op
+ *     its own grid. A zero-length step (t_end == clock) records the carried state.
+ *   - Rows of a run are buffered and handed on by EMIT (with output time offset + local
+ *     time), dropped by DISCARD. EMIT then moves the offset by its shift (NaN: the clock).
+ *   - A failed op fails its node; its descendants are skipped (OT_SKIPPED).
+ *
+ * Derivatives (Phase 1): values only (n_wrt = 0) or forward sensitivities. A SET op
+ * carries S and P through compiled value functions and their gradients; an INTEGRATE
+ * integrates the augmented system from the carried (x, S); a STEADY uses the implicit
+ * function theorem with the conserved totals of the incoming state (or integrates the
+ * augmented system to convergence, the fit_experiments.h lowering).
+ *
+ * Reserved for Phases 2 and 3 (must be 0 / -1 now, else OT_UNSUPPORTED): an op's
+ * OT_FLAG_TAPE (record an adjoint tape) and its tau offset (dτ/dθ of a moving end time).
+ */
+#ifndef OP_TREE_H
+#define OP_TREE_H
+
+#include <stdint.h>
+
+#include "fit_experiments.h"
+
+/* ------------------------------------------------------------------ */
+/* Ops                                                                 */
+/* ------------------------------------------------------------------ */
+enum {
+  /* Set parameters, then variables. iargs:
+   *   [pre_fn, post_fn,
+   *    n_fp, fp_idx[n_fp],  n_fx, fx_idx[n_fx],     values of pre_fn, read before the op
+   *    n_cp, cp_idx[n_cp],  n_cx, cx_idx[n_cx],     constants, dargs[0 .. n_cp + n_cx)
+   *    n_qp, qp_idx[n_qp],  n_qx, qx_idx[n_qx]]     values of post_fn
+   * pre_fn (-1: none) is a function of the incoming (x, p) whose outputs are the fp, then
+   * the fx entries. post_fn (-1: none) is evaluated after the parameters (pre_fn's, then
+   * the constants) are set: the parameters an initial assignment computes, and with an
+   * `initialise` every variable's initial value. Variables (fx, cx) are set last, so a
+   * SET reads everything from the state before it, like the Python `_set`. */
+  OT_SET = 0,
+  /* A run starts: clock = 0, the row buffer is emptied. */
+  OT_RESTART = 1,
+  /* Integrate to dargs[0] = t_end, recording the grid dargs[1 .. 1 + n] (iargs[0] = n). */
+  OT_INTEGRATE = 2,
+  /* Integrate to a steady state; the clock doesn't move. iargs: [criterion, rel_norm,
+   * sens, n_rows, at_end]; dargs: [tol, t_max]. n_rows copies of the steady state are
+   * recorded at the clock, or with at_end at the local time the windows ended (T*:
+   * fit_experiments.h, whose adjoint integrates back from there). */
+  OT_STEADY = 3,
+  OT_PUSH = 4,       /* save (p, P) */
+  OT_POP = 5,        /* restore the last saved (p, P) */
+  OT_EMIT = 6,       /* hand on the run's rows; offset += dargs[0] (NaN: the clock) */
+  OT_EMIT_STATE = 7, /* one row of the current state at the output time offset */
+  OT_DISCARD = 8,    /* drop the run's rows */
+  OT_N_OPS
+};
+
+/* OT_STEADY criteria. */
+#define OT_SS_WINDOWS 0 /* MxlPy Native: windows of t_max (default 100) until
+                           ||y(t + w) - y(t)||_2 < tol (relative: ||(y2 - y1) / y1||_2),
+                           at most 1000 windows */
+#define OT_SS_RHS 1     /* fit_experiments.h: windows ending at 1, 10, 100, ... (capped at
+                           t_max) until ||f(y)|| / max(||y||, 1) < tol */
+/* OT_STEADY sensitivities. */
+#define OT_SS_SENS_IFT 0       /* implicit function theorem with the model's link matrix */
+#define OT_SS_SENS_INTEGRATE 1 /* the augmented system integrated to convergence */
+
+/* Op flags (reserved). */
+#define OT_FLAG_TAPE 1
+
+/* Node flags. */
+#define OT_NODE_RECORD 1     /* hand its emitted rows to the sink */
+#define OT_NODE_CHECKPOINT 2 /* hand its final state to the sink */
+
+/* Node status. */
+#define OT_OK 0
+#define OT_SKIPPED 1 /* an ancestor failed (or was never run) */
+/* Failures: a negative solver code, or one of these. */
+#define OT_NOT_CONVERGED (-100) /* no steady state within the windows */
+#define OT_NO_MEMORY (-101)
+#define OT_BAD_TREE (-102)      /* inconsistent arrays, an index out of range */
+#define OT_UNSUPPORTED (-103)   /* a reserved slot is used, a function is missing */
+#define OT_CHAIN (-104)         /* dp/dθ of a parameter without a compiled direction */
+#define OT_SINGULAR (-105)      /* steady-state sensitivities: [J; L] is rank deficient */
+#define OT_NONFINITE (-106)     /* a SET value or its gradient isn't finite */
+#define OT_POP_EMPTY (-107)
+#define OT_ABORTED (-199)       /* internal: a sink returned nonzero */
+
+/* ------------------------------------------------------------------ */
+/* Model handles                                                       */
+/* ------------------------------------------------------------------ */
+
+/* A value function of a SET (DerivedFn's calling convention: fn(n_y, t, x, out, p)) and
+ * its gradient, which writes per output [d/dx (n_y), d/dp (n_pars)]. grad may be NULL
+ * for values-only runs. */
+typedef struct {
+  DerivedFn fn;
+  DerivedFn grad;
+} OtValueFn;
+
+/* One model structure: everything the executor calls. Borrowed, never freed by ot_run. */
+typedef struct {
+  int n_y;
+  int n_pars;
+  ModelFn rhs; /* f(x, p), n_y outputs */
+  ModelFn jac; /* df/dx, column-major n_y x n_y; NULL: finite differences */
+  /* Forward sensitivities (unused when n_wrt = 0). Directions of the augmented RHS
+   * (n_y (1 + n_dir) values, direction-major): direction j < n_dir_p gets
+   * J s_j + df/dp[dir_par[j]], the rest J s_j. */
+  int n_dir_p;
+  const int *dir_par;   /* n_dir_p parameter indices */
+  ModelFn aug_direct;   /* n_dir_p directions; used while dp/dθ maps direction r to
+                           dir_par[r] exactly (n_wrt == n_dir_p), seeded with S */
+  ModelFn aug_general;  /* n_dir_p + n_wrt directions: the parameter directions from 0,
+                           the state directions seeded with S, S = D_p (dp/dθ) + D_s */
+  /* Conserved totals (OT_SS_SENS_IFT): n_link x n_y, row-major. */
+  int n_link;
+  const double *link;
+  int n_fns;
+  const OtValueFn *fns; /* SET's value functions */
+  /* Derived values of fit targets (fit_experiments.h's DerivedFn and its gradient
+   * [d/dx (n_y), d/dp (n_pars)] per output); unused by ot_run. */
+  int n_derived;
+  DerivedFn derived, derived_grad;
+} OtModel;
+
+/* ------------------------------------------------------------------ */
+/* The tree                                                            */
+/* ------------------------------------------------------------------ */
+typedef struct {
+  int n_nodes;
+  const int *parent;   /* preorder: parent[k] < k, -1 for a root */
+  const int *model;    /* model handle index per node (a child's equals its parent's) */
+  const int *flags;    /* OT_NODE_* */
+  const int *op_start; /* first op of node k */
+  const int *op_count;
+  int n_ops;
+  const int *op_code;
+  const int *op_flags; /* OT_FLAG_*, NULL: all 0 */
+  const int *op_tau;   /* reserved dτ/dθ offsets into dargs, NULL: all -1 */
+  const int *op_iarg;  /* offset into iargs */
+  const int *op_darg;  /* offset into dargs */
+  int n_iargs;
+  const int *iargs;
+  int n_dargs;
+  const double *dargs;
+} OtTree;
+
+/* A state, as handed to roots and back to the sink. S and P are NULL when n_wrt = 0. */
+typedef struct {
+  double *x;
+  double *p;
+  double *S;
+  double *P;
+  double offset;
+  double clock;
+} OtState;
+
+/* The start of each root, in root order (borrowed, read only). */
+typedef struct {
+  int n_roots;
+  const OtState *states;
+} OtStart;
+
+typedef struct {
+  int solver_id; /* SOLVER_* of fit_experiments.h */
+  double rtol, atol;
+  int nmax;  /* steps per integration, <= 0: 500000 */
+  int n_wrt; /* 0: values only */
+} OtOptions;
+
+/* What ot_run hands back, in tree order. Any callback may be NULL. */
+typedef struct {
+  void *ctx;
+  /* One emitted row of a recorded node, in order (EMIT flushes the run's rows, EMIT_STATE
+   * and STEADY's rows count as the op's run). op recorded it; t_out = offset + t_local; p
+   * and P are those of that op. Nonzero aborts ot_run with that value. */
+  int (*row)(void *ctx, int node, int op, double t_out, double t_local, const double *x,
+             const double *S, const double *p, const double *P);
+  /* After a node: its status and, if OT_NODE_CHECKPOINT and it succeeded, its final
+   * state (else NULL). Every node is reported, skipped ones too. */
+  int (*node_done)(void *ctx, int node, int status, const OtState *state);
+  /* fit_experiments.h's ExpTrajFn: if set, every INTEGRATE / STEADY of a recorded node
+   * records every accepted step (all windows of a steady state) instead of its grid and
+   * passes them here; the grid rows are then interpolated linearly between the steps (the
+   * adjoint's trajectory). A zero-length INTEGRATE passes none (out_n = 0). */
+  int (*traj)(void *ctx, int node, int op, const double *p, int out_n, const double *out_t,
+              const double *out_y);
+} OtSink;
+
+/* Checks the tree against the models and options: 0 or OT_BAD_TREE / OT_UNSUPPORTED. */
+int ot_check(const OtModel *models, int n_models, const OtTree *tree, const OtOptions *opt);
+
+/* Runs the tree. Returns 0 (node failures are reported per node through the sink), a
+ * nonzero sink return value, OT_NO_MEMORY, or ot_check's code. */
+int ot_run(const OtModel *models, int n_models, const OtTree *tree, const OtStart *start,
+           const OtOptions *opt, const OtSink *sink);
+
+/* ------------------------------------------------------------------ */
+/* Model handles                                                       */
+/* ------------------------------------------------------------------ */
+/* A host registers each compiled model structure once and refers to it by handle (ABI 9:
+ * replaces the single model of the global setters). Functions are function pointers
+ * natively and table indices in wasm. The arrays are copied. Returns the handle (>= 0), -1
+ * out of memory, -2 invalid arguments. */
+int ot_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n_dir_p,
+                 const int *dir_par, intptr_t aug_direct, intptr_t aug_general, int n_link,
+                 const double *link, int n_fns, const intptr_t *fns, const intptr_t *grads,
+                 int n_derived, intptr_t derived, intptr_t derived_grad);
+/* Frees a handle (its slot is reused). 0, or -1 if it isn't one. */
+int ot_model_remove(int handle);
+void ot_model_clear(void);
+/* The model of a handle, NULL if it isn't one. */
+const OtModel *ot_model_get(int handle);
+
+/* ------------------------------------------------------------------ */
+/* Flat entry point                                                    */
+/* ------------------------------------------------------------------ */
+/*
+ * ot_run_tree — ot_run over the models of handles[node_model[k]] with flat arrays (the
+ * OtTree fields; op_flags / op_tau may be NULL). Root r starts from root_x / root_p (each
+ * root's model's n_y / n_pars values, concatenated in root order), root_S / root_P (n_wrt
+ * times those, NULL: 0) and root_offset (NULL: 0). The results stay until ot_result_free
+ * (or the next ot_run_tree): every emitted row and every node's status and final state.
+ * Returns ot_run's code.
+ */
+int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *parent,
+                const int *node_model, const int *flags, const int *op_start,
+                const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs,
+                const int *iargs, int n_dargs, const double *dargs, const double *root_x,
+                const double *root_p, const double *root_S, const double *root_P,
+                const double *root_offset, int solver_id, double rtol, double atol, int nmax,
+                int n_wrt);
+/* Rows of the last ot_run_tree, and the lengths of their x / p values summed over the rows
+ * (each row has its node's model's n_y / n_pars). */
+int ot_result_rows(void);
+int ot_result_x_len(void);
+int ot_result_p_len(void);
+/* Copies the rows out (any pointer may be NULL): node, op, output and local time per row;
+ * x and p concatenated; S (n_wrt n_y per row) and P (n_wrt n_pars per row) concatenated. */
+void ot_result_get_rows(int *node, int *op, double *t_out, double *t_local, double *x,
+                        double *p, double *S, double *P);
+/* Every node's status (OT_OK, OT_SKIPPED or a negative failure code). */
+void ot_result_get_status(int *status);
+/* The final state of node k if it had OT_NODE_CHECKPOINT and succeeded: x, p (its model's
+ * sizes), S, P (NULL to skip), offset and clock. 0, or -1 if there is none. */
+int ot_result_get_checkpoint(int k, double *x, double *p, double *S, double *P,
+                             double *offset_clock);
+void ot_result_free(void);
+
+#endif

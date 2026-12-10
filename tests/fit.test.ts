@@ -62,6 +62,7 @@ interface FitModule {
   _fit_get_params(outPtr: number): void;
   _fit_get_predictions(outPtr: number): number;
   _fit_free(): void;
+  _fit_failed_experiment(): number;
   _init_output(capacity: number, dim: number): void;
   _free_output(): void;
   _get_out_n(): number;
@@ -517,22 +518,17 @@ describe("fit_wrapper.c: steady states", () => {
     );
   });
 
-  it("penalizes a steady state that never converges instead of failing", () => {
-    // k ~ 0: Y grows linearly and never settles within ssTMax.
+  it("refuses a start whose steady state never converges", () => {
+    // k ~ 0: Y grows linearly and never settles within ssTMax. A failed
+    // evaluation is a rejected step; at the start there is nothing to fall
+    // back to, so fit_init fails (-9) and names the experiment.
     const { rc, dispose } = initFit(
       ssSetup("state", 1e-9, { ssTMax: 10, fitIdx: [] }),
     );
-    expect(rc).toBe(0);
-    const residualNorm = mod._fit_get_residual_norm();
-    const outPtr = mod._malloc(conditions.length * 8);
-    mod._fit_get_predictions(outPtr);
-    const predictions = Array.from(
-      mod.HEAPF64.subarray(outPtr / 8, outPtr / 8 + conditions.length),
-    );
-    mod._free(outPtr);
+    const failed = mod._fit_failed_experiment();
     dispose();
-    expect(residualNorm).toBeCloseTo(1e3 * Math.sqrt(conditions.length), 6);
-    expect(predictions.every(Number.isNaN)).toBe(true);
+    expect(rc).toBe(-9);
+    expect(failed).toBe(0);
   });
 });
 

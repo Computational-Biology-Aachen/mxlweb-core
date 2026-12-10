@@ -1,6 +1,5 @@
 /* ----------------------------------------------------------------
  * Programmer(s): Daniel R. Reynolds @ UMBC
- *                Scott D. Cohen, Alan C. Hindmarsh and
  *                Radu Serban @ LLNL
  * ----------------------------------------------------------------
  * SUNDIALS Copyright Start
@@ -16,11 +15,11 @@
  * SPDX-License-Identifier: BSD-3-Clause
  * SUNDIALS Copyright End
  * ----------------------------------------------------------------
- * This is the header file for CVODE's linear solver interface.
+ * This is the header file for CVODES' linear solver interface.
  * ----------------------------------------------------------------*/
 
-#ifndef _CVLS_H
-#define _CVLS_H
+#ifndef _CVSLS_H
+#define _CVSLS_H
 
 #include <sundials/sundials_direct.h>
 #include <sundials/sundials_iterative.h>
@@ -46,6 +45,15 @@ extern "C" {
 #define CVLS_JACFUNC_RECVR   -7
 #define CVLS_SUNMAT_FAIL     -8
 #define CVLS_SUNLS_FAIL      -9
+
+/* Return values for the adjoint module */
+
+#define CVLS_NO_ADJ     -101
+#define CVLS_LMEMB_NULL -102
+
+/*=================================================================
+  Forward problems
+  =================================================================*/
 
 /*=================================================================
   CVLS user-supplied function prototypes
@@ -126,6 +134,115 @@ SUNDIALS_EXPORT int CVodeGetLinSolveStats(void* cvode_mem, long int* njevals,
                                           long int* njtsetups, long int* njtimes);
 SUNDIALS_EXPORT int CVodeGetLastLinFlag(void* cvode_mem, long int* flag);
 SUNDIALS_EXPORT char* CVodeGetLinReturnFlagName(long int flag);
+
+/*=================================================================
+  Backward problems
+  =================================================================*/
+
+/*=================================================================
+  CVLS user-supplied function prototypes
+  =================================================================*/
+
+typedef int (*CVLsJacFnB)(sunrealtype t, N_Vector y, N_Vector yB, N_Vector fyB,
+                          SUNMatrix JB, void* user_dataB, N_Vector tmp1B,
+                          N_Vector tmp2B, N_Vector tmp3B);
+
+typedef int (*CVLsJacFnBS)(sunrealtype t, N_Vector y, N_Vector* yS_1d,
+                           N_Vector yB, N_Vector fyB, SUNMatrix JB,
+                           void* user_dataB, N_Vector tmp1B, N_Vector tmp2B,
+                           N_Vector tmp3B);
+
+typedef int (*CVLsPrecSetupFnB)(sunrealtype t, N_Vector y, N_Vector yB,
+                                N_Vector fyB, sunbooleantype jokB,
+                                sunbooleantype* jcurPtrB, sunrealtype gammaB,
+                                void* user_dataB);
+
+typedef int (*CVLsPrecSetupFnBS)(sunrealtype t, N_Vector y, N_Vector* yS_1d,
+                                 N_Vector yB, N_Vector fyB, sunbooleantype jokB,
+                                 sunbooleantype* jcurPtrB, sunrealtype gammaB,
+                                 void* user_dataB);
+
+typedef int (*CVLsPrecSolveFnB)(sunrealtype t, N_Vector y, N_Vector yB,
+                                N_Vector fyB, N_Vector rB, N_Vector zB,
+                                sunrealtype gammaB, sunrealtype deltaB, int lrB,
+                                void* user_dataB);
+
+typedef int (*CVLsPrecSolveFnBS)(sunrealtype t, N_Vector y, N_Vector* yS_1d,
+                                 N_Vector yB, N_Vector fyB, N_Vector rB,
+                                 N_Vector zB, sunrealtype gammaB,
+                                 sunrealtype deltaB, int lrB, void* user_dataB);
+
+typedef int (*CVLsJacTimesSetupFnB)(sunrealtype t, N_Vector y, N_Vector yB,
+                                    N_Vector fyB, void* user_dataB);
+
+typedef int (*CVLsJacTimesSetupFnBS)(sunrealtype t, N_Vector y, N_Vector* yS_1d,
+                                     N_Vector yB, N_Vector fyB, void* user_dataB);
+
+typedef int (*CVLsJacTimesVecFnB)(N_Vector vB, N_Vector JvB, sunrealtype t,
+                                  N_Vector y, N_Vector yB, N_Vector fyB,
+                                  void* user_dataB, N_Vector tmpB);
+
+typedef int (*CVLsJacTimesVecFnBS)(N_Vector vB, N_Vector JvB, sunrealtype t,
+                                   N_Vector y, N_Vector* yS_1d, N_Vector yB,
+                                   N_Vector fyB, void* user_dataB, N_Vector tmpB);
+
+typedef int (*CVLsLinSysFnB)(sunrealtype t, N_Vector y, N_Vector yB,
+                             N_Vector fyB, SUNMatrix AB, sunbooleantype jokB,
+                             sunbooleantype* jcurB, sunrealtype gammaB,
+                             void* user_dataB, N_Vector tmp1B, N_Vector tmp2B,
+                             N_Vector tmp3B);
+
+typedef int (*CVLsLinSysFnBS)(sunrealtype t, N_Vector y, N_Vector* yS_1d,
+                              N_Vector yB, N_Vector fyB, SUNMatrix AB,
+                              sunbooleantype jokB, sunbooleantype* jcurB,
+                              sunrealtype gammaB, void* user_dataB,
+                              N_Vector tmp1B, N_Vector tmp2B, N_Vector tmp3B);
+
+/*=================================================================
+  CVLS Exported functions
+  =================================================================*/
+
+SUNDIALS_EXPORT int CVodeSetLinearSolverB(void* cvode_mem, int which,
+                                          SUNLinearSolver LS, SUNMatrix A);
+
+/*-----------------------------------------------------------------
+  Each CVodeSet***B or CVodeSet***BS function below links the
+  main CVODES integrator with the corresponding CVSLS
+  optional input function for the backward integration.
+  The 'which' argument is the int returned by CVodeCreateB.
+  -----------------------------------------------------------------*/
+
+SUNDIALS_EXPORT int CVodeSetJacFnB(void* cvode_mem, int which, CVLsJacFnB jacB);
+SUNDIALS_EXPORT int CVodeSetJacFnBS(void* cvode_mem, int which,
+                                    CVLsJacFnBS jacBS);
+
+SUNDIALS_EXPORT int CVodeSetEpsLinB(void* cvode_mem, int which,
+                                    sunrealtype eplifacB);
+
+SUNDIALS_EXPORT int CVodeSetLSNormFactorB(void* arkode_mem, int which,
+                                          sunrealtype nrmfacB);
+
+SUNDIALS_EXPORT int CVodeSetLinearSolutionScalingB(void* cvode_mem, int which,
+                                                   sunbooleantype onoffB);
+
+SUNDIALS_EXPORT int CVodeSetPreconditionerB(void* cvode_mem, int which,
+                                            CVLsPrecSetupFnB psetB,
+                                            CVLsPrecSolveFnB psolveB);
+SUNDIALS_EXPORT int CVodeSetPreconditionerBS(void* cvode_mem, int which,
+                                             CVLsPrecSetupFnBS psetBS,
+                                             CVLsPrecSolveFnBS psolveBS);
+
+SUNDIALS_EXPORT int CVodeSetJacTimesB(void* cvode_mem, int which,
+                                      CVLsJacTimesSetupFnB jtsetupB,
+                                      CVLsJacTimesVecFnB jtimesB);
+SUNDIALS_EXPORT int CVodeSetJacTimesBS(void* cvode_mem, int which,
+                                       CVLsJacTimesSetupFnBS jtsetupBS,
+                                       CVLsJacTimesVecFnBS jtimesBS);
+
+SUNDIALS_EXPORT int CVodeSetLinSysFnB(void* cvode_mem, int which,
+                                      CVLsLinSysFnB linsys);
+SUNDIALS_EXPORT int CVodeSetLinSysFnBS(void* cvode_mem, int which,
+                                       CVLsLinSysFnBS linsys);
 
 #ifdef __cplusplus
 }

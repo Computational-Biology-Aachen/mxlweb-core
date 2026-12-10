@@ -1,4 +1,3 @@
-/* Vendored from devernay/cminpack (BSD-like, see COPYRIGHT.txt) — do not hand-edit numerics. */
 #include "cminpack.h"
 #include <math.h>
 #include "cminpackP.h"

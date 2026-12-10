@@ -1,0 +1,20 @@
+/* The test models of the op-tree conformance vectors (the JSON files next to this one), defined in C.
+ * Each vector names one by its `model`; every host (mxl-solvers, mxlpy-native, MxlPy,
+ * mxlweb-core) builds the same model from the vector's `definition` (expressions) and runs
+ * the vectors through its executor. */
+#ifndef CONFORMANCE_MODELS_H
+#define CONFORMANCE_MODELS_H
+
+#include "op_tree.h"
+
+/* The model called name with these sensitivity directions (parameter indices, n_dir of
+ * them; the augmented RHS reads them from a static, so one model is set up at a time).
+ * Returns 0, or -1 for an unknown name / too many directions. */
+int conformance_model(const char *name, int n_dir, const int *dir_par, OtModel *out);
+/* Names of the model's variables / parameters / SET value functions (the order of its x,
+ * p and fns), NULL past the end. */
+const char *conformance_variable(const char *name, int i);
+const char *conformance_parameter(const char *name, int i);
+const char *conformance_fn_name(const char *name, int i);
+
+#endif
