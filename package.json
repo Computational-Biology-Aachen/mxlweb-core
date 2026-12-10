@@ -41,6 +41,11 @@
       "types": "./src/workers/index.ts",
       "default": "./dist/workers/index.js"
     },
+    "./analysis": {
+      "svelte": "./src/analysis/index.ts",
+      "types": "./src/analysis/index.ts",
+      "default": "./dist/analysis/index.js"
+    },
     "./fit": {
       "svelte": "./src/fit/index.ts",
       "types": "./src/fit/index.ts"
