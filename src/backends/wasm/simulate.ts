@@ -328,9 +328,10 @@ export async function simulate(
       // it: the state moves by less than `tol` over a whole step of length 100.
       const tol = steadyState.tol ?? DEFAULT_SS_TOL;
       const tMax = steadyState.tMax ?? DEFAULT_SS_T_MAX;
-      let t = 0;
+      const t0 = req.tStart ?? 0;
+      let t = t0;
       for (;;) {
-        if (t >= tMax) {
+        if (t - t0 >= tMax) {
           throw new Error(`No steady state within t=${tMax} (tol=${tol})`);
         }
         const before = Array.from(y);
@@ -379,7 +380,8 @@ export async function simulate(
         t = seg.t_end;
       }
     } else {
-      const result = tEval ? segment(0, tEnd, tEval) : segment(0, tEnd);
+      const t0 = req.tStart ?? 0;
+      const result = tEval ? segment(t0, tEnd, tEval) : segment(t0, tEnd);
       const out = tEval
         ? result
         : resampleUniform(result.time, result.y, nTimePoints);

@@ -65,6 +65,12 @@ export interface SimulationRequest {
    * method; times outside the span or out of order are an error.
    */
   tEval?: number[];
+  /**
+   * Start time of the integration (default 0), so a model reading `time` sees
+   * it: `tEval` then lies inside [tStart, tEnd], and a steady state starts its
+   * windows there. WASM only, without `protocol`.
+   */
+  tStart?: number;
   /** Integrate until steady, returning that one state. WASM only. */
   steadyState?: { tol?: number; tMax?: number };
   /** Also return dy/dt at each output point. WASM only. */

@@ -1,4 +1,5 @@
 import type { SimulationRequest, SimulationResult } from "../index.js";
+import type { TreeRequest } from "../backends/wasm/opTree.js";
 import { getWorkerBasePath, isBrowser } from "./env.js";
 
 export type {
@@ -60,7 +61,7 @@ export class WorkerManager {
     };
   }
 
-  postMessage(data: SimulationRequest) {
+  postMessage(data: SimulationRequest | TreeRequest) {
     if (!this.worker) {
       console.error("Worker not initialized");
       return;

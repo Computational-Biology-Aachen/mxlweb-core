@@ -1,4 +1,5 @@
 import { isBrowser } from "./env.js";
+import type { TreeRequest } from "../backends/wasm/opTree.js";
 import type {
   ErrorHandler,
   MessageHandler,
@@ -10,7 +11,7 @@ import { WorkerManager } from "./workerStore.js";
 export class WorkerPool {
   private workers: WorkerManager[] = [];
   private idleWorkers: WorkerManager[] = [];
-  private jobQueue: SimulationRequest[] = [];
+  private jobQueue: Array<SimulationRequest | TreeRequest> = [];
   private messageHandlers = new Set<MessageHandler>();
   private errorHandlers = new Set<ErrorHandler>();
 
@@ -43,7 +44,7 @@ export class WorkerPool {
     worker.postMessage(job);
   }
 
-  postMessage(data: SimulationRequest) {
+  postMessage(data: SimulationRequest | TreeRequest) {
     if (this.idleWorkers.length > 0) {
       const worker = this.idleWorkers.shift()!;
       worker.postMessage(data);

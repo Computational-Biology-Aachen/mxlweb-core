@@ -72,6 +72,11 @@
       "types": "./src/backends/wasm/simulate.ts",
       "default": "./dist/backends/wasm/simulate.js"
     },
+    "./backends/wasm/opTree": {
+      "svelte": "./src/backends/wasm/opTree.ts",
+      "types": "./src/backends/wasm/opTree.ts",
+      "default": "./dist/backends/wasm/opTree.js"
+    },
     "./backends/wasm/node": "./src/backends/wasm/nodeLoader.ts",
     "./backends/wasm/wasmWorker": {
       "svelte": "./src/backends/wasm/wasmWorker.ts",

@@ -20,6 +20,7 @@ import {
   irToPython,
   irToWat,
   irToWatDerived,
+  irToWatValues,
   renameIR,
   type ModelIR,
 } from "./modelIr.js";
@@ -1645,6 +1646,16 @@ export abstract class ModelBuilderBase {
   buildWatDerivedGrad(selectedDerived: string[], thetaNames: string[]): string {
     const { ir, names } = this.codegenIR();
     return irToDerivedGradWat(ir, names(selectedDerived), names(thetaNames));
+  }
+
+  /**
+   * WAT module computing `values`, expressions over this model's variable and
+   * parameter ids (op-tree SET value functions, `irToWatValues`).
+   */
+  buildWatValues(values: Base[]): string {
+    const ids = this.getCodegenNames();
+    const rename = nameRenamer(ids);
+    return irToWatValues(this.codegenIR().ir, values.map(rename));
   }
 
   /** WAT module computing `selectedDerived` (see ADR 0004 in the mxlweb repo). */

@@ -16,6 +16,9 @@
  *      e. Evaluate derived variables in JS
  *      f. Protocol: repeat per segment with updated pars
  *   3. Post SimulationResult
+ *
+ * A `{type: "opTree"}` message (opTree.ts `TreeRequest`) runs one call of the
+ * op-tree executor on radau5.wasm instead and posts a `TreeResult`.
  */
 
 import type {
@@ -28,14 +31,16 @@ import {
   loadCvode,
   loadRadau,
   RuntimeSlot,
+  type EmscriptenModule,
   type SimulationModule,
 } from "./wasmLoader.js";
+import { runTree, type TreeRequest, type TreeResult } from "./opTree.js";
 import { runtimeFor, simulate } from "./simulate.js";
 export {}; // make it a module
 
 let basePath = "";
 // Rebuilt after a trap (RuntimeSlot), so a trapped solve can't poison the next
-const radau = new RuntimeSlot<SimulationModule>(() => loadRadau(basePath));
+const radau = new RuntimeSlot<EmscriptenModule>(() => loadRadau(basePath));
 const cvode = new RuntimeSlot<SimulationModule>(() => loadCvode(basePath));
 
 function postError(requestId: string, err: SimulationError) {
@@ -47,6 +52,22 @@ onmessage = async function (event: MessageEvent) {
     basePath = event.data.basePath || "";
     radau.drop();
     void radau.get();
+    return;
+  }
+
+  if (event.data.type === "opTree") {
+    const req = event.data as TreeRequest;
+    try {
+      const result = await radau.run((m) =>
+        runTree(m, req, (wat) => compileModel(wat, m, basePath)),
+      );
+      postMessage({ ...result, requestId: req.requestId } as TreeResult);
+    } catch (e) {
+      postMessage({
+        requestId: req.requestId,
+        err: { message: e instanceof Error ? e.message : String(e) },
+      });
+    }
     return;
   }
 

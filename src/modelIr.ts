@@ -365,6 +365,31 @@ export function irToWatDerived(ir: ModelIR, selectedDerived: string[]): string {
 }
 
 /**
+ * irToWatValues — a derived-shaped WAT module (`buildDerivedWat`) writing
+ * `values` (in order) from (t, y, pars): the value functions of the op-tree
+ * executor's SET op (op_tree.h `OtValueFn`), e.g. `param.k = init.x / 4`.
+ * Expressions may only read variables, parameters and `time`.
+ */
+export function irToWatValues(ir: ModelIR, values: Base[]): string {
+  const known = new Set([...ir.varNames, ...ir.parNames, "time"]);
+  for (const v of values) {
+    for (const name of v.getSymbols(new Set())) {
+      if (!known.has(name)) {
+        throw new Error(
+          `a SET value reads "${name}", not a variable or parameter`,
+        );
+      }
+    }
+  }
+  return buildDerivedWat(
+    values.map((expr, i) => ({ name: `__value_${i}`, expr })),
+    ir.varNames,
+    ir.parNames,
+    "time",
+  );
+}
+
+/**
  * Reverse-mode gradients of the derived fit targets `selectedDerived` — the
  * `derivedGradWat` the gradient fit backends need for derived targets (ADR
  * 0009): for each key, `∂d/∂y_m` for every state variable then `∂d/∂θ_j`
