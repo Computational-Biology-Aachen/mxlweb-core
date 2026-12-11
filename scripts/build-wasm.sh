@@ -53,7 +53,7 @@ ls -l static/wasm/
 # against the size committed before this build (git HEAD).
 if old=$(git cat-file -s HEAD:static/wasm/cvode.wasm 2>/dev/null); then
   new=$(stat -c %s static/wasm/cvode.wasm)
-  echo "cvode.wasm: $old -> $new bytes ($(( (new - old) * 100 / old ))%)"
+  echo "cvode.wasm: $old -> $new bytes, $(awk "BEGIN { printf \"%+.1f\", ($new - $old) / 1024 }") KB ($(( (new - old) * 100 / old ))%)"
   if (( new * 2 > old * 3 )); then
     echo "cvode.wasm grew by more than 50% over HEAD's" >&2
     exit 1
