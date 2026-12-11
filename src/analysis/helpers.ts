@@ -209,3 +209,19 @@ export function expandResponse(name: string, mca: Mca) {
   };
   return { scenarios, table };
 }
+
+/** RADAU5 rejects rtol <= 10 * UROUND (UROUND 1e-16); it runs at this instead. */
+const RADAU5_MIN_RTOL = 1e-14;
+
+/**
+ * The tolerances that make RADAU5 run at `rtol` and `atol`: it solves at
+ * 0.1 * rtol^(2/3) (keeping atol / rtol), so at a file's rtol = 1e-8 it would
+ * run at 4.6e-7. This is the inverse, as MxlPy's
+ * `analysis._integrator.radau5_tolerances`, so both run a file at the same
+ * solver tolerances. Clamped to RADAU5's lower limit (MxlPy switches to Scipy
+ * there).
+ */
+export function radau5Tolerances(rtol: number, atol: number): [number, number] {
+  const r = Math.max((10 * rtol) ** 1.5, RADAU5_MIN_RTOL);
+  return [r, (r * atol) / rtol];
+}

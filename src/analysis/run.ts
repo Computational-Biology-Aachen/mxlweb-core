@@ -10,7 +10,7 @@ import { SteadyStateModelBuilder } from "../steadyStateModelBuilder.js";
 import type { Executor, SolverSettings } from "./executor.js";
 import { evaluate, parse, toMathml, type Value } from "./expr.js";
 import { eigenvalues } from "./eigen.js";
-import { expandScans, MCA_DEFAULTS } from "./helpers.js";
+import { expandScans, MCA_DEFAULTS, radau5Tolerances } from "./helpers.js";
 import { executeTrees, type ScenarioOutcome } from "./host.js";
 import { evalColumn, OPS, type Frame } from "./ops.js";
 import { bindDurations, lower } from "./tree.js";
@@ -215,11 +215,15 @@ function execute(
   const { validation, base, executor, options } = ctx;
   return executeTrees(lower(scenarios, validation.simulate), {
     modelFor: (edits) => editedModel(base, edits, validation.data),
-    solverFor: (s): SolverSettings => ({
-      method: options.method ?? "radau5",
-      rtol: s.rtol ?? validation.rtol ?? 1e-8,
-      atol: s.atol ?? validation.atol ?? 1e-8,
-    }),
+    solverFor: (s): SolverSettings => {
+      const method = options.method ?? "radau5";
+      const rtol = s.rtol ?? validation.rtol ?? 1e-8;
+      const atol = s.atol ?? validation.atol ?? 1e-8;
+      // RADAU5 runs at the file's tolerances, as in MxlPy
+      const [r, a] =
+        method === "radau5" ? radau5Tolerances(rtol, atol) : [rtol, atol];
+      return { method, rtol: r, atol: a };
+    },
     executor,
     concurrency: options.concurrency ?? 1,
     returnRhs: validation.returnRhs ?? false,
