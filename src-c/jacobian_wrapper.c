@@ -238,6 +238,38 @@ typedef struct {
 /* The experiment that failed jacobian_init's start evaluation (-9), -1 otherwise. */
 static int g_init_failed_exp = -1;
 
+/* Host experiments for the next jacobian_init_tree (jacobian_tree_host). */
+static int g_host_n = 0;
+static int *g_host_m = NULL;
+static intptr_t g_host_fn = 0;
+
+static void host_pending_free(void) {
+  free(g_host_m);
+  g_host_m = NULL;
+  g_host_n = 0;
+  g_host_fn = 0;
+}
+
+/*
+ * jacobian_tree_host — host experiments for the next jacobian_init_tree (fit_tree.h's
+ * tree_problem_set_host, MxlPy #296): n_host conditions the executor can't run, with
+ * host_m[h] residual rows each after the data rows, evaluated by fn (a function pointer
+ * natively, a table index in wasm). The next jacobian_init_tree consumes (and clears) them,
+ * also when it fails. Returns 0, -1 out of memory, -3 invalid arguments.
+ */
+int jacobian_tree_host(int n_host, int *host_m, intptr_t fn) {
+  host_pending_free();
+  if (n_host < 0 || (n_host > 0 && (!host_m || !fn))) return -3;
+  for (int h = 0; h < n_host; h++)
+    if (host_m[h] < 0) return -3;
+  g_host_m = (int *)malloc((size_t)(n_host > 0 ? n_host : 1) * sizeof(int));
+  if (!g_host_m) return -1;
+  if (n_host > 0) memcpy(g_host_m, host_m, (size_t)n_host * sizeof(int));
+  g_host_n = n_host;
+  g_host_fn = fn;
+  return 0;
+}
+
 static JacobianSession *g_jac = NULL;
 
 static void jacobian_session_free(JacobianSession *s) {
@@ -818,6 +850,7 @@ int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, in
     free(s);
     free(identity);
     prior_table_free(&g_pending_priors);
+    host_pending_free();
     return -1;
   }
   s->priors = g_pending_priors;
@@ -828,6 +861,8 @@ int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, in
                              dargs, root_x, root_p, n_theta, theta_idx, n_targets, target_kind,
                              target_index, target_scale, obs_off, obs_n, n_points, data_y,
                              solver_id, rtol, atol);
+  if (rc == 0 && g_host_n > 0) rc = tree_problem_set_host(s->tree, g_host_n, g_host_m, g_host_fn);
+  host_pending_free();
   if (rc != 0) {
     free(identity);
     jacobian_session_free(s);

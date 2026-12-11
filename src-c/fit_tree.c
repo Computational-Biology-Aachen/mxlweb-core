@@ -38,6 +38,11 @@ struct TreeProblem {
   int *rows_seen;
   int max_derived, max_g;
   double *derived, *grad;
+  /* host experiments (tree_problem_set_host) */
+  int n_host, host_rows;
+  int *host_m, *host_off;
+  HostExpFn host_fn;
+  double *host_res, *host_jac;
 };
 
 void tree_problem_free(TreeProblem *Q) {
@@ -74,10 +79,61 @@ void tree_problem_free(TreeProblem *Q) {
   free(Q->rows_seen);
   free(Q->derived);
   free(Q->grad);
+  free(Q->host_m);
+  free(Q->host_off);
+  free(Q->host_res);
+  free(Q->host_jac);
   free(Q);
 }
 
-int tree_m(const TreeProblem *Q) { return Q->n_targets * Q->n_points; }
+int tree_m(const TreeProblem *Q) { return Q->n_targets * Q->n_points + Q->host_rows; }
+
+int tree_problem_set_host(TreeProblem *Q, int n_host, const int *host_m, intptr_t fn) {
+  if (!Q || n_host < 0 || (n_host > 0 && (!host_m || !fn)) || Q->n_host > 0) return -3;
+  int rows = 0, max_m = 0;
+  for (int h = 0; h < n_host; h++) {
+    if (host_m[h] < 0) return -3;
+    rows += host_m[h];
+    if (host_m[h] > max_m) max_m = host_m[h];
+  }
+  const size_t nh = (size_t)(n_host > 0 ? n_host : 1);
+  Q->host_m = (int *)malloc(nh * sizeof(int));
+  Q->host_off = (int *)malloc(nh * sizeof(int));
+  Q->host_res = (double *)malloc((size_t)(max_m > 0 ? max_m : 1) * sizeof(double));
+  Q->host_jac = (double *)malloc((size_t)(max_m > 0 ? max_m : 1) *
+                                 (size_t)(Q->n_theta > 0 ? Q->n_theta : 1) * sizeof(double));
+  if (!Q->host_m || !Q->host_off || !Q->host_res || !Q->host_jac) return -1;
+  int off = Q->n_targets * Q->n_points;
+  for (int h = 0; h < n_host; h++) {
+    Q->host_m[h] = host_m[h];
+    Q->host_off[h] = off;
+    off += host_m[h];
+  }
+  Q->n_host = n_host;
+  Q->host_rows = rows;
+  Q->host_fn = (HostExpFn)fn;
+  return 0;
+}
+
+/* Host experiment h at θ: its residual rows into fvec (0 if it failed) and, with fjac, its
+ * Jacobian rows (log chain applied; 0 if it failed). Returns 1 if it failed. */
+static int host_eval(TreeProblem *Q, int h, const double *theta, double *fvec,
+                     const int *log_flags, double *fjac, int ldfjac) {
+  const int m = Q->host_m[h], off = Q->host_off[h], w = Q->n_theta;
+  double *r = Q->host_res;
+  int bad = Q->host_fn(h, w, theta, fjac != NULL, r, fjac ? Q->host_jac : NULL) != 0;
+  for (int i = 0; i < m && !bad; i++) bad = !isfinite(r[i]);
+  for (int i = 0; fjac && i < m * w && !bad; i++) bad = !isfinite(Q->host_jac[i]);
+  for (int i = 0; fvec && i < m; i++) fvec[off + i] = bad ? 0.0 : r[i];
+  for (int c = 0; fjac && c < w; c++) {
+    for (int i = 0; i < m; i++) {
+      double d = bad ? 0.0 : Q->host_jac[(size_t)c * m + i];
+      if (log_flags && log_flags[c]) d *= theta[c];
+      fjac[(size_t)(off + i) + (size_t)c * ldfjac] = d;
+    }
+  }
+  return bad;
+}
 
 static void *dup(const void *src, size_t bytes) {
   void *p = malloc(bytes > 0 ? bytes : 1);
@@ -415,6 +471,11 @@ int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *mo
     for (int t = 0; t < Q->n_targets; t++)
       for (int j = 0; j < Q->obs_n[c.failed]; j++) fvec[data_index(Q, c.failed, t, j)] = 0.0;
   }
+  for (int h = 0; h < Q->n_host; h++) {
+    if (model_out)
+      for (int i = 0; i < Q->host_m[h]; i++) model_out[Q->host_off[h] + i] = NAN;
+    if (host_eval(Q, h, theta, fvec, NULL, NULL, 0) && c.failed < 0) c.failed = Q->n_nodes + h;
+  }
   if (failed) *failed = c.failed;
   return 0;
 }
@@ -429,5 +490,6 @@ int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, dou
   if (c.failed >= 0) bad[c.failed] = 1;
   clear_failed(Q, NULL, NULL, fjac, ldfjac, bad);
   free(bad);
+  for (int h = 0; h < Q->n_host; h++) host_eval(Q, h, theta, NULL, log_flags, fjac, ldfjac);
   return 0;
 }

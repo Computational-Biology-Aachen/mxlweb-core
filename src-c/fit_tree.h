@@ -12,6 +12,11 @@
  *
  * Data layout as fit_experiments.h, with nodes as experiments: observation (node k, target
  * t, point j) is data_y[n_targets * obs_off[k] + t * obs_n[k] + j]; NaN is missing.
+ *
+ * Host experiments (tree_problem_set_host): conditions the executor can't run (an edit
+ * inside a `from` chain, a moving step boundary, ...) are evaluated by the host (MxlPy's
+ * Python executor) through one function. Each adds its host_m[h] residual rows after the
+ * data rows, in order; a failed one is experiment n_nodes + h (*failed, as a node).
  */
 #ifndef FIT_TREE_H
 #define FIT_TREE_H
@@ -19,6 +24,14 @@
 #include "op_tree.h"
 
 typedef struct TreeProblem TreeProblem;
+
+/* A host experiment's residuals at θ (natural values) and, with want_jac, their Jacobian
+ * d residual / d θ (host_m[h] x n_theta, column-major, natural θ: the log chain is applied
+ * here). res is always written; jac is NULL without want_jac. Returns 0, nonzero if the
+ * experiment failed (as a failed node: a rejected step). A function pointer natively, a
+ * table index in wasm. */
+typedef int (*HostExpFn)(int exp, int n_theta, const double *theta, int want_jac,
+                         double *res, double *jac);
 
 /*
  * Copies everything. handles: the models (node_model indexes them). Roots start from
@@ -43,19 +56,26 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
                       double rtol, double atol);
 void tree_problem_free(TreeProblem *Q);
 
-/* Residual rows, n_targets * n_points. */
+/* Adds n_host host experiments with host_m[h] rows each, evaluated by fn (copied). Call
+ * before tree_m is read. Returns 0, -1 out of memory, -3 invalid arguments. */
+int tree_problem_set_host(TreeProblem *Q, int n_host, const int *host_m, intptr_t fn);
+
+/* Residual rows, n_targets * n_points plus every host experiment's. */
 int tree_m(const TreeProblem *Q);
 
 /* As exp_residuals, for θ (natural values): residuals (model - data) / scale (0 for NaN
  * data and for a failed node's observations), model values into model_out if non-NULL
- * (NaN for a failed node). A node fails if its op fails or it is skipped (an ancestor
- * failed), its row count isn't obs_n, or a model value behind non-NaN data isn't finite;
- * *failed receives the first such node, -1 if none. Returns 0, or -1 out of memory. */
+ * (NaN for a failed node, and for every host experiment's rows). A node fails if its op
+ * fails or it is skipped (an ancestor failed), its row count isn't obs_n, or a model value
+ * behind non-NaN data isn't finite; a host experiment if fn returns nonzero or a
+ * non-finite residual. *failed receives the first such node (host experiment h:
+ * n_nodes + h), -1 if none. Returns 0, or -1 out of memory. */
 int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *model_out,
                    int *failed);
 
 /* The residuals' Jacobian w.r.t. x (θ = exp(x) where log_flags): fjac column-major with
- * ldfjac rows, the data rows only (the others untouched); a failed node's rows are 0.
+ * ldfjac rows, the data and host rows only (the others untouched); a failed node's or
+ * host experiment's rows are 0.
  * Returns 0, or -1 out of memory. */
 int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, double *fjac,
                   int ldfjac);
