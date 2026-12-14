@@ -3,6 +3,7 @@
 **Status:** Implemented
 **Scope:** whole package — most concretely `src/sbml.ts`, `src/backends/py/pyWorker.ts`,
 and every codegen path in `src/mathml/`
+_Superseded (2026-12-14):_ `src/backends/py/` is gone ([ADR 0010](0010-c-solvers-only.md)).
 
 ---
 
@@ -25,6 +26,9 @@ real Python/NumPy/SciPy client-side — but it is a secondary/debugging backend 
 the primary path, and it does not import `mxlpy` itself (it runs its own `main.py`,
 vendored in `mxlweb-core`'s own `static/`). See
 [ADR 0004](0004-three-backends-evolution.md) for why.
+_Superseded (2026-12-14):_ the Pyodide backend was removed; mxlweb-core simulates only with
+the C solvers of mxl-solvers in wasm, the same code MxlPy's native integrator builds
+([ADR 0010](0010-c-solvers-only.md)). Independence from mxlpy's Python code still holds.
 
 ## 3. Rationale
 

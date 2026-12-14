@@ -1,6 +1,6 @@
 # ADR 0004: Three Compute Backends — JS, WASM, Pyodide
 
-**Status:** Implemented
+**Status:** Superseded by [ADR 0010](0010-c-solvers-only.md)
 **Scope:** `src/backends/js/`, `src/backends/wasm/`, `src/backends/py/`
 
 ---

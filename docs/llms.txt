@@ -1,6 +1,6 @@
 # MxlWeb Core
 
-> MxlWeb Core is a TypeScript package for browser-side ODE and kinetic model simulation. It provides model builders (kinetic and direct ODE), an intermediate representation (IR) with code generation to JS/WASM/Python/TeX, SBML import/export, PAM fluorometry protocol building, and multiple compute backends (pure JS, WASM from C, Pyodide). All computation runs client-side with no server dependency. Maintained by the Computational Biology group at RWTH Aachen.
+> MxlWeb Core is a TypeScript package for browser-side ODE and kinetic model simulation. It provides model builders (kinetic and direct ODE), an intermediate representation (IR) with code generation to JS/WASM/Python/TeX, SBML import/export, PAM fluorometry protocol building, and simulation with the C solvers of mxl-solvers compiled to WASM. All computation runs client-side with no server dependency. Maintained by the Computational Biology group at RWTH Aachen.
 
 Targets Node.js ≥20. Part of a tool family with [MxlPy](https://github.com/Computational-Biology-Aachen/mxl-py) (Python mechanistic learning), [MxlBricks](https://github.com/Computational-Biology-Aachen/mxl-bricks) (composable reaction bricks), and [MxlWeb](https://github.com/Computational-Biology-Aachen/mxl-web) (browser simulation frontend).
 
@@ -14,7 +14,7 @@ Targets Node.js ≥20. Part of a tool family with [MxlPy](https://github.com/Com
 - **Units.** Entity `unit`s are structured `Unit` values (flat `{kind, prefix?, exponent}` factors, the SBML unitDefinition model) over the closed vocabulary shared with mxlpy (mxl-schemas `v0/units.json`), plus per-model custom kinds via `addCustomUnit()`. `add*` methods also accept unit text, parsed by `parseUnit()` and rejected if unknown. Exported as sympy expressions to mxlpy, `unit` JSON to `.mxl.json`, `<unitDefinition>`s to SBML.
 - **NN blocks and terms (UDEs).** `addNNBlock(key, config, weights?, h0?)` adds a neural correction composed onto variables' dx/dt or (kinetic) reaction rates through a `mechanism` over `ode`/`nde`. Weights live in `nnWeights` (addressable for fits, never parameters): `{key}_w{l}_{i}_{j}`, `{key}_b{l}_{i}`. With `hiddenStates: n` the block owns states `{key}_h0…h{n-1}` (appended to `getNames()` after the variables, initial values `h0`, `dh/dt = NN(inputs / inputScales, h)`) and corrects target `k` by `(W h)_k` (readout weights `{key}_W_{k}_{i}`); `scale` is optional then. `inputScales`/`outputScales` normalise inputs and outputs of any block. `addTerm(key, {fn, target, targetKind, mechanism})` rewrites a target with an arbitrary expression; per target, terms apply before blocks. Every term's and block target's contribution `mechanism(prev, nde) − prev` is a derived output (`{term}`, `{block}_{target}`). These need `.mxl.json` spec 0.5 (mxl-schemas ADR 0008 §6, matching MxlPy); `buildMxlpy` and SBML export reject them.
 - **PAM fluorometry.** Protocol building and fluorescence analysis: `expandProtocol`, `findFoFmPeaks`, `calculateFvFm`, `calculateNPQ`.
-- **Subpath exports.** Each module is independently importable: `.`, `./mathml`, `./sbml`, `./mxl`, `./units`, `./pam`, `./backends/js`, `./backends/py`, `./backends/wasm`.
+- **Subpath exports.** Each module is independently importable: `.`, `./mathml`, `./sbml`, `./mxl`, `./units`, `./pam`, `./backends/wasm`, `./backends/wasm/*` (workers, node loader, `simulate`, `opTree`), `./analysis`, `./workers`, `./fit`.
 
 ## Reference map
 
@@ -24,7 +24,7 @@ Targets Node.js ≥20. Part of a tool family with [MxlPy](https://github.com/Com
 - **Units** — `units/`: `Unit`, `parseUnit`, `unitRegistry`
 - **PAM** — `pam.ts`: `expandProtocol`, `findFoFmPeaks`, `calculateFvFm`, `calculateNPQ`
 - **MathML** — `mathml/`: `Num`, `Name`, `Add`, `Mul`, `Pow`, `Div`, `Sub`, `Neg`, `Fn` and more
-- **Compute backends** — `backends/js/` (Euler, RK2, RK45, BOSH3, Tsit5, backward Euler, Kvaerno45), `backends/wasm/` (Radau5, DOP853, DOPRI5 via C→WASM), `backends/py/` (Pyodide worker)
+- **Simulation** — `backends/wasm/` only: RADAU5, DOP853, DOPRI5, LSODA (radau5.wasm) and CVODES BDF/Adams (cvode.wasm), C from mxl-solvers via Emscripten. Analyses run on the C op-tree executor (`analysis/`: `runValidation`, `wasmExecutor`, `createAnalysisPool`); CVODE methods are not yet available there.
 
 ## Installation
 
@@ -34,26 +34,47 @@ npm install @computational-biology-aachen/mxlweb-core
 
 ## Quick start
 
-> Build a kinetic model, then simulate it with the JS backend.
+> Build a kinetic model, then simulate it with RADAU5 in Node (in the browser, post the same request to `backends/wasm/wasmWorker` through a `WorkerPool`).
 
 ```typescript
 import { KineticModelBuilder } from '@computational-biology-aachen/mxlweb-core'
-import { simulate } from '@computational-biology-aachen/mxlweb-core/backends/js'
+import { Mul, Name, Num } from '@computational-biology-aachen/mxlweb-core/mathml'
+import { compileModelNode, loadRadauNode } from '@computational-biology-aachen/mxlweb-core/backends/wasm/node'
+import { simulate } from '@computational-biology-aachen/mxlweb-core/backends/wasm/simulate'
 
-const builder = new KineticModelBuilder()
+const model = new KineticModelBuilder()
+  .addVariable('S', { value: 1 })
+  .addVariable('P', { value: 0 })
+  .addParameter('k', { value: 0.5 })
+  .addReaction('v', {
+    fn: new Mul([new Name('k'), new Name('S')]),
+    stoichiometry: [
+      { name: 'S', value: new Num(-1) },
+      { name: 'P', value: new Num(1) },
+    ],
+  })
 
-builder
-  .addVariable('S', 1.0)
-  .addVariable('P', 0.0)
-  .addParameter('k1', 0.5)
-  .addParameter('k2', 0.3)
-
-builder
-  .addReaction('v1', 'k1 * S', { S: -1, P: 1 })
-  .addReaction('v2', 'k2 * P', { P: -1 })
-
-const ir = builder.toIR()
-const result = await simulate(ir, { tEnd: 10, nSteps: 100 })
+const mod = await loadRadauNode()
+const { time, values } = await simulate(
+  mod,
+  {
+    requestId: 'quick-start',
+    rhsWat: model.buildWat(),
+    allDerivedFn: '',
+    selectDerivedFn: '',
+    rhsNames: model.getNames(),
+    allDerivedNames: [],
+    selectDerivedNames: [],
+    initialValues: model.resolveInitialValues(),
+    pars: model.resolveAllAddressableValues(),
+    parNames: model.getAllAddressableNames(),
+    tEnd: 10,
+    nTimePoints: 101,
+    method: 'radau5',
+    calculateDerived: false,
+  },
+  (wat) => compileModelNode(wat, mod),
+)
 ```
 
 > For direct ODE models, use `OdeModelBuilder` and call `setDifferential('x', 'k * x')` instead of reactions.

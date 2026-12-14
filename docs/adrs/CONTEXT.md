@@ -9,7 +9,7 @@ side of this tool family; this page covers the independent TypeScript implementa
 
 `mxlweb-core` deliberately does not depend on `mxlpy`/`pysbml` at runtime — that single
 decision shapes almost everything else here: why SBML is reimplemented from scratch, why
-compute backends favor compiled WASM over interpreted Python, why the package has no
+simulation runs only on the C solvers compiled to WASM, why the package has no
 server component.
 
 → [ADR 0001 — Does not depend on mxlpy at runtime](0001-independence-from-mxlpy-runtime.md)
@@ -25,7 +25,8 @@ projections), arrived at independently in TypeScript:
 
 ## Compute Backends
 
-→ [ADR 0004 — Three compute backends: JS, WASM, Pyodide (an evolution, not a design)](0004-three-backends-evolution.md)
+→ [ADR 0010 — C solvers only: no JS or Pyodide simulation backends](0010-c-solvers-only.md)
+→ [ADR 0004 — Three compute backends: JS, WASM, Pyodide (superseded by 0010)](0004-three-backends-evolution.md)
 → [ADR 0005 — Vendored Hairer Fortran solvers via C/Emscripten, not Rust](0005-vendored-hairer-solvers.md)
 
 ## Fitting
@@ -40,18 +41,20 @@ projections), arrived at independently in TypeScript:
 ## Threads That Cross Multiple ADRs
 
 - **Performance is a first-class driver, not an afterthought.** The ~50x gap between
-  compiled WASM and interpreted Pyodide (0001, 0004) explains both the independence
-  decision and the backend evolution — this isn't a philosophical purity stance, it's
-  measured.
+  compiled WASM and interpreted Python in the browser (0001, 0004) explains both the
+  independence decision and the backend evolution — this isn't a philosophical purity
+  stance, it's measured.
 - **Vendor trusted implementations rather than rewrite them.** Both the Hairer
   Fortran/C solvers (0005) and the `mxl-schemas` JSON Schemas (0006) are vendored
   copies of an external source of truth, kept honest by a build step or CI check
   rather than a runtime dependency. This is the same pattern applied twice, for
   different reasons (numerics correctness vs. no-network-at-runtime).
-- **Evolution, not top-down design.** The three-backend split (0004) reflects a real
-  history (Pyodide first, WASM later) more than an upfront plan — a pattern also seen
-  in mxlpy's `jax/` subsystem (see mxlpy ADR 0005), where "just add another backend"
-  grew into something structurally different over time.
+- **Evolution, not top-down design.** The three-backend split (0004) reflected a real
+  history (an in-browser Python backend first, WASM later) more than an upfront plan,
+  and was collapsed onto the C solvers once they carried sensitivities, fits and the
+  op-tree executor (0010) — a pattern also seen in mxlpy's `jax/` subsystem (see mxlpy
+  ADR 0005), where "just add another backend" grew into something structurally
+  different over time.
 
 ## See Also
 
