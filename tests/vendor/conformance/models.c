@@ -87,6 +87,16 @@ static const OtValueFn decay_fns[] = {
     {decay_double_x, decay_double_x_g}, {decay_a_from_k, decay_a_from_k_g},
     {decay_k_from_x, decay_k_from_x_g},
 };
+/* derived kx = k x (the fit vectors' derived target): [d/dx, d/dk, d/dx0, d/da] */
+static void decay_kx(int n, double t, double *y, double *o, double *p) {
+  (void)n, (void)t;
+  o[0] = p[0] * y[0];
+}
+static void decay_kx_g(int n, double t, double *y, double *g, double *p) {
+  (void)n, (void)t;
+  g[0] = p[0], g[1] = y[0], g[2] = 0, g[3] = 0;
+}
+static const char *decay_derived[] = {"kx", NULL};
 static const char *decay_fn_names[] = {"init", "double_k", "double_x", "a_from_k", "k_from_x",
                                        NULL};
 static const char *decay_vars[] = {"x", NULL};
@@ -188,6 +198,16 @@ static void iso_r_from_k_g(int n, double t, double *y, double *g, double *p) {
   /* [dy, dx, dr, dk, dx0] */
   g[0] = 0, g[1] = 0, g[2] = 0, g[3] = 0.5, g[4] = 0;
 }
+/* derived kx = k x: [d/dy, d/dx, d/dr, d/dk, d/dx0] */
+static void iso_kx(int n, double t, double *y, double *o, double *p) {
+  (void)n, (void)t;
+  o[0] = p[1] * y[1];
+}
+static void iso_kx_g(int n, double t, double *y, double *g, double *p) {
+  (void)n, (void)t;
+  g[0] = 0, g[1] = p[1], g[2] = 0, g[3] = y[1], g[4] = 0;
+}
+static const char *iso_derived[] = {"kx", NULL};
 static const OtValueFn iso_fns[] = {{iso_r_from_k, iso_r_from_k_g}};
 static const char *iso_fn_names[] = {"r_from_k", NULL};
 static const char *iso_vars[] = {"y", "x", NULL};
@@ -204,17 +224,19 @@ typedef struct {
   int n_fns;
   const OtValueFn *fns;
   const char **vars, **pars, **fn_names;
+  ModelFn derived, derived_grad; /* NULL: none */
+  const char **derived_names;
 } Def;
 
 static const Def defs[] = {
     {M_DECAY, "decay", 1, 3, decay_rhs, decay_jac, decay_aug, 0, NULL, 5, decay_fns, decay_vars,
-     decay_pars, decay_fn_names},
+     decay_pars, decay_fn_names, decay_kx, decay_kx_g, decay_derived},
     {M_CONSERVED, "conserved", 2, 4, cons_rhs, cons_jac, cons_aug, 1, cons_link, 1, cons_fns,
-     cons_vars, cons_pars, cons_fn_names},
+     cons_vars, cons_pars, cons_fn_names, NULL, NULL, no_fns},
     {M_GROWTH, "growth", 1, 1, growth_rhs, NULL, growth_aug, 0, NULL, 0, NULL, growth_vars,
-     growth_pars, no_fns},
+     growth_pars, no_fns, NULL, NULL, no_fns},
     {M_ISOMER, "isomer", 2, 3, iso_rhs, iso_jac, iso_aug, 1, iso_link, 1, iso_fns, iso_vars,
-     iso_pars, iso_fn_names},
+     iso_pars, iso_fn_names, iso_kx, iso_kx_g, iso_derived},
 };
 
 static const Def *find(const char *name) {
@@ -241,6 +263,9 @@ int conformance_model(const char *name, int n_dir, const int *dir_par, OtModel *
   out->link = d->link;
   out->n_fns = d->n_fns;
   out->fns = d->fns;
+  for (const char **q = d->derived_names; *q; q++) out->n_derived++;
+  out->derived = d->derived;
+  out->derived_grad = d->derived_grad;
   return 0;
 }
 
@@ -260,4 +285,8 @@ const char *conformance_parameter(const char *name, int i) {
 const char *conformance_fn_name(const char *name, int i) {
   const Def *d = find(name);
   return d && i >= 0 ? nth(d->fn_names, i) : NULL;
+}
+const char *conformance_derived(const char *name, int i) {
+  const Def *d = find(name);
+  return d && i >= 0 ? nth(d->derived_names, i) : NULL;
 }

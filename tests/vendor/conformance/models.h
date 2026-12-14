@@ -18,5 +18,8 @@ int conformance_model(const char *name, int n_dir, const int *dir_par, OtModel *
 const char *conformance_variable(const char *name, int i);
 const char *conformance_parameter(const char *name, int i);
 const char *conformance_fn_name(const char *name, int i);
+/* Names of the model's derived values (the fit vectors' derived targets: OtModel's
+ * derived / derived_grad), NULL past the end. */
+const char *conformance_derived(const char *name, int i);
 
 #endif
