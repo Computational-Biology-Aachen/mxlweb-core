@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "discrete_adjoint.h"
 #include "finite_jacobian.h"
 
 /* radau5_wrapper.c / solver_common.c / cvodes_wrapper.c, called in-process. */
@@ -87,12 +88,25 @@ static int idx_ok(int n, const int *idx, int bound) {
   return 1;
 }
 
-static int check_op(const OtModel *M, const OtTree *T, const OtOptions *opt, int o) {
+static int check_op(const OtModel *M, const OtTree *T, const OtOptions *opt, int o, int taped) {
   const int code = T->op_code[o];
   const int ia = T->op_iarg[o], da = T->op_darg[o];
-  if ((T->op_flags && T->op_flags[o] != 0) || (T->op_tau && T->op_tau[o] != -1))
-    return OT_UNSUPPORTED;
   if (code < 0 || code >= OT_N_OPS) return OT_BAD_TREE;
+  const int fl = T->op_flags ? T->op_flags[o] : 0, tau = T->op_tau ? T->op_tau[o] : -1;
+  if (!taped) {
+    if (fl != 0 || tau != -1) return OT_UNSUPPORTED;
+  } else {
+    /* all or none (v1): every INTEGRATE / STEADY is taped, nothing else is flagged */
+    if (fl != ((code == OT_INTEGRATE || code == OT_STEADY) ? OT_FLAG_TAPE : 0))
+      return OT_UNSUPPORTED;
+    if (tau != -1) {
+      if (code != OT_INTEGRATE) return OT_UNSUPPORTED;
+      if (tau < 0 || tau + 2 * opt->n_wrt > T->n_dargs) return OT_BAD_TREE;
+      for (int k = 0; k < 2 * opt->n_wrt; k++)
+        if (!isfinite(T->dargs[tau + k])) return OT_BAD_TREE;
+    }
+  }
+  const int need_grad = opt->n_wrt > 0 || taped;
   if (ia < 0 || ia > T->n_iargs || da < 0 || da > T->n_dargs) return OT_BAD_TREE;
   switch (code) {
     case OT_SET: {
@@ -103,10 +117,9 @@ static int check_op(const OtModel *M, const OtTree *T, const OtOptions *opt, int
         return OT_BAD_TREE;
       if (L.n_qp + L.n_qx > 0 && L.post_fn < 0) return OT_BAD_TREE;
       if (L.pre_fn >= M->n_fns || L.post_fn >= M->n_fns) return OT_BAD_TREE;
-      if (L.pre_fn >= 0 && (!M->fns[L.pre_fn].fn || (opt->n_wrt > 0 && !M->fns[L.pre_fn].grad)))
+      if (L.pre_fn >= 0 && (!M->fns[L.pre_fn].fn || (need_grad && !M->fns[L.pre_fn].grad)))
         return OT_UNSUPPORTED;
-      if (L.post_fn >= 0 &&
-          (!M->fns[L.post_fn].fn || (opt->n_wrt > 0 && !M->fns[L.post_fn].grad)))
+      if (L.post_fn >= 0 && (!M->fns[L.post_fn].fn || (need_grad && !M->fns[L.post_fn].grad)))
         return OT_UNSUPPORTED;
       if (!idx_ok(L.n_fp, L.fp, M->n_pars) || !idx_ok(L.n_cp, L.cp, M->n_pars) ||
           !idx_ok(L.n_qp, L.qp, M->n_pars) || !idx_ok(L.n_fx, L.fx, M->n_y) ||
@@ -194,14 +207,24 @@ static int end_model_of(const OtTree *T, int n_models, int k) {
   return cur;
 }
 
-int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptions *opt) {
+static int check_tree(const OtModel *models, int n_models, const OtTree *T, const OtOptions *opt,
+                      int taped) {
   if (!T || !opt || opt->n_wrt < 0 || n_models < 1 || !models) return OT_BAD_TREE;
+  if (taped) {
+    /* solvers with a discrete adjoint (discrete_adjoint.h) */
+    const int sid = opt->solver_id;
+    if (sid == SOLVER_DOP853 || sid == SOLVER_DOPRI5) return OT_UNSUPPORTED;
+#ifdef MXS_NO_CVODES
+    if (sid == SOLVER_CVODE_BDF || sid == SOLVER_CVODE_ADAMS) return OT_UNSUPPORTED;
+#endif
+  }
   for (int m = 0; m < n_models; m++) {
     const OtModel *M = &models[m];
     if (M->n_y < 0 || M->n_pars < 0 || !M->rhs || M->n_fns < 0 || (M->n_fns > 0 && !M->fns) ||
         M->n_link < 0 || (M->n_link > 0 && !M->link))
       return OT_BAD_TREE;
-    if (opt->n_wrt > 0) {
+    if (taped && (!M->vjp || !M->jac)) return OT_UNSUPPORTED;
+    if (opt->n_wrt > 0 && !taped) {
       if (M->n_dir_p < 0 || (M->n_dir_p > 0 && !M->dir_par) ||
           !idx_ok(M->n_dir_p, M->dir_par, M->n_pars))
         return OT_BAD_TREE;
@@ -226,7 +249,7 @@ int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptio
     int depth = 0, cur = T->model[k];
     int pending = 0; /* rows in the run's buffer: none at the node's start */
     for (int o = s; o < s + c; o++) {
-      const int rc = check_op(&models[cur], T, opt, o);
+      const int rc = check_op(&models[cur], T, opt, o, taped);
       if (rc != 0) return rc;
       switch (T->op_code[o]) {
         case OT_PUSH:
@@ -260,6 +283,10 @@ int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptio
     if (depth != 0) return OT_BAD_TREE;
   }
   return 0;
+}
+
+int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptions *opt) {
+  return check_tree(models, n_models, T, opt, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -342,6 +369,7 @@ typedef struct {
   double *x;   /* n_y per row */
   double *S;   /* n_y n_wrt per row */
   int *snap;   /* snapshot per row */
+  int *pt;     /* the row's point in its op (an INTEGRATE's grid index, else -1) */
   int n_snap, cap_snap;
   int *snap_op; /* op per snapshot */
   double *p;   /* n_pars per snapshot */
@@ -353,6 +381,7 @@ static void rows_free(Rows *r) {
   free(r->x);
   free(r->S);
   free(r->snap);
+  free(r->pt);
   free(r->snap_op);
   free(r->p);
   free(r->P);
@@ -403,7 +432,7 @@ static int rows_reserve(Rows *r, int extra) {
   while (cap < r->n + extra) cap *= 2;
   if (grow((void **)&r->t, sizeof(double), cap) ||
       grow((void **)&r->x, (size_t)r->n_y * sizeof(double), cap) ||
-      grow((void **)&r->snap, sizeof(int), cap) ||
+      grow((void **)&r->snap, sizeof(int), cap) || grow((void **)&r->pt, sizeof(int), cap) ||
       (r->n_wrt > 0 && grow((void **)&r->S, (size_t)r->n_y * r->n_wrt * sizeof(double), cap)))
     return -1;
   r->cap = cap;
@@ -411,8 +440,9 @@ static int rows_reserve(Rows *r, int extra) {
 }
 
 /* Appends one row (S may be NULL when n_wrt = 0). Call rows_reserve first. */
-static void rows_push(Rows *r, double t, const double *x, const double *S, int snap) {
+static void rows_push(Rows *r, double t, const double *x, const double *S, int snap, int pt) {
   r->t[r->n] = t;
+  r->pt[r->n] = pt;
   memcpy(r->x + (size_t)r->n * r->n_y, x, (size_t)r->n_y * sizeof(double));
   if (r->n_wrt > 0)
     memcpy(r->S + (size_t)r->n * r->n_y * r->n_wrt, S, (size_t)r->n_y * r->n_wrt * sizeof(double));
@@ -687,6 +717,150 @@ done:
 }
 
 /* ------------------------------------------------------------------ */
+/* Adjoint tapes (ot_run_taped / ot_backward)                          */
+/* ------------------------------------------------------------------ */
+/* What the backward pass needs of one op, recorded by the taped forward. */
+typedef struct {
+  double clock, t_end;
+  double *x_in;   /* SET / INTEGRATE / EMIT_STATE: the incoming state; STEADY: the steady state */
+  double *p;      /* the parameters in force (a SET's: the incoming ones) */
+  double *p_mid;  /* SET: after its parameters, before post_fn */
+  int n_pts;      /* INTEGRATE: its recorded grid points, then t_end */
+  double *pts;
+  double *pred;   /* the states at pts (n_pts x n_y) */
+  DaTape *da;     /* NULL: zero length, or re-recorded by the backward (recompute mode) */
+} OpRec;
+
+struct OtTape {
+  int n_models;
+  OtModel *models;
+  OtTree T; /* copies of the tree's arrays */
+  int *own_i[12];
+  double *own_d;
+  OtOptions opt;
+  int *op_model;
+  OpRec *rec; /* per op */
+  int n_roots;
+  double *root_P;     /* each root's n_wrt x n_pars, concatenated */
+  int *root_of_node;  /* root index of a root node, else -1 */
+  size_t *root_P_off, *root_x_off;
+  int failed_node, failed_rc;
+  int recompute;
+  double held; /* bytes of the INTEGRATE tapes held */
+  /* the emitted rows, in order */
+  int n_rows, cap_rows;
+  int *row_op, *row_pt;
+  double *row_t;
+  size_t *row_x_off, *row_p_off;
+  double *row_x, *row_p;
+  size_t row_x_len, row_x_cap, row_p_len, row_p_cap;
+  int cot_len;
+};
+
+static int append_doubles(double **buf, size_t *len, size_t *cap, const double *src, size_t n) {
+  if (*len + n > *cap) {
+    size_t c = *cap ? *cap : 64;
+    while (c < *len + n) c *= 2;
+    double *b = (double *)realloc(*buf, c * sizeof(double));
+    if (!b) return -1;
+    *buf = b;
+    *cap = c;
+  }
+  if (n > 0) memcpy(*buf + *len, src, n * sizeof(double));
+  *len += n;
+  return 0;
+}
+
+static double *dup_d(const double *src, int n) {
+  double *d = (double *)malloc(nz(n) * sizeof(double));
+  if (d && n > 0) memcpy(d, src, (size_t)n * sizeof(double));
+  return d;
+}
+
+/* One emitted row of op o (pt: its point, -1 for a STEADY / EMIT_STATE row). */
+static int tape_row(OtTape *tp, int o, int pt, double t, const double *x, const double *p) {
+  const OtModel *M = &tp->models[tp->op_model[o]];
+  if (tp->n_rows == tp->cap_rows) {
+    const int cap = tp->cap_rows ? 2 * tp->cap_rows : 16;
+    if (grow((void **)&tp->row_op, sizeof(int), cap) ||
+        grow((void **)&tp->row_pt, sizeof(int), cap) ||
+        grow((void **)&tp->row_t, sizeof(double), cap) ||
+        grow((void **)&tp->row_x_off, sizeof(size_t), cap) ||
+        grow((void **)&tp->row_p_off, sizeof(size_t), cap))
+      return OT_NO_MEMORY;
+    tp->cap_rows = cap;
+  }
+  const int r = tp->n_rows;
+  tp->row_op[r] = o;
+  tp->row_pt[r] = pt;
+  tp->row_t[r] = t;
+  tp->row_x_off[r] = tp->row_x_len;
+  tp->row_p_off[r] = tp->row_p_len;
+  if (append_doubles(&tp->row_x, &tp->row_x_len, &tp->row_x_cap, x, (size_t)M->n_y) ||
+      append_doubles(&tp->row_p, &tp->row_p_len, &tp->row_p_cap, p, (size_t)M->n_pars))
+    return OT_NO_MEMORY;
+  tp->n_rows++;
+  tp->cot_len += M->n_y + M->n_derived;
+  return 0;
+}
+
+/* The op's incoming state (x, p, clock); p_mid too for a SET. */
+static int tape_state(OtTape *tp, int o, const OtModel *M, const State *s, int mid) {
+  OpRec *R = &tp->rec[o];
+  R->clock = s->clock;
+  R->x_in = dup_d(s->x, M->n_y);
+  R->p = dup_d(s->p, M->n_pars);
+  if (mid) R->p_mid = dup_d(s->p, M->n_pars);
+  return R->x_in && R->p && (!mid || R->p_mid) ? 0 : OT_NO_MEMORY;
+}
+
+static void tape_drop_all(OtTape *tp) {
+  for (int o = 0; o < tp->T.n_ops; o++) {
+    da_free(tp->rec[o].da);
+    tp->rec[o].da = NULL;
+  }
+  tp->held = 0.0;
+}
+
+static int da_method_of(int solver_id) {
+  switch (solver_id) {
+    case SOLVER_LSODA:
+      return DA_METHOD_LSODA;
+    case SOLVER_CVODE_BDF:
+      return DA_METHOD_CVODE_BDF;
+    case SOLVER_CVODE_ADAMS:
+      return DA_METHOD_CVODE_ADAMS;
+    default:
+      return DA_METHOD_RADAU5;
+  }
+}
+
+/* The discrete-adjoint tape of an INTEGRATE from its start (R->x_in, R->p at R->clock)
+ * over R->pts; the states there into pred. */
+static int tape_record(const OtTape *tp, const OtModel *M, const OpRec *R, double *pred,
+                       DaTape **da) {
+  const int n = M->n_y;
+  int *kind = (int *)calloc(nz(n), sizeof(int)), *idx = (int *)malloc(nz(n) * sizeof(int));
+  if (!kind || !idx) {
+    free(kind);
+    free(idx);
+    return OT_NO_MEMORY;
+  }
+  for (int i = 0; i < n; i++) idx[i] = i;
+  const int nmax = tp->opt.nmax > 0 ? tp->opt.nmax : OT_DEFAULT_NMAX;
+  double t_end = R->t_end;
+  int rc = da_forward((intptr_t)M->rhs, (intptr_t)M->jac, 0, da_method_of(tp->opt.solver_id), n,
+                      R->clock, R->x_in, M->n_pars, 1, &t_end, R->p, R->n_pts, R->pts, n, kind,
+                      idx, 0, tp->opt.rtol, tp->opt.atol, nmax, DA_FORWARD_JAC, 1.0,
+                      tp->opt.max_tape_bytes, pred, da);
+  free(kind);
+  free(idx);
+  if (rc == DA_TAPE_TOO_LARGE) return OT_TAPE_TOO_LARGE;
+  if (rc == DA_NO_MEMORY) return OT_NO_MEMORY;
+  return rc;
+}
+
+/* ------------------------------------------------------------------ */
 /* The executor                                                        */
 /* ------------------------------------------------------------------ */
 typedef struct {
@@ -703,6 +877,7 @@ typedef struct {
   int depth, cap_depth, stack_np;
   double *stack_p, *stack_P;
   int n_pars_max; /* length of is_dir */
+  OtTape *tape;   /* ot_run_taped: the tape being recorded, else NULL */
 } Exec;
 
 static int max_model(const OtModel *models, int n_models, int n_wrt, int *n_y, int *n_pars,
@@ -770,6 +945,7 @@ static int set_op(Exec *E, const OtModel *M, State *s, int o) {
     s->p[L.cp[k]] = consts[k];
     for (int r = 0; r < w; r++) s->P[(size_t)r * np + L.cp[k]] = 0.0;
   }
+  if (E->tape) memcpy(E->tape->rec[o].p_mid, s->p, (size_t)np * sizeof(double));
   /* 3. post_fn after the parameters: assigned parameters, then (initialise) the variables */
   const int n_post = L.n_qp + L.n_qx;
   if (n_post > 0) {
@@ -852,7 +1028,7 @@ static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, in
       E->abort_rc = rc;
       return OT_ABORTED;
     }
-    for (int k = 0; k < n_grid; k++) rows_push(&E->rows, grid[k], s->x, s->S, snap);
+    for (int k = 0; k < n_grid; k++) rows_push(&E->rows, grid[k], s->x, s->S, snap, k);
     return 0;
   }
   if (traj) {
@@ -894,11 +1070,59 @@ static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, in
         zr = out_y + (size_t)k * L.n;
       }
       unpack(M, &L, w, E->chain, zr, xr, Sr);
-      rows_push(&E->rows, grid[k], xr, Sr, snap);
+      rows_push(&E->rows, grid[k], xr, Sr, snap, k);
     }
   }
   free_output();
   unpack(M, &L, w, E->chain, E->z, s->x, s->S);
+  s->clock = t_end;
+  return 0;
+}
+
+/* integrate_op of a taped run: values only, through the op's own discrete-adjoint tape
+ * (a fresh IVP from the carried state at the clock), which also gives the grid rows. */
+static int integrate_taped(Exec *E, const OtModel *M, State *s, int o, int record) {
+  const OtTree *T = E->T;
+  const double *d = T->dargs + T->op_darg[o];
+  const double t_end = d[0];
+  const int n_grid = T->iargs[T->op_iarg[o]];
+  const double *grid = d + 1;
+  if (t_end < s->clock || (n_grid > 0 && grid[0] < s->clock)) return OT_BAD_TREE;
+  OtTape *tp = E->tape;
+  OpRec *R = &tp->rec[o];
+  const int n = M->n_y, ng = record ? n_grid : 0;
+  int rc = tape_state(tp, o, M, s, 0);
+  if (rc != 0) return rc;
+  R->t_end = t_end;
+  R->n_pts = ng + 1;
+  R->pts = (double *)malloc(nz(R->n_pts) * sizeof(double));
+  R->pred = (double *)malloc(nz(R->n_pts * n) * sizeof(double));
+  if (!R->pts || !R->pred) return OT_NO_MEMORY;
+  if (ng > 0) memcpy(R->pts, grid, (size_t)ng * sizeof(double));
+  R->pts[ng] = t_end;
+  if (t_end == s->clock) {
+    /* a zero-length step: every point is the carried state */
+    for (int k = 0; k < R->n_pts; k++) memcpy(R->pred + (size_t)k * n, s->x, (size_t)n * sizeof(double));
+  } else {
+    if ((rc = tape_record(tp, M, R, R->pred, &R->da)) != 0) return rc;
+    if (tp->recompute) {
+      da_free(R->da);
+      R->da = NULL;
+    } else {
+      tp->held += da_tape_bytes(R->da);
+      if (tp->opt.max_tape_bytes > 0 && tp->held > tp->opt.max_tape_bytes) {
+        /* together too large: keep only the start states, re-record per op backwards */
+        tape_drop_all(tp);
+        tp->recompute = 1;
+      }
+    }
+  }
+  if (ng > 0) {
+    const int snap = rows_snapshot(&E->rows, s, o);
+    if (snap < 0 || rows_reserve(&E->rows, ng) != 0) return OT_NO_MEMORY;
+    for (int k = 0; k < ng; k++) rows_push(&E->rows, grid[k], R->pred + (size_t)k * n, NULL, snap, k);
+  }
+  memcpy(s->x, R->pred + (size_t)ng * n, (size_t)n * sizeof(double));
   s->clock = t_end;
   return 0;
 }
@@ -992,7 +1216,8 @@ static int steady_op(Exec *E, const OtModel *M, State *s, int node, int o, int r
   if (record && n_rows > 0) {
     int snap = rows_snapshot(&E->rows, s, o);
     if (snap < 0 || rows_reserve(&E->rows, n_rows) != 0) return OT_NO_MEMORY;
-    for (int k = 0; k < n_rows; k++) rows_push(&E->rows, at_end ? t : s->clock, s->x, s->S, snap);
+    for (int k = 0; k < n_rows; k++)
+      rows_push(&E->rows, at_end ? t : s->clock, s->x, s->S, snap, -1);
   }
   return 0;
 }
@@ -1077,6 +1302,12 @@ static int switch_op(Exec *E, const OtModel **Mp, State *s, int o) {
 /* Hands the run's rows to the sink, at output times offset + local time. */
 static int flush_rows(Exec *E, int node, double offset) {
   const Rows *r = &E->rows;
+  for (int k = 0; E->tape && k < r->n; k++) {
+    const int sn = r->snap[k];
+    const int rc = tape_row(E->tape, r->snap_op[sn], r->pt[k], r->t[k], r->x + (size_t)k * r->n_y,
+                            r->p + (size_t)sn * r->n_pars);
+    if (rc != 0) return rc;
+  }
   if (!E->sink->row) return 0;
   for (int k = 0; k < r->n; k++) {
     const int sn = r->snap[k];
@@ -1104,6 +1335,7 @@ static int run_node(Exec *E, int k, State *s) {
     int rc = 0;
     switch (T->op_code[o]) {
       case OT_SET:
+        if (E->tape && (rc = tape_state(E->tape, o, M, s, 1)) != 0) break;
         rc = set_op(E, M, s, o);
         break;
       case OT_RESTART:
@@ -1112,11 +1344,13 @@ static int run_node(Exec *E, int k, State *s) {
         rows_clear(rows);
         break;
       case OT_INTEGRATE:
-        rc = integrate_op(E, M, s, k, o, record);
+        rc = E->tape ? integrate_taped(E, M, s, o, record) : integrate_op(E, M, s, k, o, record);
         simulated = 1;
         break;
       case OT_STEADY:
         rc = steady_op(E, M, s, k, o, record);
+        /* the steady state (x_in) and its parameters */
+        if (rc == 0 && E->tape) rc = tape_state(E->tape, o, M, s, 0);
         simulated = 1;
         break;
       case OT_PUSH:
@@ -1128,6 +1362,7 @@ static int run_node(Exec *E, int k, State *s) {
       case OT_EMIT: {
         if (!simulated) return OT_BAD_TREE; /* "nothing was simulated" */
         if (record && (rc = flush_rows(E, k, s->offset)) != 0) {
+          if (rc == OT_NO_MEMORY) return rc;
           E->abort_rc = rc;
           return OT_ABORTED;
         }
@@ -1138,6 +1373,10 @@ static int run_node(Exec *E, int k, State *s) {
         break;
       }
       case OT_EMIT_STATE:
+        if (E->tape) {
+          if ((rc = tape_state(E->tape, o, M, s, 0)) != 0) break;
+          if (record && (rc = tape_row(E->tape, o, -1, s->clock, s->x, s->p)) != 0) break;
+        }
         if (record && E->sink->row) {
           rc = E->sink->row(E->sink->ctx, k, o, s->offset, 0.0, s->x, s->S, s->p, s->P);
           if (rc != 0) {
@@ -1160,9 +1399,9 @@ static int run_node(Exec *E, int k, State *s) {
   return 0;
 }
 
-int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *start,
-           const OtOptions *opt, const OtSink *sink) {
-  int rc = ot_check(models, n_models, T, opt);
+static int run_tree(const OtModel *models, int n_models, const OtTree *T, const OtStart *start,
+                    const OtOptions *opt, const OtSink *sink, OtTape *tape) {
+  int rc = check_tree(models, n_models, T, opt, tape != NULL);
   if (rc != 0) return rc;
   int n_roots = 0;
   for (int k = 0; k < T->n_nodes; k++) n_roots += T->parent[k] < 0;
@@ -1170,7 +1409,9 @@ int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *
   static const OtSink no_sink = {NULL, NULL, NULL, NULL};
   if (!sink) sink = &no_sink;
 
-  const int w = opt->n_wrt;
+  if (tape && sink->traj) return OT_UNSUPPORTED;
+  /* a taped run is values only; its n_wrt only sizes the directions' dargs */
+  const int w = tape ? 0 : opt->n_wrt;
   int n_y, n_pars, n_z, n_dir_p;
   max_model(models, n_models, w, &n_y, &n_pars, &n_z, &n_dir_p);
   const int n_vals = n_y + n_pars;
@@ -1180,6 +1421,7 @@ int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *
   E.T = T;
   E.opt = opt;
   E.sink = sink;
+  E.tape = tape;
   E.z = (double *)malloc(nz(n_z) * sizeof(double));
   E.z2 = (double *)malloc(nz(2 * n_z) * sizeof(double));
   E.chain = (double *)malloc(nz(w * n_dir_p) * sizeof(double));
@@ -1235,6 +1477,10 @@ int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *
         break;
       }
       status = node_rc;
+      if (tape && status < 0 && tape->failed_node < 0) {
+        tape->failed_node = k;
+        tape->failed_rc = status;
+      }
     }
     if (sink->node_done) {
       OtState view = state_view(&s);
@@ -1271,5 +1517,595 @@ done:
   rows_free(&E.rows);
   free(E.stack_p);
   free(E.stack_P);
+  return rc;
+}
+
+int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *start,
+           const OtOptions *opt, const OtSink *sink) {
+  return run_tree(models, n_models, T, start, opt, sink, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Taped forward                                                       */
+/* ------------------------------------------------------------------ */
+
+void ot_tape_free(OtTape *tp) {
+  if (!tp) return;
+  for (int o = 0; tp->rec && o < tp->T.n_ops; o++) {
+    OpRec *R = &tp->rec[o];
+    free(R->x_in);
+    free(R->p);
+    free(R->p_mid);
+    free(R->pts);
+    free(R->pred);
+    da_free(R->da);
+  }
+  free(tp->rec);
+  free(tp->models);
+  for (size_t i = 0; i < sizeof tp->own_i / sizeof tp->own_i[0]; i++) free(tp->own_i[i]);
+  free(tp->own_d);
+  free(tp->op_model);
+  free(tp->root_P);
+  free(tp->root_of_node);
+  free(tp->root_P_off);
+  free(tp->root_x_off);
+  free(tp->row_op);
+  free(tp->row_pt);
+  free(tp->row_t);
+  free(tp->row_x_off);
+  free(tp->row_p_off);
+  free(tp->row_x);
+  free(tp->row_p);
+  free(tp);
+}
+
+static int *dup_i(const int *src, int n) {
+  if (!src) return NULL;
+  int *d = (int *)malloc(nz(n) * sizeof(int));
+  if (d && n > 0) memcpy(d, src, (size_t)n * sizeof(int));
+  return d;
+}
+
+/* A tape with copies of the models, the tree and the roots' P (n_roots checked). */
+static OtTape *tape_new(const OtModel *models, int n_models, const OtTree *T,
+                        const OtStart *start, const OtOptions *opt) {
+  OtTape *tp = (OtTape *)calloc(1, sizeof(OtTape));
+  if (!tp) return NULL;
+  tp->failed_node = -1;
+  tp->opt = *opt;
+  tp->n_models = n_models;
+  tp->models = (OtModel *)malloc((size_t)n_models * sizeof(OtModel));
+  const int nn = T->n_nodes, no = T->n_ops;
+  const int *src[12] = {T->parent, T->model,  T->flags,   T->op_start, T->op_count, T->op_code,
+                        T->op_flags, T->op_tau, T->op_iarg, T->op_darg, T->iargs, NULL};
+  const int len[12] = {nn, nn, nn, nn, nn, no, no, no, no, no, T->n_iargs, 0};
+  int ok = tp->models != NULL;
+  for (int i = 0; i < 11; i++) {
+    tp->own_i[i] = dup_i(src[i], len[i]);
+    if (src[i] && !tp->own_i[i]) ok = 0;
+  }
+  tp->own_d = dup_d(T->dargs, T->n_dargs);
+  tp->op_model = (int *)malloc(nz(no) * sizeof(int));
+  tp->rec = (OpRec *)calloc(nz(no), sizeof(OpRec));
+  tp->root_of_node = (int *)malloc(nz(nn) * sizeof(int));
+  if (!ok || !tp->own_d || !tp->op_model || !tp->rec || !tp->root_of_node) {
+    ot_tape_free(tp);
+    return NULL;
+  }
+  memcpy(tp->models, models, (size_t)n_models * sizeof(OtModel));
+  OtTree C = {nn,          tp->own_i[0], tp->own_i[1], tp->own_i[2], tp->own_i[3],
+              tp->own_i[4], no,          tp->own_i[5], tp->own_i[6], tp->own_i[7],
+              tp->own_i[8], tp->own_i[9], T->n_iargs,  tp->own_i[10], T->n_dargs,
+              tp->own_d};
+  tp->T = C;
+  ot_models_of(&tp->T, n_models, tp->op_model, NULL);
+  int n_roots = 0;
+  for (int k = 0; k < nn; k++) tp->root_of_node[k] = T->parent[k] < 0 ? n_roots++ : -1;
+  tp->n_roots = n_roots;
+  tp->root_P_off = (size_t *)malloc(nz(n_roots + 1) * sizeof(size_t));
+  tp->root_x_off = (size_t *)malloc(nz(n_roots + 1) * sizeof(size_t));
+  if (!tp->root_P_off || !tp->root_x_off) {
+    ot_tape_free(tp);
+    return NULL;
+  }
+  const int w = opt->n_wrt;
+  size_t po = 0, xo = 0;
+  for (int k = 0, r = 0; k < nn; k++) {
+    if (T->parent[k] >= 0) continue;
+    const OtModel *M = &models[T->model[k]];
+    tp->root_P_off[r] = po;
+    tp->root_x_off[r] = xo;
+    po += (size_t)w * M->n_pars;
+    xo += (size_t)M->n_y;
+    r++;
+  }
+  tp->root_P_off[n_roots] = po;
+  tp->root_x_off[n_roots] = xo;
+  tp->root_P = (double *)calloc(nz((int)po), sizeof(double));
+  if (!tp->root_P) {
+    ot_tape_free(tp);
+    return NULL;
+  }
+  for (int k = 0, r = 0; k < nn; k++) {
+    if (T->parent[k] >= 0) continue;
+    const OtModel *M = &models[T->model[k]];
+    if (start->states[r].P && w > 0)
+      memcpy(tp->root_P + tp->root_P_off[r], start->states[r].P,
+             (size_t)w * M->n_pars * sizeof(double));
+    r++;
+  }
+  return tp;
+}
+
+int ot_run_taped(const OtModel *models, int n_models, const OtTree *T, const OtStart *start,
+                 const OtOptions *opt, const OtSink *sink, OtTape **out) {
+  if (!out) return OT_BAD_TREE;
+  *out = NULL;
+  int rc = check_tree(models, n_models, T, opt, 1);
+  if (rc != 0) return rc;
+  int n_roots = 0;
+  for (int k = 0; k < T->n_nodes; k++) n_roots += T->parent[k] < 0;
+  if (!start || start->n_roots != n_roots || (n_roots > 0 && !start->states)) return OT_BAD_TREE;
+  OtTape *tp = tape_new(models, n_models, T, start, opt);
+  if (!tp) return OT_NO_MEMORY;
+  rc = run_tree(models, n_models, T, start, opt, sink, tp);
+  if (rc != 0) {
+    ot_tape_free(tp);
+    return rc;
+  }
+  *out = tp;
+  return 0;
+}
+
+int ot_tape_rows(const OtTape *tp) { return tp ? tp->n_rows : 0; }
+int ot_tape_cot_len(const OtTape *tp) { return tp ? tp->cot_len : 0; }
+int ot_tape_failed_node(const OtTape *tp) { return tp ? tp->failed_node : -1; }
+double ot_tape_bytes(const OtTape *tp) { return tp ? tp->held : 0.0; }
+int ot_tape_recomputes(const OtTape *tp) { return tp ? tp->recompute : 0; }
+
+/* ------------------------------------------------------------------ */
+/* Backward                                                            */
+/* ------------------------------------------------------------------ */
+
+/* v = (A^+)^T mu for A m x n column-major of full column rank (overwritten): with the
+ * pivoted Householder QR A P = Q R of lstsq, A^+ = P R^-1 Q^T, so v = Q R^-T P^T mu.
+ * work: 3n. Returns 0 or OT_SINGULAR. */
+static int lstsq_t(int m, int n, double *A, const double *mu, double *v, int *perm,
+                   double *work) {
+  double *rdiag = work, *vhead = work + n, *vv = work + 2 * n;
+  double rmax = 0.0;
+  for (int j = 0; j < n; j++) perm[j] = j;
+  for (int c = 0; c < n; c++) {
+    int best = c;
+    double bn = -1.0;
+    for (int j = c; j < n; j++) {
+      double s = 0.0;
+      for (int i = c; i < m; i++) s += A[(size_t)j * m + i] * A[(size_t)j * m + i];
+      if (s > bn) {
+        bn = s;
+        best = j;
+      }
+    }
+    if (best != c) {
+      for (int i = 0; i < m; i++) {
+        double t = A[(size_t)c * m + i];
+        A[(size_t)c * m + i] = A[(size_t)best * m + i];
+        A[(size_t)best * m + i] = t;
+      }
+      int t = perm[c];
+      perm[c] = perm[best];
+      perm[best] = t;
+    }
+    double *a = A + (size_t)c * m;
+    double alpha = 0.0;
+    for (int i = c; i < m; i++) alpha += a[i] * a[i];
+    alpha = sqrt(alpha);
+    if (c == 0) rmax = alpha;
+    if (!(alpha > 1e-12 * rmax) || !(rmax > 0.0)) return OT_SINGULAR;
+    if (a[c] > 0) alpha = -alpha;
+    a[c] -= alpha;
+    double s2 = 0.0;
+    for (int i = c; i < m; i++) s2 += a[i] * a[i];
+    for (int j = c + 1; j < n; j++) {
+      double *b = A + (size_t)j * m, d = 0.0;
+      for (int i = c; i < m; i++) d += a[i] * b[i];
+      d = 2.0 * d / s2;
+      for (int i = c; i < m; i++) b[i] -= d * a[i];
+    }
+    rdiag[c] = alpha;
+    vhead[c] = a[c];
+    vv[c] = s2;
+  }
+  /* R^T z = P^T mu (R's strict upper part in A above the diagonal), z into v[0, n) */
+  for (int c = 0; c < n; c++) {
+    double s = mu[perm[c]];
+    for (int i = 0; i < c; i++) s -= A[(size_t)c * m + i] * v[i];
+    v[c] = s / rdiag[c];
+  }
+  for (int i = n; i < m; i++) v[i] = 0.0;
+  /* v = Q z = H_0 H_1 ... H_{n-1} z */
+  for (int c = n - 1; c >= 0; c--) {
+    const double *a = A + (size_t)c * m;
+    double d = vhead[c] * v[c];
+    for (int i = c + 1; i < m; i++) d += a[i] * v[i];
+    d = 2.0 * d / vv[c];
+    v[c] -= d * vhead[c];
+    for (int i = c + 1; i < m; i++) v[i] -= d * a[i];
+  }
+  return 0;
+}
+
+/* Scratch of the backward pass, sized for the largest model. */
+typedef struct {
+  OtTape *tp;
+  double **cot;  /* per op: its rows' state cotangents (INTEGRATE: n_pts x n_y), or NULL */
+  double **cotp; /* per op: its rows' derived cotangents' d/dp (n_pars), or NULL */
+  double *grad;  /* dθ */
+  double *G, *f, *f2, *v, *v2, *work, *mat, *mat2;
+  int *perm;
+} Back;
+
+static void add_to(double *dst, const double *src, int n) {
+  for (int i = 0; src && i < n; i++) dst[i] += src[i];
+}
+
+static double dot(const double *a, const double *b, int n) {
+  double s = 0.0;
+  for (int i = 0; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+
+static int set_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
+  const OtTree *T = &B->tp->T;
+  OpRec *R = &B->tp->rec[o];
+  SetLayout L;
+  set_layout(T, T->op_iarg[o], &L);
+  const int n = M->n_y, np = M->n_pars, g = n + np;
+  const int n_pre = L.n_fp + L.n_fx, n_post = L.n_qp + L.n_qx;
+  double *wpre = B->v, *wpost = B->v2;
+  memset(wpre, 0, nz(n_pre) * sizeof(double));
+  memset(wpost, 0, nz(n_post) * sizeof(double));
+  /* 4. variables: the constants, then pre_fn's (cx overrides fx) */
+  for (int k = 0; k < L.n_cx; k++) lx[L.cx[k]] = 0.0;
+  for (int k = 0; k < L.n_fx; k++) {
+    wpre[L.n_fp + k] += lx[L.fx[k]];
+    lx[L.fx[k]] = 0.0;
+  }
+  /* 3. post_fn at (x_in, p_mid): set simultaneously */
+  for (int k = 0; k < L.n_qp; k++) wpost[k] = lp[L.qp[k]];
+  for (int k = 0; k < L.n_qx; k++) wpost[L.n_qp + k] = lx[L.qx[k]];
+  for (int k = 0; k < L.n_qp; k++) lp[L.qp[k]] = 0.0;
+  for (int k = 0; k < L.n_qx; k++) lx[L.qx[k]] = 0.0;
+  if (n_post > 0) {
+    M->fns[L.post_fn].grad(n, R->clock, R->x_in, B->G, R->p_mid);
+    for (int k = 0; k < n_post; k++) {
+      if (wpost[k] == 0.0) continue;
+      const double *gk = B->G + (size_t)k * g;
+      for (int i = 0; i < n; i++) lx[i] += wpost[k] * gk[i];
+      for (int q = 0; q < np; q++) lp[q] += wpost[k] * gk[n + q];
+    }
+  }
+  /* 2. parameters: the constants cut, pre_fn's pass on (cp overrides fp) */
+  for (int k = 0; k < L.n_cp; k++) lp[L.cp[k]] = 0.0;
+  for (int k = 0; k < L.n_fp; k++) {
+    wpre[k] += lp[L.fp[k]];
+    lp[L.fp[k]] = 0.0;
+  }
+  /* 1. pre_fn at the incoming (x, p) */
+  if (n_pre > 0) {
+    M->fns[L.pre_fn].grad(n, R->clock, R->x_in, B->G, R->p);
+    for (int k = 0; k < n_pre; k++) {
+      if (wpre[k] == 0.0) continue;
+      const double *gk = B->G + (size_t)k * g;
+      for (int i = 0; i < n; i++) lx[i] += wpre[k] * gk[i];
+      for (int q = 0; q < np; q++) lp[q] += wpre[k] * gk[n + q];
+    }
+  }
+  for (int i = 0; i < n; i++)
+    if (!isfinite(lx[i])) return OT_NONFINITE;
+  for (int q = 0; q < np; q++)
+    if (!isfinite(lp[q])) return OT_NONFINITE;
+  return 0;
+}
+
+static int integrate_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
+  OtTape *tp = B->tp;
+  OpRec *R = &tp->rec[o];
+  const int n = M->n_y, np = M->n_pars, w = tp->opt.n_wrt, m = R->n_pts;
+  double *c = (double *)calloc(nz(m * n), sizeof(double));
+  double *lam0 = (double *)calloc(nz(n), sizeof(double));
+  double *grad = (double *)calloc(nz(np), sizeof(double));
+  double *pred = NULL;
+  DaTape *tmp = NULL;
+  int rc = 0;
+  if (!c || !lam0 || !grad) {
+    rc = OT_NO_MEMORY;
+    goto done;
+  }
+  if (B->cot[o]) memcpy(c, B->cot[o], (size_t)m * n * sizeof(double));
+  for (int i = 0; i < n; i++) c[(size_t)(m - 1) * n + i] += lx[i];
+  if (R->t_end == R->clock) {
+    for (int k = 0; k < m; k++) add_to(lam0, c + (size_t)k * n, n);
+  } else {
+    DaTape *da = R->da;
+    if (!da) {
+      /* the recompute mode: this op's tape again (same steps: a deterministic solver) */
+      pred = (double *)malloc(nz(m * n) * sizeof(double));
+      if (!pred) {
+        rc = OT_NO_MEMORY;
+        goto done;
+      }
+      if ((rc = tape_record(tp, M, R, pred, &tmp)) != 0) goto done;
+      da = tmp;
+    }
+    rc = da_backward(da, (intptr_t)M->vjp, 0, np, c, grad, lam0);
+    if (rc == DA_NO_MEMORY) rc = OT_NO_MEMORY;
+    if (rc != 0) goto done;
+  }
+  const int *tau_of = tp->T.op_tau;
+  if (tau_of && tau_of[o] >= 0 && w > 0) {
+    /* moving boundaries: S -= f dτ_start, S += f dτ_end, transposed; λ after the op without
+     * its own rows' cotangents at the end, as MxlPy's _integrate_vjp */
+    const double *dtau = tp->T.dargs + tau_of[o];
+    M->rhs(n, R->t_end, R->pred + (size_t)(m - 1) * n, B->f, R->p);
+    M->rhs(n, R->clock, R->x_in, B->f2, R->p);
+    const double at_end = dot(lx, B->f, n), at_start = dot(lam0, B->f2, n);
+    for (int r = 0; r < w; r++) B->grad[r] += at_end * dtau[w + r] - at_start * dtau[r];
+  }
+  add_to(lp, grad, np);
+  add_to(lp, B->cotp[o], np);
+  memcpy(lx, lam0, (size_t)n * sizeof(double));
+done:
+  da_free(tmp);
+  free(pred);
+  free(c);
+  free(lam0);
+  free(grad);
+  return rc;
+}
+
+/* The transposed implicit function theorem: forward [J; L] S = [-df/dp dp; L S_in], so for
+ * a cotangent mu of the steady state, v = [J; L]^+T mu gives λ_in = L^T v_L and
+ * λ_p = -df/dp^T v_J (vjp). */
+static int steady_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
+  OpRec *R = &B->tp->rec[o];
+  const int n = M->n_y, nl = M->n_link, m = n + nl;
+  double *mu = B->f, *A = B->mat, *J = B->mat2, *v = B->v;
+  for (int i = 0; i < n; i++) mu[i] = lx[i] + (B->cot[o] ? B->cot[o][i] : 0.0);
+  if (jacobian_at(M, R->clock, R->x_in, R->p, J) != 0) return OT_NO_MEMORY;
+  for (int c = 0; c < n; c++) {
+    for (int i = 0; i < n; i++) A[(size_t)c * m + i] = J[(size_t)c * n + i];
+    for (int l = 0; l < nl; l++) A[(size_t)c * m + n + l] = M->link[(size_t)l * n + c];
+  }
+  int rc = lstsq_t(m, n, A, mu, v, B->perm, B->work);
+  if (rc != 0) return rc;
+  for (int i = 0; i < n; i++) {
+    double s = 0.0;
+    for (int l = 0; l < nl; l++) s += M->link[(size_t)l * n + i] * v[n + l];
+    lx[i] = s;
+  }
+  M->vjp(n, R->clock, R->x_in, v, R->p, B->f2, B->v2);
+  for (int q = 0; q < M->n_pars; q++) {
+    if (!isfinite(B->v2[q])) return OT_NONFINITE;
+    lp[q] += B->v2[q];
+  }
+  add_to(lp, B->cotp[o], M->n_pars);
+  for (int i = 0; i < n; i++)
+    if (!isfinite(lx[i])) return OT_NONFINITE;
+  return 0;
+}
+
+/* SWITCH: the target's cotangents back to their source slots, added slots' into dθ through
+ * their default rows. (tx, tp) in the target model, (sx, sp) in the source. */
+static void switch_vjp(Back *B, int o, const double *tx, const double *tpar, double *sx,
+                       double *sp) {
+  const OtTape *tp = B->tp;
+  const OtTree *T = &tp->T;
+  const int *a = T->iargs + T->op_iarg[o];
+  const OtModel *N = &tp->models[a[0]], *S = &tp->models[tp->op_model[o]];
+  const int *src = a + 1;
+  const double *d = T->dargs + T->op_darg[o];
+  const int w = tp->opt.n_wrt;
+  int n_add = 0;
+  for (int i = 0; i < N->n_y + N->n_pars; i++) n_add += src[i] < 0;
+  const double *rows = d + n_add;
+  memset(sx, 0, nz(S->n_y) * sizeof(double));
+  memset(sp, 0, nz(S->n_pars) * sizeof(double));
+  int slot = 0;
+  for (int i = 0; i < N->n_y + N->n_pars; i++) {
+    const int is_x = i < N->n_y;
+    const double lam = is_x ? tx[i] : tpar[i - N->n_y];
+    if (src[i] >= 0) {
+      (is_x ? sx : sp)[src[i]] += lam;
+    } else {
+      for (int r = 0; r < w; r++) B->grad[r] += lam * rows[(size_t)slot * w + r];
+      slot++;
+    }
+  }
+}
+
+/* Every row's cotangent onto its op: states into cot (an INTEGRATE's at its point), a
+ * derived value's through derived_grad into cot and cotp. */
+static int scatter_rows(Back *B, const double *row_cot) {
+  OtTape *tp = B->tp;
+  size_t off = 0;
+  for (int r = 0; r < tp->n_rows && row_cot; r++) {
+    const int o = tp->row_op[r], code = tp->T.op_code[o];
+    const OtModel *M = &tp->models[tp->op_model[o]];
+    const int n = M->n_y, np = M->n_pars, nd = M->n_derived;
+    const double *c = row_cot + off;
+    off += (size_t)(n + nd);
+    const int pts = code == OT_INTEGRATE ? tp->rec[o].n_pts : 1;
+    if (!B->cot[o] && !(B->cot[o] = (double *)calloc(nz(pts * n), sizeof(double))))
+      return OT_NO_MEMORY;
+    double *dst = B->cot[o] + (size_t)(code == OT_INTEGRATE ? tp->row_pt[r] : 0) * n;
+    add_to(dst, c, n);
+    int any = 0;
+    for (int d = 0; d < nd; d++) any |= c[n + d] != 0.0;
+    if (!any) continue;
+    /* derived cotangents: not of an EMIT_STATE (MxlPy: weight variables only there) */
+    if (code == OT_EMIT_STATE || !M->derived_grad) return OT_UNSUPPORTED;
+    if (!B->cotp[o] && !(B->cotp[o] = (double *)calloc(nz(np), sizeof(double))))
+      return OT_NO_MEMORY;
+    M->derived_grad(n, tp->row_t[r], tp->row_x + tp->row_x_off[r], B->G,
+                    tp->row_p + tp->row_p_off[r]);
+    for (int d = 0; d < nd; d++) {
+      const double cd = c[n + d];
+      if (cd == 0.0) continue;
+      const double *gd = B->G + (size_t)d * (n + np);
+      for (int i = 0; i < n; i++) dst[i] += cd * gd[i];
+      for (int q = 0; q < np; q++) B->cotp[o][q] += cd * gd[n + q];
+    }
+  }
+  return 0;
+}
+
+int ot_backward(OtTape *tp, const double *row_cot, double *out_grad, double *out_root_lam) {
+  if (!tp || (tp->opt.n_wrt > 0 && !out_grad)) return OT_BAD_TREE;
+  if (tp->failed_node >= 0) return tp->failed_rc;
+  const OtTree *T = &tp->T;
+  const int w = tp->opt.n_wrt, nn = T->n_nodes;
+  int n_y = 0, n_pars = 0, n_g = 0, n_link = 0;
+  for (int m = 0; m < tp->n_models; m++) {
+    const OtModel *M = &tp->models[m];
+    if (M->n_y > n_y) n_y = M->n_y;
+    if (M->n_pars > n_pars) n_pars = M->n_pars;
+    if (M->n_link > n_link) n_link = M->n_link;
+    const int outs = (M->n_y + M->n_pars > M->n_derived ? M->n_y + M->n_pars : M->n_derived);
+    if (outs * (M->n_y + M->n_pars) > n_g) n_g = outs * (M->n_y + M->n_pars);
+  }
+  const int big = n_y + n_pars + n_link;
+  Back B;
+  memset(&B, 0, sizeof B);
+  B.tp = tp;
+  B.cot = (double **)calloc(nz(T->n_ops), sizeof(double *));
+  B.cotp = (double **)calloc(nz(T->n_ops), sizeof(double *));
+  B.grad = (double *)calloc(nz(w), sizeof(double));
+  B.G = (double *)malloc(nz(n_g) * sizeof(double));
+  B.f = (double *)malloc(nz(big) * sizeof(double));
+  B.f2 = (double *)malloc(nz(big) * sizeof(double));
+  B.v = (double *)malloc(nz(big) * sizeof(double));
+  B.v2 = (double *)malloc(nz(big) * sizeof(double));
+  B.work = (double *)malloc(nz(3 * n_y) * sizeof(double));
+  B.mat = (double *)malloc(nz((n_y + n_link) * n_y) * sizeof(double));
+  B.mat2 = (double *)malloc(nz(n_y * n_y) * sizeof(double));
+  B.perm = (int *)malloc(nz(n_y) * sizeof(int));
+  /* per node the cotangent of its final state, summed over its children (from) */
+  double **acc_x = (double **)calloc(nz(nn), sizeof(double *));
+  double **acc_p = (double **)calloc(nz(nn), sizeof(double *));
+  int *end_model = (int *)malloc(nz(nn) * sizeof(int));
+  /* working cotangents (two pairs: a SWITCH maps one onto the other) and the POP stack */
+  double *lx = (double *)malloc(nz(n_y) * sizeof(double));
+  double *lp = (double *)malloc(nz(n_pars) * sizeof(double));
+  double *lx2 = (double *)malloc(nz(n_y) * sizeof(double));
+  double *lp2 = (double *)malloc(nz(n_pars) * sizeof(double));
+  double *stack = (double *)malloc(nz(n_pars * (T->n_ops > 0 ? T->n_ops : 1)) * sizeof(double));
+  int rc = 0;
+  if (!B.cot || !B.cotp || !B.grad || !B.G || !B.f || !B.f2 || !B.v || !B.v2 || !B.work ||
+      !B.mat || !B.mat2 || !B.perm || !acc_x || !acc_p || !end_model || !lx || !lp || !lx2 ||
+      !lp2 || !stack) {
+    rc = OT_NO_MEMORY;
+    goto done;
+  }
+  ot_models_of(T, tp->n_models, NULL, end_model);
+  for (int k = 0; k < nn; k++) {
+    const OtModel *M = &tp->models[end_model[k]];
+    acc_x[k] = (double *)calloc(nz(M->n_y), sizeof(double));
+    acc_p[k] = (double *)calloc(nz(M->n_pars), sizeof(double));
+    if (!acc_x[k] || !acc_p[k]) {
+      rc = OT_NO_MEMORY;
+      goto done;
+    }
+  }
+  if ((rc = scatter_rows(&B, row_cot)) != 0) goto done;
+  if (out_root_lam) memset(out_root_lam, 0, tp->root_x_off[tp->n_roots] * sizeof(double));
+  /* children follow their parents (preorder): every node's children are done before it */
+  for (int k = nn - 1; k >= 0 && rc == 0; k--) {
+    const OtModel *M = &tp->models[end_model[k]];
+    memcpy(lx, acc_x[k], (size_t)M->n_y * sizeof(double));
+    memcpy(lp, acc_p[k], (size_t)M->n_pars * sizeof(double));
+    int depth = 0;
+    for (int o = T->op_start[k] + T->op_count[k] - 1; o >= T->op_start[k] && rc == 0; o--) {
+      const OtModel *Mo = &tp->models[tp->op_model[o]];
+      switch (T->op_code[o]) {
+        case OT_SET:
+          rc = set_vjp(&B, Mo, o, lx, lp);
+          break;
+        case OT_INTEGRATE:
+          rc = integrate_vjp(&B, Mo, o, lx, lp);
+          break;
+        case OT_STEADY:
+          rc = steady_vjp(&B, Mo, o, lx, lp);
+          break;
+        case OT_POP:
+          /* the restored values' cotangents go back to the matching PUSH */
+          memcpy(stack + (size_t)depth * n_pars, lp, (size_t)Mo->n_pars * sizeof(double));
+          depth++;
+          memset(lp, 0, (size_t)Mo->n_pars * sizeof(double));
+          break;
+        case OT_PUSH:
+          depth--;
+          add_to(lp, stack + (size_t)depth * n_pars, Mo->n_pars);
+          break;
+        case OT_EMIT_STATE:
+          add_to(lx, B.cot[o], Mo->n_y);
+          break;
+        case OT_SWITCH: {
+          switch_vjp(&B, o, lx, lp, lx2, lp2);
+          double *t = lx;
+          lx = lx2;
+          lx2 = t;
+          t = lp;
+          lp = lp2;
+          lp2 = t;
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    if (rc != 0) break;
+    const OtModel *M0 = &tp->models[T->model[k]];
+    const int par = T->parent[k];
+    if (par >= 0) {
+      add_to(acc_x[par], lx, M0->n_y);
+      add_to(acc_p[par], lp, M0->n_pars);
+    } else {
+      const int r = tp->root_of_node[k];
+      const double *P = tp->root_P + tp->root_P_off[r];
+      for (int j = 0; j < w; j++) B.grad[j] += dot(P + (size_t)j * M0->n_pars, lp, M0->n_pars);
+      if (out_root_lam)
+        memcpy(out_root_lam + tp->root_x_off[r], lx, (size_t)M0->n_y * sizeof(double));
+    }
+  }
+  for (int j = 0; rc == 0 && j < w; j++) {
+    if (!isfinite(B.grad[j])) rc = OT_NONFINITE;
+    out_grad[j] = B.grad[j];
+  }
+done:
+  for (int o = 0; B.cot && o < T->n_ops; o++) free(B.cot[o]);
+  for (int o = 0; B.cotp && o < T->n_ops; o++) free(B.cotp[o]);
+  for (int k = 0; acc_x && k < nn; k++) free(acc_x[k]);
+  for (int k = 0; acc_p && k < nn; k++) free(acc_p[k]);
+  free(B.cot);
+  free(B.cotp);
+  free(B.grad);
+  free(B.G);
+  free(B.f);
+  free(B.f2);
+  free(B.v);
+  free(B.v2);
+  free(B.work);
+  free(B.mat);
+  free(B.mat2);
+  free(B.perm);
+  free(acc_x);
+  free(acc_p);
+  free(end_model);
+  free(lx);
+  free(lp);
+  free(lx2);
+  free(lp2);
+  free(stack);
   return rc;
 }

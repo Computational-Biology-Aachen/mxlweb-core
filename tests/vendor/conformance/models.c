@@ -6,7 +6,7 @@
 
 /* Directions per model: the augmented RHS has no context argument, so each model reads its
  * own statics (a switch vector sets up two models at once). */
-enum { M_DECAY, M_CONSERVED, M_GROWTH, M_ISOMER, N_MODELS };
+enum { M_DECAY, M_CONSERVED, M_GROWTH, M_ISOMER, M_FORCED, N_MODELS };
 #define MAX_DIR 16
 static int g_n_dir[N_MODELS];
 static int g_dir_par[N_MODELS][MAX_DIR];
@@ -36,6 +36,13 @@ static void decay_aug(int n_total, double t, double *z, double *out, double *p) 
     if (is_dir(M_DECAY, j, 0)) v += -z[0];
     out[1 + j] = v;
   }
+}
+/* adjoint: dlam = -J^T lam, dtheta = -lam^T df/dp over [k, x0, a] */
+static void decay_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                      double *dth) {
+  (void)n, (void)t;
+  dlam[0] = p[0] * lam[0];
+  dth[0] = y[0] * lam[0], dth[1] = 0, dth[2] = 0;
 }
 /* init: x = x0 */
 static void decay_init(int n, double t, double *y, double *o, double *p) {
@@ -129,6 +136,14 @@ static void cons_aug(int n_total, double t, double *z, double *out, double *p) {
     out[2 * (1 + j) + 1] = dv;
   }
 }
+static void cons_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                     double *dth) {
+  (void)n, (void)t;
+  const double d = lam[1] - lam[0]; /* lam^T f = d v */
+  dlam[0] = -d * p[0];
+  dlam[1] = d * p[1];
+  dth[0] = -d * y[0], dth[1] = d * y[1], dth[2] = 0, dth[3] = 0;
+}
 static void cons_init(int n, double t, double *y, double *o, double *p) {
   (void)n, (void)t, (void)y;
   o[0] = p[2];
@@ -152,6 +167,16 @@ static const double cons_link[] = {1.0, 1.0};
 static void growth_rhs(int n, double t, double *y, double *f, double *p) {
   (void)n, (void)t, (void)y;
   f[0] = p[0];
+}
+static void growth_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n, (void)t, (void)y, (void)p;
+  J[0] = 0.0;
+}
+static void growth_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                       double *dth) {
+  (void)n, (void)t, (void)y, (void)p;
+  dlam[0] = 0.0;
+  dth[0] = -lam[0];
 }
 static void growth_aug(int n_total, double t, double *z, double *out, double *p) {
   growth_rhs(1, t, z, out, p);
@@ -188,6 +213,14 @@ static void iso_aug(int n_total, double t, double *z, double *out, double *p) {
     out[2 * (1 + j) + 1] = -dv;
   }
 }
+static void iso_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                    double *dth) {
+  (void)n, (void)t;
+  const double d = lam[0] - lam[1]; /* lam^T f = d v, v = k x - r y */
+  dlam[0] = d * p[0];
+  dlam[1] = -d * p[1];
+  dth[0] = d * y[0], dth[1] = -d * y[1], dth[2] = 0;
+}
 /* r_from_k: r = k / 2 */
 static void iso_r_from_k(int n, double t, double *y, double *o, double *p) {
   (void)n, (void)t, (void)y;
@@ -214,6 +247,35 @@ static const char *iso_vars[] = {"y", "x", NULL};
 static const char *iso_pars[] = {"r", "k", "x0", NULL};
 static const double iso_link[] = {1.0, 1.0};
 
+/* ---------------------------------------------------------------- */
+/* forced: x' = a t - k x (non-autonomous);  p = [k, a]               */
+/* ---------------------------------------------------------------- */
+static void forced_rhs(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  f[0] = p[1] * t - p[0] * y[0];
+}
+static void forced_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n, (void)t, (void)y;
+  J[0] = -p[0];
+}
+static void forced_aug(int n_total, double t, double *z, double *out, double *p) {
+  forced_rhs(1, t, z, out, p);
+  for (int j = 0; j < n_total - 1; j++) {
+    double v = -p[0] * z[1 + j];
+    if (is_dir(M_FORCED, j, 0)) v += -z[0];
+    if (is_dir(M_FORCED, j, 1)) v += t;
+    out[1 + j] = v;
+  }
+}
+static void forced_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                       double *dth) {
+  (void)n;
+  dlam[0] = p[0] * lam[0];
+  dth[0] = y[0] * lam[0], dth[1] = -t * lam[0];
+}
+static const char *forced_vars[] = {"x", NULL};
+static const char *forced_pars[] = {"k", "a", NULL};
+
 typedef struct {
   int id; /* its direction statics */
   const char *name;
@@ -226,17 +288,20 @@ typedef struct {
   const char **vars, **pars, **fn_names;
   ModelFn derived, derived_grad; /* NULL: none */
   const char **derived_names;
+  OtVjpFn vjp;
 } Def;
 
 static const Def defs[] = {
     {M_DECAY, "decay", 1, 3, decay_rhs, decay_jac, decay_aug, 0, NULL, 5, decay_fns, decay_vars,
-     decay_pars, decay_fn_names, decay_kx, decay_kx_g, decay_derived},
+     decay_pars, decay_fn_names, decay_kx, decay_kx_g, decay_derived, decay_vjp},
     {M_CONSERVED, "conserved", 2, 4, cons_rhs, cons_jac, cons_aug, 1, cons_link, 1, cons_fns,
-     cons_vars, cons_pars, cons_fn_names, NULL, NULL, no_fns},
-    {M_GROWTH, "growth", 1, 1, growth_rhs, NULL, growth_aug, 0, NULL, 0, NULL, growth_vars,
-     growth_pars, no_fns, NULL, NULL, no_fns},
+     cons_vars, cons_pars, cons_fn_names, NULL, NULL, no_fns, cons_vjp},
+    {M_GROWTH, "growth", 1, 1, growth_rhs, growth_jac, growth_aug, 0, NULL, 0, NULL,
+     growth_vars, growth_pars, no_fns, NULL, NULL, no_fns, growth_vjp},
     {M_ISOMER, "isomer", 2, 3, iso_rhs, iso_jac, iso_aug, 1, iso_link, 1, iso_fns, iso_vars,
-     iso_pars, iso_fn_names, iso_kx, iso_kx_g, iso_derived},
+     iso_pars, iso_fn_names, iso_kx, iso_kx_g, iso_derived, iso_vjp},
+    {M_FORCED, "forced", 1, 2, forced_rhs, forced_jac, forced_aug, 0, NULL, 0, NULL,
+     forced_vars, forced_pars, no_fns, NULL, NULL, no_fns, forced_vjp},
 };
 
 static const Def *find(const char *name) {
@@ -266,6 +331,7 @@ int conformance_model(const char *name, int n_dir, const int *dir_par, OtModel *
   for (const char **q = d->derived_names; *q; q++) out->n_derived++;
   out->derived = d->derived;
   out->derived_grad = d->derived_grad;
+  out->vjp = d->vjp;
   return 0;
 }
 

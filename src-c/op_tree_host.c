@@ -81,6 +81,12 @@ int ot_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n_dir_p,
   return h;
 }
 
+int ot_model_set_vjp(int handle, intptr_t vjp) {
+  if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
+  g_slots[handle].m.vjp = (OtVjpFn)vjp;
+  return 0;
+}
+
 int ot_model_remove(int handle) {
   if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
   slot_free(&g_slots[handle]);
@@ -208,7 +214,8 @@ static int res_node(void *ctx, int node, int status, const OtState *st) {
   /* checkpoint slots are laid out per node (its end model) by ot_run_tree */
   memcpy(r->cp_x + r->cp_x_off[node], st->x, ny * sizeof(double));
   memcpy(r->cp_p + r->cp_p_off[node], st->p, np * sizeof(double));
-  if (w > 0) {
+  if (w > 0 && st->S) {
+    /* (a taped run is values only: its checkpoints keep S = P = 0) */
     memcpy(r->cp_S + w * r->cp_x_off[node], st->S, w * ny * sizeof(double));
     memcpy(r->cp_P + w * r->cp_p_off[node], st->P, w * np * sizeof(double));
   }
@@ -217,14 +224,17 @@ static int res_node(void *ctx, int node, int status, const OtState *st) {
   return 0;
 }
 
-int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *parent,
-                const int *node_model, const int *flags, const int *op_start,
-                const int *op_count, int n_ops, const int *op_code, const int *op_flags,
-                const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs,
-                const int *iargs, int n_dargs, const double *dargs, const double *root_x,
-                const double *root_p, const double *root_S, const double *root_P,
-                const double *root_offset, int solver_id, double rtol, double atol, int nmax,
-                int n_wrt) {
+static OtTape *g_tape = NULL;
+
+/* ot_run_tree, or (taped) ot_run_taped into g_tape. */
+static int run_flat(int n_handles, const int *handles, int n_nodes, const int *parent,
+                    const int *node_model, const int *flags, const int *op_start,
+                    const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                    const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs,
+                    const int *iargs, int n_dargs, const double *dargs, const double *root_x,
+                    const double *root_p, const double *root_S, const double *root_P,
+                    const double *root_offset, int solver_id, double rtol, double atol,
+                    int nmax, int n_wrt, int taped, double max_tape_bytes) {
   ot_result_free();
   if (n_handles < 1 || n_nodes < 0 || n_wrt < 0) return OT_BAD_TREE;
   OtModel *models = (OtModel *)malloc((size_t)n_handles * sizeof(OtModel));
@@ -329,15 +339,56 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   OtTree T = {n_nodes, parent, node_model, flags, op_start, op_count, n_ops, op_code,
               op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs, dargs};
   OtStart start = {n_roots, roots};
-  OtOptions opt = {solver_id, rtol, atol, nmax, n_wrt};
+  OtOptions opt = {solver_id, rtol, atol, nmax, n_wrt, max_tape_bytes};
   OtSink sink = {r, res_row, res_node, NULL};
-  const int rc = ot_run(models, n_handles, &T, &start, &opt, &sink);
+  const int rc = taped ? ot_run_taped(models, n_handles, &T, &start, &opt, &sink, &g_tape)
+                       : ot_run(models, n_handles, &T, &start, &opt, &sink);
   free(roots);
   free(models);
   r->models = NULL; /* only valid during the run */
   free(r->op_model);
   r->op_model = NULL;
   return rc;
+}
+
+int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *parent,
+                const int *node_model, const int *flags, const int *op_start,
+                const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs,
+                const int *iargs, int n_dargs, const double *dargs, const double *root_x,
+                const double *root_p, const double *root_S, const double *root_P,
+                const double *root_offset, int solver_id, double rtol, double atol, int nmax,
+                int n_wrt) {
+  return run_flat(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count,
+                  n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs,
+                  dargs, root_x, root_p, root_S, root_P, root_offset, solver_id, rtol, atol, nmax,
+                  n_wrt, 0, 0.0);
+}
+
+int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int *parent,
+                      const int *node_model, const int *flags, const int *op_start,
+                      const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                      const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs,
+                      const int *iargs, int n_dargs, const double *dargs, const double *root_x,
+                      const double *root_p, const double *root_P, const double *root_offset,
+                      int solver_id, double rtol, double atol, int nmax, int n_wrt,
+                      double max_tape_bytes) {
+  ot_tape_free_flat();
+  return run_flat(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count,
+                  n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs,
+                  dargs, root_x, root_p, NULL, root_P, root_offset, solver_id, rtol, atol, nmax,
+                  n_wrt, 1, max_tape_bytes);
+}
+
+int ot_backward_flat(const double *row_cot, double *out_grad, double *out_root_lam) {
+  return g_tape ? ot_backward(g_tape, row_cot, out_grad, out_root_lam) : OT_BAD_TREE;
+}
+int ot_tape_failed_node_flat(void) { return ot_tape_failed_node(g_tape); }
+double ot_tape_bytes_flat(void) { return ot_tape_bytes(g_tape); }
+int ot_tape_cot_len_flat(void) { return ot_tape_cot_len(g_tape); }
+void ot_tape_free_flat(void) {
+  ot_tape_free(g_tape);
+  g_tape = NULL;
 }
 
 int ot_result_rows(void) { return g_res.n; }

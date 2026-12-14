@@ -285,7 +285,7 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
     OtTree T = {n_nodes, Q->parent, Q->node_model, Q->flags, Q->op_start, Q->op_count, n_ops,
                 Q->op_code, Q->op_flags, Q->op_tau, Q->op_iarg, Q->op_darg, n_iargs, Q->iargs, n_dargs,
                 Q->dargs};
-    OtOptions opt = {solver_id, rtol, atol, 0, n_theta};
+    OtOptions opt = {solver_id, rtol, atol, 0, n_theta, 0.0};
     if (ot_check(Q->models, n_handles, &T, &opt) != 0) rc = -3;
     else ot_models_of(&T, n_handles, Q->op_model, NULL);
   }
@@ -457,7 +457,7 @@ static int run(TreeProblem *Q, Ctx *c, int sens) {
               Q->n_ops, Q->op_code, Q->op_flags, Q->op_tau, Q->op_iarg, Q->op_darg, Q->n_iargs, Q->iargs,
               Q->n_dargs, Q->dargs};
   OtStart start = {Q->n_roots, Q->states};
-  OtOptions opt = {Q->solver_id, Q->rtol, Q->atol, 0, sens ? Q->n_theta : 0};
+  OtOptions opt = {Q->solver_id, Q->rtol, Q->atol, 0, sens ? Q->n_theta : 0, 0.0};
   OtSink sink = {c, on_row, on_node, NULL};
   const int rc = ot_run(Q->models, Q->n_models, &T, &start, &opt, &sink);
   if (rc != 0) return -1; /* out of memory: ot_check passed at init */

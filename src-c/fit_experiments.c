@@ -465,7 +465,7 @@ int exp_walk(const ExpProblem *P, int e, ModelFn fn, int n, double *y,
   memcpy(p0, pars_trial, (size_t)P->n_pars * sizeof(double));
   OtState root = {y, p0, n_wrt > 0 ? y + n_y : NULL, Pm, 0.0, 0.0};
   OtStart start = {1, &root};
-  OtOptions opt = {P->solver_id, P->rtol, P->atol, 500000, n_wrt};
+  OtOptions opt = {P->solver_id, P->rtol, P->atol, 500000, n_wrt, 0.0};
   WalkCtx w = {P, e, 0, n, on_point, on_traj, ctx, y, packed, 0.0, OT_OK};
   OtSink sink = {&w, walk_row, walk_done, on_traj ? walk_traj : NULL};
   int rc = ot_run(&M, 1, &T, &start, &opt, &sink);

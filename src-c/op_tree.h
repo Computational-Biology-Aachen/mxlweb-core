@@ -34,8 +34,13 @@
  * function theorem with the conserved totals of the incoming state (or integrates the
  * augmented system to convergence, the fit_experiments.h lowering).
  *
- * Reserved for Phases 2 and 3 (must be 0 / -1 now, else OT_UNSUPPORTED): an op's
- * OT_FLAG_TAPE (record an adjoint tape) and its tau offset (dτ/dθ of a moving end time).
+ * Adjoints (Phase 2): ot_run_taped runs the tree values only and records a tape per op
+ * (every INTEGRATE / STEADY carries OT_FLAG_TAPE); ot_backward then pulls cotangents of
+ * the emitted rows back to dθ (the n_wrt directions: root P seeds and SWITCH default
+ * rows) and λ at every root, op by op in reverse: an INTEGRATE through the discrete
+ * adjoint of its own fresh IVP (discrete_adjoint.h), a STEADY by the transposed implicit
+ * function theorem, a SET through its value functions' gradients. An INTEGRATE's tau
+ * offset adds the boundary terms of moving step ends (dτ/dθ given by the host).
  */
 #ifndef OP_TREE_H
 #define OP_TREE_H
@@ -98,7 +103,8 @@ enum {
 #define OT_SS_SENS_IFT 0       /* implicit function theorem with the model's link matrix */
 #define OT_SS_SENS_INTEGRATE 1 /* the augmented system integrated to convergence */
 
-/* Op flags (reserved). */
+/* Op flags. OT_FLAG_TAPE: record an adjoint tape (ot_run_taped). All or none in v1: every
+ * INTEGRATE / STEADY of a taped tree has it, no other op; ot_run takes no flags. */
 #define OT_FLAG_TAPE 1
 
 /* Node flags. */
@@ -117,6 +123,7 @@ enum {
 #define OT_SINGULAR (-105)      /* steady-state sensitivities: [J; L] is rank deficient */
 #define OT_NONFINITE (-106)     /* a SET value or its gradient isn't finite */
 #define OT_POP_EMPTY (-107)
+#define OT_TAPE_TOO_LARGE (-108) /* one op's adjoint tape alone exceeds max_tape_bytes */
 #define OT_ABORTED (-199)       /* internal: a sink returned nonzero */
 
 /* ------------------------------------------------------------------ */
@@ -130,6 +137,11 @@ typedef struct {
   DerivedFn fn;
   DerivedFn grad;
 } OtValueFn;
+
+/* The adjoint RHS of discrete_adjoint.h's da_backward: writes dlam = -(df/dx)^T lam (n_y)
+ * and dtheta = -lam^T df/dp over all n_pars parameters. */
+typedef void (*OtVjpFn)(int n, double t, double *x, double *lam, double *p, double *dlam,
+                        double *dtheta);
 
 /* One model structure: everything the executor calls. Borrowed, never freed by ot_run. */
 typedef struct {
@@ -155,6 +167,8 @@ typedef struct {
    * [d/dx (n_y), d/dp (n_pars)] per output); unused by ot_run. */
   int n_derived;
   DerivedFn derived, derived_grad;
+  /* Adjoints (ot_run_taped / ot_backward; NULL otherwise). jac is needed there too. */
+  OtVjpFn vjp;
 } OtModel;
 
 /* ------------------------------------------------------------------ */
@@ -170,7 +184,9 @@ typedef struct {
   int n_ops;
   const int *op_code;
   const int *op_flags; /* OT_FLAG_*, NULL: all 0 */
-  const int *op_tau;   /* reserved dτ/dθ offsets into dargs, NULL: all -1 */
+  /* -1, or (a taped INTEGRATE only) an offset into dargs of 2 n_wrt doubles: dτ_start/dθ,
+   * then dτ_end/dθ of a moving step boundary. NULL: all -1. */
+  const int *op_tau;
   const int *op_iarg;  /* offset into iargs */
   const int *op_darg;  /* offset into dargs */
   int n_iargs;
@@ -200,6 +216,10 @@ typedef struct {
   double rtol, atol;
   int nmax;  /* steps per integration, <= 0: 500000 */
   int n_wrt; /* 0: values only */
+  /* ot_run_taped: the bytes its INTEGRATE tapes may hold together (<= 0: no limit). Above
+   * it the backward re-records one op's tape at a time; one op over it alone fails its node
+   * with OT_TAPE_TOO_LARGE. */
+  double max_tape_bytes;
 } OtOptions;
 
 /* What ot_run hands back, in tree order. Any callback may be NULL. */
@@ -236,6 +256,43 @@ int ot_run(const OtModel *models, int n_models, const OtTree *tree, const OtStar
            const OtOptions *opt, const OtSink *sink);
 
 /* ------------------------------------------------------------------ */
+/* Adjoints                                                            */
+/* ------------------------------------------------------------------ */
+typedef struct OtTape OtTape;
+
+/*
+ * ot_run_taped — ot_run values only (the sink's S and P are NULL) that records the tape
+ * of ot_backward. opt->n_wrt is the number of directions θ (the root P seeds and SWITCH
+ * default rows are read with it, as ot_run's). Needs OT_FLAG_TAPE on every INTEGRATE /
+ * STEADY, vjp, jac and every SET function's grad, and a solver with a discrete adjoint
+ * (RADAU5, LSODA, CVODE BDF / Adams; not DOP853 / DOPRI5, not CVODE where CVODES isn't
+ * compiled in): else OT_UNSUPPORTED. The tape copies the tree and the model structs (the
+ * functions and arrays they point to must outlive it). Returns ot_run's code; on 0 *out
+ * gets the tape (also when nodes failed: ot_backward then reports the first).
+ */
+int ot_run_taped(const OtModel *models, int n_models, const OtTree *tree, const OtStart *start,
+                 const OtOptions *opt, const OtSink *sink, OtTape **out);
+/*
+ * Gradient of sum(row_cot * rows) over the rows the taped run emitted, in their order:
+ * per row n_y + n_derived values of its op's model (states, then derived values; NULL: no
+ * cotangents). out_grad (n_wrt) gets dθ, out_root_lam (each root model's n_y, in root order;
+ * may be NULL) λ at every root. Callable more than once. Returns 0, the code of the first
+ * failed node (ot_tape_failed_node), OT_UNSUPPORTED for a derived cotangent of an
+ * EMIT_STATE row, OT_SINGULAR, OT_NO_MEMORY or a solver / discrete-adjoint code.
+ */
+int ot_backward(OtTape *tape, const double *row_cot, double *out_grad, double *out_root_lam);
+/* Rows the taped run emitted; the length of a full row_cot (sum of n_y + n_derived). */
+int ot_tape_rows(const OtTape *tape);
+int ot_tape_cot_len(const OtTape *tape);
+/* The first node that failed in the taped run, -1 if none. */
+int ot_tape_failed_node(const OtTape *tape);
+/* Bytes of the INTEGRATE tapes held (0 in the recompute mode) and whether ot_backward
+ * re-records them (1) because together they exceeded max_tape_bytes. */
+double ot_tape_bytes(const OtTape *tape);
+int ot_tape_recomputes(const OtTape *tape);
+void ot_tape_free(OtTape *tape);
+
+/* ------------------------------------------------------------------ */
 /* Model handles                                                       */
 /* ------------------------------------------------------------------ */
 /* A host registers each compiled model structure once and refers to it by handle (ABI 9:
@@ -246,6 +303,8 @@ int ot_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n_dir_p,
                  const int *dir_par, intptr_t aug_direct, intptr_t aug_general, int n_link,
                  const double *link, int n_fns, const intptr_t *fns, const intptr_t *grads,
                  int n_derived, intptr_t derived, intptr_t derived_grad);
+/* Sets the adjoint function of a handle (ABI 12): 0, or -1 if it isn't one. */
+int ot_model_set_vjp(int handle, intptr_t vjp);
 /* Frees a handle (its slot is reused). 0, or -1 if it isn't one. */
 int ot_model_remove(int handle);
 void ot_model_clear(void);
@@ -287,5 +346,26 @@ void ot_result_get_status(int *status);
 int ot_result_get_checkpoint(int k, double *x, double *p, double *S, double *P,
                              double *offset_clock);
 void ot_result_free(void);
+
+/*
+ * ot_run_tree_taped — ot_run_taped through the flat arrays of ot_run_tree (op_flags is
+ * required; root_S is ignored). The rows land in the ot_result_* buffer (S / P zero), the
+ * tape is kept until ot_tape_free_flat or the next ot_run_tree_taped. Returns
+ * ot_run_taped's code.
+ */
+int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int *parent,
+                      const int *node_model, const int *flags, const int *op_start,
+                      const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                      const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs,
+                      const int *iargs, int n_dargs, const double *dargs, const double *root_x,
+                      const double *root_p, const double *root_P, const double *root_offset,
+                      int solver_id, double rtol, double atol, int nmax, int n_wrt,
+                      double max_tape_bytes);
+/* ot_backward / ot_tape_* of the flat entry point's tape (no tape: OT_BAD_TREE / -1 / 0). */
+int ot_backward_flat(const double *row_cot, double *out_grad, double *out_root_lam);
+int ot_tape_failed_node_flat(void);
+double ot_tape_bytes_flat(void);
+int ot_tape_cot_len_flat(void);
+void ot_tape_free_flat(void);
 
 #endif
