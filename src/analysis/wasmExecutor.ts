@@ -222,20 +222,12 @@ export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
               "A switch must give every target variable and parameter a source or a default",
             );
           }
-          const rows = nWrt > 0 ? (o.defaultRows ?? []) : [];
-          if (
-            nWrt > 0 &&
-            (rows.length !== added || rows.some((r) => r.length !== nWrt))
-          ) {
+          if (nWrt > 0) {
             throw new Error(
-              "A switch with sensitivities needs a default row per added name",
+              "A switch with sensitivities is not supported here (its default rows need MxlPy)",
             );
           }
-          op(
-            OT.SWITCH,
-            [o.model, ...o.srcX, ...o.srcP],
-            [...o.defaults, ...rows.flat()],
-          );
+          op(OT.SWITCH, [o.model, ...o.srcX, ...o.srcP], o.defaults);
           current = target;
           break;
         }

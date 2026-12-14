@@ -38,9 +38,8 @@ export type SegmentOp =
 /**
  * Switch to `Segment.models[model]` (an `Edit`): target variable i / parameter
  * q takes the incoming x[srcX[i]] / p[srcP[q]], or for -1 (a name the target
- * adds) the next of `defaults` (x slots, then p slots). With sensitivities,
- * `defaultRows` holds each added slot's d default / dθ (one row per default,
- * `wrt` long). Needs no rows pending and no open `push`.
+ * adds) the next of `defaults` (x slots, then p slots). Values only (no
+ * sensitivities). Needs no rows pending and no open `push`.
  */
 export interface SwitchOp {
   op: "switch";
@@ -48,7 +47,6 @@ export interface SwitchOp {
   srcX: number[];
   srcP: number[];
   defaults: number[];
-  defaultRows?: number[][];
 }
 
 export interface SegmentNode {

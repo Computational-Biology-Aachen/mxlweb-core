@@ -13,7 +13,6 @@
  * only integrate.
  */
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
-import { Base } from "../mathml/index.js";
 import {
   NODE_OK,
   NODE_SKIPPED,
@@ -94,13 +93,6 @@ export interface HostOptions {
   onProgress?: (done: number, total: number) => void;
 }
 
-/** The names sensitivities are taken with respect to. */
-export interface SensitivityNames {
-  wrt: string[];
-  /** The `wrt` names that are fitted initial values of variables (the rest are parameters). */
-  initialValues: ReadonlySet<string>;
-}
-
 /** JSON with sorted keys: one key per structure, whatever the authoring order. */
 function stableKey(value: unknown): string {
   return JSON.stringify(value, (_, v: unknown) =>
@@ -121,63 +113,26 @@ const zip = (names: string[], values: number[]) =>
  * The `switch` from structure `from` to `to` (an `Edit`, MxlPy
  * `Executor._edit`): each of `to`'s variables / parameters comes from the
  * one of the same name in `from` (a parameter only ever from a parameter),
- * or is added at `to`'s default. With `sens`, each added name's row
- * d default / dθ: a unit row for a fitted name back at its fitted default
- * (a fitted parameter, or a fitted initial value of a variable; a clamp's
- * parameter is never one), 0 for a constant. An initial value computed from
- * other names while there are sensitivities is refused (no gradient here).
+ * or is added at `to`'s default. Values only: the TS analyses lower no
+ * sensitivities (MxlPy computes a switch's default rows).
  */
 export function switchGather(
-  from: ModelBuilderBase,
-  to: ModelBuilderBase,
-  sens?: SensitivityNames,
+  from: Pick<Structure, "varNames" | "parNames">,
+  to: Pick<Structure, "varNames" | "parNames" | "defaults">,
 ): Omit<SwitchOp, "op" | "model"> {
-  const fromX = new Map(from.getNames().map((k, i) => [k, i]));
-  const fromP = new Map(from.getParameterNames().map((k, i) => [k, i]));
-  const varNames = to.getNames();
-  const parNames = to.getParameterNames();
-  const srcX = varNames.map((k) => fromX.get(k) ?? -1);
-  const srcP = parNames.map((k) => fromP.get(k) ?? -1);
-  const addedX = varNames.filter((_, i) => srcX[i] < 0);
-  const addedP = parNames.filter((_, q) => srcP[q] < 0);
-  let initial: number[] = [];
-  if (addedX.length > 0) initial = to.resolveInitialValues();
-  const parameters = to.resolveParameters();
+  const fromX = new Map(from.varNames.map((k, i) => [k, i]));
+  const fromP = new Map(from.parNames.map((k, i) => [k, i]));
+  const srcX = to.varNames.map((k) => fromX.get(k) ?? -1);
+  const srcP = to.parNames.map((k) => fromP.get(k) ?? -1);
   const defaults = [
-    ...varNames.flatMap((_, i) => (srcX[i] < 0 ? [initial[i]] : [])),
-    ...parNames.flatMap((_, q) => (srcP[q] < 0 ? [parameters[q]] : [])),
+    ...to.varNames
+      .filter((_, i) => srcX[i] < 0)
+      .map((k) => to.defaults.variables.get(k)!),
+    ...to.parNames
+      .filter((_, q) => srcP[q] < 0)
+      .map((k) => to.defaults.parameters.get(k)!),
   ];
-  if (!sens || sens.wrt.length === 0) return { srcX, srcP, defaults };
-  const { wrt, initialValues } = sens;
-  const unit = (name: string) => {
-    const row = wrt.map(() => 0);
-    row[wrt.indexOf(name)] = 1;
-    return row;
-  };
-  const fittedParameters = new Set(wrt.filter((k) => !initialValues.has(k)));
-  const xRow = (name: string) => {
-    if (initialValues.has(name)) return unit(name);
-    const value = to.variables.get(name)?.value;
-    if (value instanceof Base) {
-      const reads = [...value.getSymbols(new Set())].filter(
-        (s) => !to.parameters.has(s) || fittedParameters.has(s),
-      );
-      if (reads.length > 0) {
-        throw new Error(
-          `An edit adds "${name}" back with an initial value computed from ${reads.map((s) => `"${s}"`).join(", ")}: its sensitivity with respect to the fitted names needs MxlPy`,
-        );
-      }
-    }
-    return wrt.map(() => 0);
-  };
-  const pRow = (name: string) =>
-    fittedParameters.has(name) ? unit(name) : wrt.map(() => 0);
-  return {
-    srcX,
-    srcP,
-    defaults,
-    defaultRows: [...addedX.map(xRow), ...addedP.map(pRow)],
-  };
+  return { srcX, srcP, defaults };
 }
 
 /** The model's initial values with these parameter values. */
@@ -305,7 +260,7 @@ export async function executeTrees(
           piece.ops.push({
             op: "switch",
             model: next.id,
-            ...switchGather(w.structure.model, next.model),
+            ...switchGather(w.structure, next),
           });
           w.structure = next;
           break;

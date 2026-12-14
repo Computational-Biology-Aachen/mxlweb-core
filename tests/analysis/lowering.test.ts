@@ -4,15 +4,15 @@
  * edit lists are applied to the vector's model as an analysis does
  * (run.ts `editedModel`), and host.ts `switchGather` must match MxlPy's
  * lowering by name: each target variable / parameter's source name (null:
- * added), the added names' defaults and, for the vector's `wrt`, their rows
- * d default / dθ. A `wrt` name that is a variable of the model is a fitted
- * initial value; the rest are fitted parameters.
+ * added) and the added names' defaults. The vectors' default rows
+ * (d default / dθ) are checked by MxlPy only: the TS analyses lower values.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { switchGather, type ModelEdit } from "../../src/analysis/index.js";
 import { editedModel } from "../../src/analysis/run.js";
 import { KineticModelBuilder } from "../../src/kineticModelBuilder.js";
+import type { ModelBuilderBase } from "../../src/modelBuilderBase.js";
 import { Num, parseExpression } from "../../src/mathml/index.js";
 
 interface LoweringVector {
@@ -21,7 +21,6 @@ interface LoweringVector {
     variables: Record<string, { rhs: string; initial: number }>;
     parameters: Record<string, number>;
   };
-  wrt: string[];
   switches: Array<{
     from: ModelEdit[];
     to: ModelEdit[];
@@ -29,7 +28,6 @@ interface LoweringVector {
       variables: Record<string, string | null>;
       parameters: Record<string, string | null>;
       defaults: Record<string, number>;
-      default_rows: Record<string, number[]>;
     };
   }>;
 }
@@ -59,6 +57,22 @@ function buildModel(v: LoweringVector): KineticModelBuilder {
   return m;
 }
 
+/** The structure host.ts builds for a model: names and default values. */
+function structure(m: ModelBuilderBase) {
+  const varNames = m.getNames();
+  const parNames = m.getParameterNames();
+  const zip = (names: string[], values: number[]) =>
+    new Map(names.map((k, i) => [k, values[i]]));
+  return {
+    varNames,
+    parNames,
+    defaults: {
+      variables: zip(varNames, m.resolveInitialValues()),
+      parameters: zip(parNames, m.resolveParameters()),
+    },
+  };
+}
+
 describe("scenario-level lowering vectors", () => {
   it("are all vendored", () => {
     expect(vectors.length).toBeGreaterThan(0);
@@ -72,10 +86,7 @@ describe("scenario-level lowering vectors", () => {
     const base = buildModel(v);
     const from = editedModel(base, sw.from, undefined);
     const to = editedModel(base, sw.to, undefined);
-    const initialValues = new Set(
-      v.wrt.filter((k) => k in v.definition.variables),
-    );
-    const got = switchGather(from, to, { wrt: v.wrt, initialValues });
+    const got = switchGather(structure(from), structure(to));
     const fromX = from.getNames();
     const fromP = from.getParameterNames();
     const toX = to.getNames();
@@ -95,12 +106,9 @@ describe("scenario-level lowering vectors", () => {
     expect(
       Object.fromEntries(added.map((k, a) => [k, got.defaults[a]])),
     ).toEqual(sw.expected.defaults);
-    expect(
-      Object.fromEntries(added.map((k, a) => [k, got.defaultRows![a]])),
-    ).toEqual(sw.expected.default_rows);
   });
 
-  it("refuses an added initial value computed from fitted names", () => {
+  it("adds a computed initial value at the target's default", () => {
     const model = (withY: boolean) => {
       const m = new KineticModelBuilder()
         .addParameter("k", { value: 2 })
@@ -108,17 +116,8 @@ describe("scenario-level lowering vectors", () => {
       if (withY) m.addVariable("y", { value: parseExpression("2 * k") });
       return m;
     };
-    const sens = { wrt: ["k"], initialValues: new Set<string>() };
-    expect(() => switchGather(model(false), model(true), sens)).toThrow(
-      /initial value computed from "k"/,
-    );
-    // values only, or not reading a fitted name: no gradient needed
-    expect(switchGather(model(false), model(true)).defaults).toEqual([4]);
     expect(
-      switchGather(model(false), model(true), {
-        wrt: ["x"],
-        initialValues: new Set(["x"]),
-      }).defaultRows,
-    ).toEqual([[0]]);
+      switchGather(structure(model(false)), structure(model(true))).defaults,
+    ).toEqual([4]);
   });
 });
