@@ -286,8 +286,9 @@ int ot_tape_rows(const OtTape *tape);
 int ot_tape_cot_len(const OtTape *tape);
 /* The first node that failed in the taped run, -1 if none. */
 int ot_tape_failed_node(const OtTape *tape);
-/* Bytes of the INTEGRATE tapes held (0 in the recompute mode) and whether ot_backward
- * re-records them (1) because together they exceeded max_tape_bytes. */
+/* Bytes of the INTEGRATE tapes held (0 in the recompute mode). An op whose own tape
+ * exceeds max_tape_bytes fails its node with OT_TAPE_TOO_LARGE before its tape is
+ * complete, so the bytes it would need aren't known. */
 double ot_tape_bytes(const OtTape *tape);
 int ot_tape_recomputes(const OtTape *tape);
 void ot_tape_free(OtTape *tape);
@@ -350,8 +351,9 @@ void ot_result_free(void);
 /*
  * ot_run_tree_taped — ot_run_taped through the flat arrays of ot_run_tree (op_flags is
  * required; root_S is ignored). The rows land in the ot_result_* buffer (S / P zero), the
- * tape is kept until ot_tape_free_flat or the next ot_run_tree_taped. Returns
- * ot_run_taped's code.
+ * tape is kept until ot_tape_free_flat, the next ot_run_tree_taped, or the removal of one
+ * of its handles (ot_model_remove / ot_model_clear: the tape borrows their arrays).
+ * Returns ot_run_taped's code.
  */
 int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int *parent,
                       const int *node_model, const int *flags, const int *op_start,

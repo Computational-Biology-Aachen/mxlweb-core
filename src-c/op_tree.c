@@ -837,6 +837,18 @@ static int da_method_of(int solver_id) {
 
 /* The discrete-adjoint tape of an INTEGRATE from its start (R->x_in, R->p at R->clock)
  * over R->pts; the states there into pred. */
+/* discrete_adjoint.h's codes as the executor's (solver codes pass through). */
+static int ot_of_da(int rc) {
+  switch (rc) {
+    case DA_TAPE_TOO_LARGE: return OT_TAPE_TOO_LARGE;
+    case DA_NO_MEMORY: return OT_NO_MEMORY;
+    case DA_NOT_FINITE: return OT_NONFINITE;
+    case DA_SINGULAR: return OT_SINGULAR;
+    case DA_BAD_INPUT: return OT_BAD_TREE;
+    default: return rc;
+  }
+}
+
 static int tape_record(const OtTape *tp, const OtModel *M, const OpRec *R, double *pred,
                        DaTape **da) {
   const int n = M->n_y;
@@ -855,9 +867,7 @@ static int tape_record(const OtTape *tp, const OtModel *M, const OpRec *R, doubl
                       tp->opt.max_tape_bytes, pred, da);
   free(kind);
   free(idx);
-  if (rc == DA_TAPE_TOO_LARGE) return OT_TAPE_TOO_LARGE;
-  if (rc == DA_NO_MEMORY) return OT_NO_MEMORY;
-  return rc;
+  return ot_of_da(rc);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1838,8 +1848,7 @@ static int integrate_vjp(Back *B, const OtModel *M, int o, double *lx, double *l
       if ((rc = tape_record(tp, M, R, pred, &tmp)) != 0) goto done;
       da = tmp;
     }
-    rc = da_backward(da, (intptr_t)M->vjp, 0, np, c, grad, lam0);
-    if (rc == DA_NO_MEMORY) rc = OT_NO_MEMORY;
+    rc = ot_of_da(da_backward(da, (intptr_t)M->vjp, 0, np, c, grad, lam0));
     if (rc != 0) goto done;
   }
   const int *tau_of = tp->T.op_tau;

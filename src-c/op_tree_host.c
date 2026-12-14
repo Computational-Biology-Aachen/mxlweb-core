@@ -87,13 +87,19 @@ int ot_model_set_vjp(int handle, intptr_t vjp) {
   return 0;
 }
 
+static int tape_uses(int handle);
+
+/* Removing a handle the flat tape was run with frees that tape (it borrows the
+ * handle's fns / link / dir_par). */
 int ot_model_remove(int handle) {
   if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
+  if (tape_uses(handle)) ot_tape_free_flat();
   slot_free(&g_slots[handle]);
   return 0;
 }
 
 void ot_model_clear(void) {
+  ot_tape_free_flat();
   for (int h = 0; h < g_n_slots; h++) slot_free(&g_slots[h]);
   free(g_slots);
   g_slots = NULL;
@@ -225,6 +231,15 @@ static int res_node(void *ctx, int node, int status, const OtState *st) {
 }
 
 static OtTape *g_tape = NULL;
+/* the handles g_tape was run with */
+static int *g_tape_handles = NULL;
+static int g_tape_n = 0;
+
+static int tape_uses(int handle) {
+  for (int i = 0; i < g_tape_n; i++)
+    if (g_tape_handles[i] == handle) return 1;
+  return 0;
+}
 
 /* ot_run_tree, or (taped) ot_run_taped into g_tape. */
 static int run_flat(int n_handles, const int *handles, int n_nodes, const int *parent,
@@ -374,10 +389,20 @@ int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int 
                       int solver_id, double rtol, double atol, int nmax, int n_wrt,
                       double max_tape_bytes) {
   ot_tape_free_flat();
-  return run_flat(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count,
-                  n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs,
-                  dargs, root_x, root_p, NULL, root_P, root_offset, solver_id, rtol, atol, nmax,
-                  n_wrt, 1, max_tape_bytes);
+  const int rc = run_flat(n_handles, handles, n_nodes, parent, node_model, flags, op_start,
+                          op_count, n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs,
+                          iargs, n_dargs, dargs, root_x, root_p, NULL, root_P, root_offset,
+                          solver_id, rtol, atol, nmax, n_wrt, 1, max_tape_bytes);
+  if (g_tape) {
+    g_tape_handles = (int *)malloc((size_t)n_handles * sizeof(int));
+    if (!g_tape_handles) {
+      ot_tape_free_flat();
+      return OT_NO_MEMORY;
+    }
+    memcpy(g_tape_handles, handles, (size_t)n_handles * sizeof(int));
+    g_tape_n = n_handles;
+  }
+  return rc;
 }
 
 int ot_backward_flat(const double *row_cot, double *out_grad, double *out_root_lam) {
@@ -389,6 +414,9 @@ int ot_tape_cot_len_flat(void) { return ot_tape_cot_len(g_tape); }
 void ot_tape_free_flat(void) {
   ot_tape_free(g_tape);
   g_tape = NULL;
+  free(g_tape_handles);
+  g_tape_handles = NULL;
+  g_tape_n = 0;
 }
 
 int ot_result_rows(void) { return g_res.n; }
