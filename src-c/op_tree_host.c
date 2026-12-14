@@ -105,7 +105,7 @@ const OtModel *ot_model_get(int handle) {
 typedef struct {
   int n_wrt;
   const OtModel *models;
-  const int *node_model;
+  int *op_model; /* the model of each op (ot_models_of), during the run */
   /* rows */
   int n, cap;
   int *node, *op;
@@ -117,7 +117,7 @@ typedef struct {
   int *status;
   int *has_cp;
   size_t *cp_x_off, *cp_p_off;
-  int *cp_nx, *cp_np; /* each node's model's n_y / n_pars */
+  int *cp_nx, *cp_np; /* each node's end model's n_y / n_pars */
   double *cp_x, *cp_p, *cp_S, *cp_P, *cp_oc;
   size_t cp_x_len, cp_p_len;
 } Result;
@@ -125,6 +125,7 @@ typedef struct {
 static Result g_res;
 
 void ot_result_free(void) {
+  free(g_res.op_model);
   free(g_res.node);
   free(g_res.op);
   free(g_res.t_out);
@@ -169,7 +170,7 @@ static int append(double **buf, size_t *len, size_t *cap, const double *src, siz
 static int res_row(void *ctx, int node, int op, double t_out, double t_local, const double *x,
                    const double *S, const double *p, const double *P) {
   Result *r = (Result *)ctx;
-  const OtModel *M = &r->models[r->node_model[node]];
+  const OtModel *M = &r->models[r->op_model[op]];
   if (r->n == r->cap) {
     int c = r->cap ? 2 * r->cap : 64;
     int *a = (int *)realloc(r->node, (size_t)c * sizeof(int));
@@ -203,14 +204,13 @@ static int res_node(void *ctx, int node, int status, const OtState *st) {
   r->status[node] = status;
   r->has_cp[node] = st != NULL;
   if (!st) return 0;
-  const OtModel *M = &r->models[r->node_model[node]];
-  const size_t w = (size_t)r->n_wrt;
-  /* checkpoint slots are laid out per node by ot_run_tree */
-  memcpy(r->cp_x + r->cp_x_off[node], st->x, (size_t)M->n_y * sizeof(double));
-  memcpy(r->cp_p + r->cp_p_off[node], st->p, (size_t)M->n_pars * sizeof(double));
+  const size_t w = (size_t)r->n_wrt, ny = (size_t)r->cp_nx[node], np = (size_t)r->cp_np[node];
+  /* checkpoint slots are laid out per node (its end model) by ot_run_tree */
+  memcpy(r->cp_x + r->cp_x_off[node], st->x, ny * sizeof(double));
+  memcpy(r->cp_p + r->cp_p_off[node], st->p, np * sizeof(double));
   if (w > 0) {
-    memcpy(r->cp_S + w * r->cp_x_off[node], st->S, w * M->n_y * sizeof(double));
-    memcpy(r->cp_P + w * r->cp_p_off[node], st->P, w * M->n_pars * sizeof(double));
+    memcpy(r->cp_S + w * r->cp_x_off[node], st->S, w * ny * sizeof(double));
+    memcpy(r->cp_P + w * r->cp_p_off[node], st->P, w * np * sizeof(double));
   }
   r->cp_oc[2 * node] = st->offset;
   r->cp_oc[2 * node + 1] = st->clock;
@@ -250,9 +250,10 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   Result *r = &g_res;
   r->n_wrt = n_wrt;
   r->models = models;
-  r->node_model = node_model;
   r->n_nodes = n_nodes;
   const size_t nn = (size_t)(n_nodes > 0 ? n_nodes : 1);
+  r->op_model = (int *)calloc(n_ops > 0 ? (size_t)n_ops : 1, sizeof(int));
+  int *end_model = (int *)calloc(nn, sizeof(int));
   r->status = (int *)calloc(nn, sizeof(int));
   r->has_cp = (int *)calloc(nn, sizeof(int));
   r->cp_x_off = (size_t *)calloc(nn, sizeof(size_t));
@@ -261,15 +262,32 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   r->cp_np = (int *)calloc(nn, sizeof(int));
   r->cp_oc = (double *)calloc(2 * nn, sizeof(double));
   if (!roots || !r->status || !r->has_cp || !r->cp_x_off || !r->cp_p_off || !r->cp_nx || !r->cp_np ||
-      !r->cp_oc) {
+      !r->cp_oc || !r->op_model || !end_model) {
     free(roots);
     free(models);
+    free(end_model);
     ot_result_free();
     return OT_NO_MEMORY;
   }
+  /* each op's and node end's model (ot_run checks the tree; out-of-range op ranges are
+   * left to it) */
+  for (int k = 0; k < n_nodes; k++) {
+    if (op_start[k] < 0 || op_count[k] < 0 || op_start[k] + op_count[k] > n_ops) {
+      free(roots);
+      free(models);
+      free(end_model);
+      ot_result_free();
+      return OT_BAD_TREE;
+    }
+  }
+  {
+    OtTree V = {n_nodes, parent, node_model, flags, op_start, op_count, n_ops, op_code,
+                op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs, dargs};
+    ot_models_of(&V, n_handles, r->op_model, end_model);
+  }
   size_t xo = 0, po = 0;
   for (int k = 0; k < n_nodes; k++) {
-    const OtModel *M = &models[node_model[k]];
+    const OtModel *M = &models[end_model[k]];
     r->cp_x_off[k] = xo;
     r->cp_p_off[k] = po;
     r->cp_nx[k] = M->n_y;
@@ -286,6 +304,7 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   r->cp_p = (double *)calloc(po > 0 ? po : 1, sizeof(double));
   r->cp_S = (double *)calloc(w * xo > 0 ? w * xo : 1, sizeof(double));
   r->cp_P = (double *)calloc(w * po > 0 ? w * po : 1, sizeof(double));
+  free(end_model);
   if (!r->cp_x || !r->cp_p || !r->cp_S || !r->cp_P) {
     free(roots);
     free(models);
@@ -316,7 +335,8 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   free(roots);
   free(models);
   r->models = NULL; /* only valid during the run */
-  r->node_model = NULL;
+  free(r->op_model);
+  r->op_model = NULL;
   return rc;
 }
 

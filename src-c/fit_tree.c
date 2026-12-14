@@ -13,6 +13,7 @@ struct TreeProblem {
   /* the tree (owned copies) */
   int n_nodes, n_ops, n_iargs, n_dargs;
   int *parent, *node_model, *flags, *op_start, *op_count;
+  int *op_model; /* the model each op runs in (ot_models_of): a row's targets are its op's */
   int *op_code, *op_flags, *op_tau, *op_iarg, *op_darg, *iargs;
   double *dargs;
   /* roots */
@@ -50,6 +51,7 @@ void tree_problem_free(TreeProblem *Q) {
   free(Q->models);
   free(Q->parent);
   free(Q->node_model);
+  free(Q->op_model);
   free(Q->flags);
   free(Q->op_start);
   free(Q->op_count);
@@ -145,6 +147,31 @@ static size_t data_index(const TreeProblem *Q, int k, int t, int j) {
   return (size_t)Q->n_targets * Q->obs_off[k] + (size_t)t * Q->obs_n[k] + j;
 }
 
+/* Whether target t exists in a model node k hands rows on in: the models of its recording
+ * ops (INTEGRATE / STEADY with rows, EMIT_STATE) whose rows an EMIT hands on, statically;
+ * the node's start model if it hands none on (it then fails at run time anyway). */
+static int node_has_target(const TreeProblem *Q, int k, int t) {
+  const int s = Q->op_start[k], e = s + Q->op_count[k];
+  int any = 0, buf = s; /* first op whose rows are still in the buffer */
+  for (int o = s; o < e; o++) {
+    const int code = Q->op_code[o];
+    if (code == OT_RESTART || code == OT_DISCARD) buf = o + 1;
+    if (code != OT_EMIT && code != OT_EMIT_STATE) continue;
+    const int from = code == OT_EMIT ? buf : o, to = code == OT_EMIT ? o : o + 1;
+    for (int r = from; r < to; r++) {
+      const int *a = Q->iargs + Q->op_iarg[r];
+      const int rows = Q->op_code[r] == OT_INTEGRATE ? a[0]
+                       : Q->op_code[r] == OT_STEADY  ? a[3]
+                                                     : Q->op_code[r] == OT_EMIT_STATE;
+      if (rows <= 0) continue;
+      any = 1;
+      if (Q->target_index[Q->op_model[r] * Q->n_targets + t] >= 0) return 1;
+    }
+    if (code == OT_EMIT) buf = o + 1;
+  }
+  return !any && Q->target_index[Q->node_model[k] * Q->n_targets + t] >= 0;
+}
+
 int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int n_nodes,
                       const int *parent, const int *node_model, const int *op_start,
                       const int *op_count, int n_ops, const int *op_code, const int *op_flags,
@@ -185,6 +212,7 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
   Q->op_start = (int *)dup(op_start, nn * ni);
   Q->op_count = (int *)dup(op_count, nn * ni);
   Q->op_code = (int *)dup(op_code, (size_t)n_ops * ni);
+  Q->op_model = (int *)calloc(n_ops > 0 ? (size_t)n_ops : 1, ni);
   Q->op_iarg = (int *)dup(op_iarg, (size_t)n_ops * ni);
   Q->op_darg = (int *)dup(op_darg, (size_t)n_ops * ni);
   Q->op_flags = op_flags ? (int *)dup(op_flags, (size_t)n_ops * ni) : NULL;
@@ -208,6 +236,7 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
   Q->derived = (double *)malloc((size_t)(Q->max_derived > 0 ? Q->max_derived : 1) * nd);
   Q->grad = (double *)malloc((size_t)(Q->max_derived * Q->max_g > 0 ? Q->max_derived * Q->max_g : 1) * nd);
   if (!Q->parent || !Q->node_model || !Q->flags || !Q->op_start || !Q->op_count || !Q->op_code ||
+      !Q->op_model ||
       !Q->op_iarg || !Q->op_darg || (op_flags && !Q->op_flags) || (op_tau && !Q->op_tau) || !Q->iargs || !Q->dargs || !Q->theta_idx || !Q->target_kind ||
       !Q->target_index || !Q->target_scale || !Q->obs_off || !Q->obs_n || !Q->data_y ||
       !Q->rows_seen || !Q->derived || !Q->grad) {
@@ -252,20 +281,23 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
       if (!seen[j]) rc = -3;
     free(seen);
   }
-  /* missing targets must have no data */
-  for (int k = 0; k < n_nodes && rc == 0; k++) {
-    for (int t = 0; t < n_targets && rc == 0; t++) {
-      if (target_index[node_model[k] * n_targets + t] >= 0) continue;
-      for (int j = 0; j < obs_n[k]; j++)
-        if (!isnan(data_y[data_index(Q, k, t, j)])) rc = -3;
-    }
-  }
   if (rc == 0) {
     OtTree T = {n_nodes, Q->parent, Q->node_model, Q->flags, Q->op_start, Q->op_count, n_ops,
                 Q->op_code, Q->op_flags, Q->op_tau, Q->op_iarg, Q->op_darg, n_iargs, Q->iargs, n_dargs,
                 Q->dargs};
     OtOptions opt = {solver_id, rtol, atol, 0, n_theta};
     if (ot_check(Q->models, n_handles, &T, &opt) != 0) rc = -3;
+    else ot_models_of(&T, n_handles, Q->op_model, NULL);
+  }
+  /* A target no model of a node's rows has must have no data there. One missing in some
+   * stages only (an edit dropped it) is skipped in those rows whatever their data, as
+   * MxlPy's residuals skip a stage's non-finite prediction. */
+  for (int k = 0; k < n_nodes && rc == 0; k++) {
+    for (int t = 0; t < n_targets && rc == 0; t++) {
+      if (obs_n[k] == 0 || node_has_target(Q, k, t)) continue;
+      for (int j = 0; j < obs_n[k]; j++)
+        if (!isnan(data_y[data_index(Q, k, t, j)])) rc = -3;
+    }
   }
   if (rc != 0) {
     tree_problem_free(Q);
@@ -351,7 +383,7 @@ static void fail(Ctx *c, int k) {
 
 static int on_row(void *vctx, int k, int op, double t_out, double t_local, const double *x,
                   const double *S, const double *p, const double *P) {
-  (void)op, (void)t_out;
+  (void)t_out;
   Ctx *c = (Ctx *)vctx;
   TreeProblem *Q = c->Q;
   const int j = Q->rows_seen[k]++;
@@ -359,7 +391,7 @@ static int on_row(void *vctx, int k, int op, double t_out, double t_local, const
     fail(c, k);
     return 0;
   }
-  const int m = Q->node_model[k];
+  const int m = Q->op_model[op]; /* the row's structure: its op's model */
   const OtModel *M = &Q->models[m];
   /* derived values (and their gradients) once per row */
   int any_derived = 0;
@@ -373,6 +405,7 @@ static int on_row(void *vctx, int k, int op, double t_out, double t_local, const
     const size_t idx = data_index(Q, k, t, j);
     const double data = Q->data_y[idx];
     if (Q->target_index[m * Q->n_targets + t] < 0) {
+      /* not in this row's structure: skipped (init checked the node has it somewhere) */
       if (c->fvec) c->fvec[idx] = 0.0;
       if (c->model_out) c->model_out[idx] = NAN;
       continue;

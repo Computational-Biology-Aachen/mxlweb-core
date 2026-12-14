@@ -143,6 +143,57 @@ static int check_op(const OtModel *M, const OtTree *T, const OtOptions *opt, int
   }
 }
 
+/* A SWITCH from model M (index range of its gather, sizes of its dargs) against models. */
+static int check_switch(const OtModel *models, int n_models, const OtModel *M, const OtTree *T,
+                        const OtOptions *opt, int o) {
+  const int ia = T->op_iarg[o], da = T->op_darg[o];
+  if (ia + 1 > T->n_iargs) return OT_BAD_TREE;
+  const int target = T->iargs[ia];
+  if (target < 0 || target >= n_models) return OT_BAD_TREE;
+  const OtModel *N = &models[target];
+  if (N->n_y + N->n_pars > T->n_iargs - ia - 1) return OT_BAD_TREE;
+  const int *src = T->iargs + ia + 1;
+  int n_add = 0;
+  for (int i = 0; i < N->n_y + N->n_pars; i++) {
+    const int bound = i < N->n_y ? M->n_y : M->n_pars;
+    if (src[i] < -1 || src[i] >= bound) return OT_BAD_TREE;
+    n_add += src[i] < 0;
+  }
+  if (n_add * (1 + opt->n_wrt) > T->n_dargs - da) return OT_BAD_TREE;
+  for (int k = 0; k < n_add * (1 + opt->n_wrt); k++)
+    if (!isfinite(T->dargs[da + k])) return OT_BAD_TREE;
+  return 0;
+}
+
+/* The model a SWITCH op moves to, or `cur` for another op (or an invalid target). */
+static int next_model(const OtTree *T, int n_models, int o, int cur) {
+  if (T->op_code[o] != OT_SWITCH) return cur;
+  const int ia = T->op_iarg[o];
+  if (ia < 0 || ia >= T->n_iargs) return cur;
+  const int target = T->iargs[ia];
+  return target >= 0 && target < n_models ? target : cur;
+}
+
+void ot_models_of(const OtTree *T, int n_models, int *op_model, int *end_model) {
+  for (int k = 0; k < T->n_nodes; k++) {
+    int cur = T->model[k];
+    const int s = T->op_start[k], c = T->op_count[k];
+    for (int o = s; o >= 0 && o < s + c && o < T->n_ops; o++) {
+      if (op_model) op_model[o] = cur;
+      cur = next_model(T, n_models, o, cur);
+    }
+    if (end_model) end_model[k] = cur;
+  }
+}
+
+/* The model node k ends in (a checked node). */
+static int end_model_of(const OtTree *T, int n_models, int k) {
+  int cur = T->model[k];
+  for (int o = T->op_start[k]; o < T->op_start[k] + T->op_count[k]; o++)
+    cur = next_model(T, n_models, o, cur);
+  return cur;
+}
+
 int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptions *opt) {
   if (!T || !opt || opt->n_wrt < 0 || n_models < 1 || !models) return OT_BAD_TREE;
   for (int m = 0; m < n_models; m++) {
@@ -162,15 +213,42 @@ int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptio
     const int par = T->parent[k];
     if (par >= k || par < -1) return OT_BAD_TREE;
     if (T->model[k] < 0 || T->model[k] >= n_models) return OT_BAD_TREE;
-    if (par >= 0 && T->model[par] != T->model[k]) return OT_BAD_TREE;
+    /* a parent is checked already: its end model is well defined */
+    if (par >= 0 && end_model_of(T, n_models, par) != T->model[k]) return OT_BAD_TREE;
     const int s = T->op_start[k], c = T->op_count[k];
     if (s < 0 || c < 0 || s + c > T->n_ops) return OT_BAD_TREE;
-    int depth = 0;
+    int depth = 0, cur = T->model[k];
+    int pending = 0; /* rows in the run's buffer: none at the node's start */
     for (int o = s; o < s + c; o++) {
-      const int rc = check_op(&models[T->model[k]], T, opt, o);
+      const int rc = check_op(&models[cur], T, opt, o);
       if (rc != 0) return rc;
-      if (T->op_code[o] == OT_PUSH) depth++;
-      if (T->op_code[o] == OT_POP && --depth < 0) return OT_BAD_TREE;
+      switch (T->op_code[o]) {
+        case OT_PUSH:
+          depth++;
+          break;
+        case OT_POP:
+          if (--depth < 0) return OT_BAD_TREE;
+          break;
+        case OT_INTEGRATE:
+        case OT_STEADY:
+          pending = 1;
+          break;
+        case OT_RESTART:
+        case OT_EMIT:
+        case OT_DISCARD:
+          pending = 0;
+          break;
+        case OT_SWITCH: {
+          /* the row buffer and the PUSH stack hold the old model's sizes */
+          if (pending || depth != 0) return OT_BAD_TREE;
+          const int src = check_switch(models, n_models, &models[cur], T, opt, o);
+          if (src != 0) return src;
+          cur = T->iargs[T->op_iarg[o]];
+          break;
+        }
+        default:
+          break;
+      }
     }
     /* `pre` runs are balanced within their node; a checkpoint holds no stack */
     if (depth != 0) return OT_BAD_TREE;
@@ -276,6 +354,16 @@ static void rows_free(Rows *r) {
 }
 
 static void rows_clear(Rows *r) { r->n = r->n_snap = 0; }
+
+/* Sizes the (empty) buffer for a model: its arrays have a per-row stride, so they're
+ * dropped when the sizes change (a node in another model, a SWITCH). */
+static void rows_shape(Rows *r, int n_y, int n_pars, int n_wrt) {
+  if (r->n_y != n_y || r->n_pars != n_pars || r->n_wrt != n_wrt) rows_free(r);
+  r->n_y = n_y;
+  r->n_pars = n_pars;
+  r->n_wrt = n_wrt;
+  rows_clear(r);
+}
 
 static int grow(void **ptr, size_t elem, int cap) {
   void *q = realloc(*ptr, nz(cap) * elem);
@@ -605,9 +693,10 @@ typedef struct {
   unsigned char *is_dir;
   Rows rows;
   int abort_rc; /* a sink's nonzero return, ending ot_run */
-  /* PUSH stack of (p, P) */
-  int depth, cap_depth;
+  /* PUSH stack of (p, P), stack_np parameters per entry */
+  int depth, cap_depth, stack_np;
   double *stack_p, *stack_P;
+  int n_pars_max; /* length of is_dir */
 } Exec;
 
 static int max_model(const OtModel *models, int n_models, int n_wrt, int *n_y, int *n_pars,
@@ -904,6 +993,14 @@ static int steady_op(Exec *E, const OtModel *M, State *s, int node, int o, int r
 
 static int push_op(Exec *E, State *s) {
   const int np = s->n_pars, w = s->n_wrt;
+  if (E->depth == 0 && E->stack_np != np) {
+    /* an empty stack in another model's size (an earlier node's, or before a SWITCH) */
+    free(E->stack_p);
+    free(E->stack_P);
+    E->stack_p = E->stack_P = NULL;
+    E->cap_depth = 0;
+    E->stack_np = np;
+  }
   if (E->depth == E->cap_depth) {
     int cap = E->cap_depth ? 2 * E->cap_depth : 2;
     if (grow((void **)&E->stack_p, (size_t)np * sizeof(double), cap) ||
@@ -923,6 +1020,51 @@ static int pop_op(Exec *E, State *s) {
   E->depth--;
   memcpy(s->p, E->stack_p + (size_t)E->depth * np, (size_t)np * sizeof(double));
   if (w > 0) memcpy(s->P, E->stack_P + (size_t)E->depth * np * w, (size_t)np * w * sizeof(double));
+  return 0;
+}
+
+/* The directions of model M in E->is_dir. */
+static void mark_directions(Exec *E, const OtModel *M, int n_wrt) {
+  memset(E->is_dir, 0, (size_t)E->n_pars_max);
+  for (int j = 0; n_wrt > 0 && j < M->n_dir_p; j++) E->is_dir[M->dir_par[j]] = 1;
+}
+
+/* SWITCH: the state in the target model by the gather (op_tree.h). The row buffer is empty
+ * and no PUSH is open (ot_check). */
+static int switch_op(Exec *E, const OtModel **Mp, State *s, int o) {
+  const OtTree *T = E->T;
+  const int *a = T->iargs + T->op_iarg[o];
+  const OtModel *N = &E->models[a[0]];
+  const int *src = a + 1; /* src_x, then src_p */
+  const double *d = T->dargs + T->op_darg[o];
+  const int w = s->n_wrt, ny = N->n_y, np = N->n_pars;
+  int n_add = 0;
+  for (int i = 0; i < ny + np; i++) n_add += src[i] < 0;
+  const double *rows = d + n_add; /* w per added slot */
+  State t;
+  if (state_alloc(&t, ny, np, w) != 0) return OT_NO_MEMORY;
+  int slot = 0;
+  for (int i = 0; i < ny + np; i++) {
+    const int is_x = i < ny, q = is_x ? i : i - ny, j = src[i];
+    const int n_new = is_x ? ny : np, n_old = is_x ? s->n_y : s->n_pars;
+    double *v = is_x ? t.x : t.p, *D = is_x ? t.S : t.P;
+    const double *v0 = is_x ? s->x : s->p, *D0 = is_x ? s->S : s->P;
+    if (j >= 0) {
+      v[q] = v0[j];
+      for (int r = 0; r < w; r++) D[(size_t)r * n_new + q] = D0[(size_t)r * n_old + j];
+    } else {
+      v[q] = d[slot];
+      for (int r = 0; r < w; r++) D[(size_t)r * n_new + q] = rows[(size_t)slot * w + r];
+      slot++;
+    }
+  }
+  t.offset = s->offset;
+  t.clock = s->clock;
+  state_free(s);
+  *s = t;
+  *Mp = N;
+  mark_directions(E, N, w);
+  rows_shape(&E->rows, ny, np, w);
   return 0;
 }
 
@@ -948,10 +1090,8 @@ static int run_node(Exec *E, int k, State *s) {
   const OtModel *M = &E->models[T->model[k]];
   const int record = (T->flags[k] & OT_NODE_RECORD) != 0;
   Rows *rows = &E->rows;
-  rows->n_y = M->n_y;
-  rows->n_pars = M->n_pars;
-  rows->n_wrt = s->n_wrt;
-  rows_clear(rows);
+  rows_shape(rows, M->n_y, M->n_pars, s->n_wrt);
+  mark_directions(E, M, s->n_wrt);
   E->depth = 0;
   int simulated = 0;
   for (int o = T->op_start[k]; o < T->op_start[k] + T->op_count[k]; o++) {
@@ -1003,6 +1143,9 @@ static int run_node(Exec *E, int k, State *s) {
       case OT_DISCARD:
         rows_clear(rows);
         break;
+      case OT_SWITCH:
+        rc = switch_op(E, &M, s, o);
+        break;
       default:
         rc = OT_BAD_TREE;
     }
@@ -1038,6 +1181,7 @@ int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *
   E.grads = (double *)malloc(nz(n_vals * (n_y + n_pars)) * sizeof(double));
   E.newv = (double *)malloc(nz(n_vals * (w > 1 ? w : 1)) * sizeof(double));
   E.is_dir = (unsigned char *)calloc(nz(n_pars), 1);
+  E.n_pars_max = n_pars;
   /* depth-first: the final state of every node on the path from the root */
   State *path = (State *)calloc(nz(T->n_nodes), sizeof(State));
   int *path_node = (int *)malloc(nz(T->n_nodes) * sizeof(int));
@@ -1073,8 +1217,6 @@ int ot_run(const OtModel *models, int n_models, const OtTree *T, const OtStart *
       status = OT_OK;
     }
     if (status == OT_OK) {
-      memset(E.is_dir, 0, (size_t)n_pars);
-      for (int j = 0; w > 0 && j < M->n_dir_p; j++) E.is_dir[M->dir_par[j]] = 1;
       const int node_rc = run_node(&E, k, &s);
       if (node_rc == OT_ABORTED) {
         rc = E.abort_rc;

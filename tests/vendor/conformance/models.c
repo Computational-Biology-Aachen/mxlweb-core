@@ -4,9 +4,15 @@
 
 #include <string.h>
 
+/* Directions per model: the augmented RHS has no context argument, so each model reads its
+ * own statics (a switch vector sets up two models at once). */
+enum { M_DECAY, M_CONSERVED, M_GROWTH, M_ISOMER, N_MODELS };
 #define MAX_DIR 16
-static int g_n_dir = 0;
-static int g_dir_par[MAX_DIR];
+static int g_n_dir[N_MODELS];
+static int g_dir_par[N_MODELS][MAX_DIR];
+
+/* Whether direction j of model m is parameter q's. */
+static int is_dir(int m, int j, int q) { return j < g_n_dir[m] && g_dir_par[m][j] == q; }
 
 /* ---------------------------------------------------------------- */
 /* decay: x' = -k x;  p = [k, x0, a]                                 */
@@ -27,7 +33,7 @@ static void decay_aug(int n_total, double t, double *z, double *out, double *p) 
   const int dirs = n_total - 1;
   for (int j = 0; j < dirs; j++) {
     double v = -p[0] * z[1 + j];
-    if (j < g_n_dir && g_dir_par[j] == 0) v += -z[0];
+    if (is_dir(M_DECAY, j, 0)) v += -z[0];
     out[1 + j] = v;
   }
 }
@@ -107,8 +113,8 @@ static void cons_aug(int n_total, double t, double *z, double *out, double *p) {
   for (int j = 0; j < dirs; j++) {
     const double *s = z + 2 * (1 + j);
     double dv = p[0] * s[0] - p[1] * s[1];
-    if (j < g_n_dir && g_dir_par[j] == 0) dv += z[0];
-    if (j < g_n_dir && g_dir_par[j] == 1) dv -= z[1];
+    if (is_dir(M_CONSERVED, j, 0)) dv += z[0];
+    if (is_dir(M_CONSERVED, j, 1)) dv -= z[1];
     out[2 * (1 + j)] = -dv;
     out[2 * (1 + j) + 1] = dv;
   }
@@ -139,13 +145,57 @@ static void growth_rhs(int n, double t, double *y, double *f, double *p) {
 }
 static void growth_aug(int n_total, double t, double *z, double *out, double *p) {
   growth_rhs(1, t, z, out, p);
-  for (int j = 0; j < n_total - 1; j++) out[1 + j] = (j < g_n_dir && g_dir_par[j] == 0) ? 1.0 : 0.0;
+  for (int j = 0; j < n_total - 1; j++) out[1 + j] = is_dir(M_GROWTH, j, 0) ? 1.0 : 0.0;
 }
 static const char *growth_vars[] = {"x", NULL};
 static const char *growth_pars[] = {"r", NULL};
 static const char *no_fns[] = {NULL};
 
+/* ---------------------------------------------------------------- */
+/* isomer: x <-> y, v = k x - r y;  y' = v, x' = -v                   */
+/* variables [y, x] (y first), p = [r, k, x0]; y + x is conserved     */
+/* ---------------------------------------------------------------- */
+static void iso_rhs(int n, double t, double *y, double *f, double *p) {
+  (void)n, (void)t;
+  const double v = p[1] * y[1] - p[0] * y[0];
+  f[0] = v;
+  f[1] = -v;
+}
+static void iso_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n, (void)t, (void)y;
+  J[0] = -p[0], J[1] = p[0]; /* column y */
+  J[2] = p[1], J[3] = -p[1]; /* column x */
+}
+static void iso_aug(int n_total, double t, double *z, double *out, double *p) {
+  iso_rhs(2, t, z, out, p);
+  const int dirs = n_total / 2 - 1;
+  for (int j = 0; j < dirs; j++) {
+    const double *s = z + 2 * (1 + j);
+    double dv = p[1] * s[1] - p[0] * s[0];
+    if (is_dir(M_ISOMER, j, 0)) dv -= z[0];
+    if (is_dir(M_ISOMER, j, 1)) dv += z[1];
+    out[2 * (1 + j)] = dv;
+    out[2 * (1 + j) + 1] = -dv;
+  }
+}
+/* r_from_k: r = k / 2 */
+static void iso_r_from_k(int n, double t, double *y, double *o, double *p) {
+  (void)n, (void)t, (void)y;
+  o[0] = p[1] / 2;
+}
+static void iso_r_from_k_g(int n, double t, double *y, double *g, double *p) {
+  (void)n, (void)t, (void)y, (void)p;
+  /* [dy, dx, dr, dk, dx0] */
+  g[0] = 0, g[1] = 0, g[2] = 0, g[3] = 0.5, g[4] = 0;
+}
+static const OtValueFn iso_fns[] = {{iso_r_from_k, iso_r_from_k_g}};
+static const char *iso_fn_names[] = {"r_from_k", NULL};
+static const char *iso_vars[] = {"y", "x", NULL};
+static const char *iso_pars[] = {"r", "k", "x0", NULL};
+static const double iso_link[] = {1.0, 1.0};
+
 typedef struct {
+  int id; /* its direction statics */
   const char *name;
   int n_y, n_pars;
   ModelFn rhs, jac, aug;
@@ -157,12 +207,14 @@ typedef struct {
 } Def;
 
 static const Def defs[] = {
-    {"decay", 1, 3, decay_rhs, decay_jac, decay_aug, 0, NULL, 5, decay_fns, decay_vars,
+    {M_DECAY, "decay", 1, 3, decay_rhs, decay_jac, decay_aug, 0, NULL, 5, decay_fns, decay_vars,
      decay_pars, decay_fn_names},
-    {"conserved", 2, 4, cons_rhs, cons_jac, cons_aug, 1, cons_link, 1, cons_fns, cons_vars,
-     cons_pars, cons_fn_names},
-    {"growth", 1, 1, growth_rhs, NULL, growth_aug, 0, NULL, 0, NULL, growth_vars, growth_pars,
-     no_fns},
+    {M_CONSERVED, "conserved", 2, 4, cons_rhs, cons_jac, cons_aug, 1, cons_link, 1, cons_fns,
+     cons_vars, cons_pars, cons_fn_names},
+    {M_GROWTH, "growth", 1, 1, growth_rhs, NULL, growth_aug, 0, NULL, 0, NULL, growth_vars,
+     growth_pars, no_fns},
+    {M_ISOMER, "isomer", 2, 3, iso_rhs, iso_jac, iso_aug, 1, iso_link, 1, iso_fns, iso_vars,
+     iso_pars, iso_fn_names},
 };
 
 static const Def *find(const char *name) {
@@ -174,15 +226,15 @@ static const Def *find(const char *name) {
 int conformance_model(const char *name, int n_dir, const int *dir_par, OtModel *out) {
   const Def *d = find(name);
   if (!d || n_dir < 0 || n_dir > MAX_DIR) return -1;
-  g_n_dir = n_dir;
-  for (int j = 0; j < n_dir; j++) g_dir_par[j] = dir_par[j];
+  g_n_dir[d->id] = n_dir;
+  for (int j = 0; j < n_dir; j++) g_dir_par[d->id][j] = dir_par[j];
   memset(out, 0, sizeof *out);
   out->n_y = d->n_y;
   out->n_pars = d->n_pars;
   out->rhs = d->rhs;
   out->jac = d->jac;
   out->n_dir_p = n_dir;
-  out->dir_par = g_dir_par;
+  out->dir_par = g_dir_par[d->id];
   out->aug_direct = d->aug;
   out->aug_general = d->aug;
   out->n_link = d->n_link;

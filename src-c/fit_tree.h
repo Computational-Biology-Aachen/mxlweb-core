@@ -39,11 +39,15 @@ typedef int (*HostExpFn)(int exp, int n_theta, const double *theta, int want_jac
  * each root's p at theta_idx[model * n_theta + r] (-1: the model has no such parameter),
  * and dp/dθ starts as that selection. target_index[model * n_targets + t]: the state
  * (TARGET_STATE) or derived output (TARGET_DERIVED, the model's derived function) of
- * target t, -1 if the model has none (its observations must be NaN). Nodes with obs_n > 0
- * are recorded. op_flags / op_tau: ot_run's reserved per-op slots (NULL: 0 / -1; Phase 1
- * refuses anything else, Phases 2 and 3 use them without a new entry point). Returns 0, -1 out of memory, -3 inconsistent (a bad handle, index, scale or
- * observation layout, or a tree ot_check refuses), -5 derived targets of a model without
- * derived functions.
+ * target t, -1 if the model has none. A row is read in the model of the op that recorded
+ * it (ot_models_of: a SWITCH changes it within a node); a target its model lacks is skipped
+ * there (residual 0, model value NaN, whatever the data: MxlPy drops a stage's non-finite
+ * prediction too), but a node none of whose rows' models has it must have only NaN data
+ * for it. Nodes with obs_n > 0 are recorded. op_flags / op_tau: ot_run's reserved per-op
+ * slots (NULL: 0 / -1; Phase 1 refuses anything else, Phases 2 and 3 use them without a new
+ * entry point). Returns 0, -1 out of memory, -3 inconsistent (a bad handle, index, scale or
+ * observation layout, a tree ot_check refuses, data of a target no row of its node has),
+ * -5 derived targets of a model without derived functions.
  */
 int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int n_nodes,
                       const int *parent, const int *node_model, const int *op_start,

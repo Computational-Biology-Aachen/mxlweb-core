@@ -14,8 +14,9 @@
  *   offset  the output clock's offset; clock = the run's local time (0 after RESTART)
  *   stack   (p, P) saved by PUSH
  *
- * One structure per node: Edit is the host's job (it splits the tree there and maps the
- * checkpoint with `_edit` semantics), so the ops below never change n_y or n_pars. Times
+ * Structures: a node starts in model[k] (a child in its parent's end model) and an
+ * OT_SWITCH op moves it to another model handle (an Edit: the host compiles every structure
+ * and the gather between them beforehand). The other ops never change n_y or n_pars. Times
  * are numbers (the host resolves expression times first).
  *
  * Semantics, as the Python executor:
@@ -72,6 +73,18 @@ enum {
   OT_EMIT = 6,       /* hand on the run's rows; offset += dargs[0] (NaN: the clock) */
   OT_EMIT_STATE = 7, /* one row of the current state at the output time offset */
   OT_DISCARD = 8,    /* drop the run's rows */
+  /* Switch to another model structure (an Edit), by a gather. iargs:
+   *   [target, src_x[n_y'], src_p[n_pars']]   (n_y', n_pars': the target model's)
+   * src_x[i] / src_p[q] is the index of the target's variable i / parameter q in the
+   * incoming x / p, or -1 for a name the target adds. dargs: the added names' values (x
+   * slots, then p slots: n_add of them), then, with n_wrt > 0, their rows d value / dθ
+   * (n_wrt per added slot, same order): 0 for a constant default, a unit row for a fitted
+   * name that is back at its fitted default. S and P rows of kept names are copied, the
+   * clock and offset carry on. Needs an empty row buffer (no INTEGRATE / STEADY since the
+   * last RESTART, EMIT or DISCARD, or the node's start) and no open PUSH, else ot_check
+   * gives OT_BAD_TREE. A carried parameter with dp/dθ != 0 that isn't a direction of the
+   * target fails its next INTEGRATE / STEADY with OT_CHAIN, as any other. */
+  OT_SWITCH = 9,
   OT_N_OPS
 };
 
@@ -150,7 +163,7 @@ typedef struct {
 typedef struct {
   int n_nodes;
   const int *parent;   /* preorder: parent[k] < k, -1 for a root */
-  const int *model;    /* model handle index per node (a child's equals its parent's) */
+  const int *model;    /* model index each node starts in (a child: its parent's end model) */
   const int *flags;    /* OT_NODE_* */
   const int *op_start; /* first op of node k */
   const int *op_count;
@@ -211,6 +224,12 @@ typedef struct {
 /* Checks the tree against the models and options: 0 or OT_BAD_TREE / OT_UNSUPPORTED. */
 int ot_check(const OtModel *models, int n_models, const OtTree *tree, const OtOptions *opt);
 
+/* The model in effect at each op (op_model[o], n_ops; of a SWITCH: the one it leaves) and
+ * at each node's end (end_model[k], n_nodes; the model of its final state). Either may be
+ * NULL. Hosts size an op's rows and a node's checkpoint by them. A SWITCH target outside
+ * [0, n_models) is ignored here (ot_check rejects it). */
+void ot_models_of(const OtTree *tree, int n_models, int *op_model, int *end_model);
+
 /* Runs the tree. Returns 0 (node failures are reported per node through the sink), a
  * nonzero sink return value, OT_NO_MEMORY, or ot_check's code. */
 int ot_run(const OtModel *models, int n_models, const OtTree *tree, const OtStart *start,
@@ -253,7 +272,7 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
                 const double *root_offset, int solver_id, double rtol, double atol, int nmax,
                 int n_wrt);
 /* Rows of the last ot_run_tree, and the lengths of their x / p values summed over the rows
- * (each row has its node's model's n_y / n_pars). */
+ * (each row has its op's model's n_y / n_pars: ot_models_of). */
 int ot_result_rows(void);
 int ot_result_x_len(void);
 int ot_result_p_len(void);
@@ -263,8 +282,8 @@ void ot_result_get_rows(int *node, int *op, double *t_out, double *t_local, doub
                         double *p, double *S, double *P);
 /* Every node's status (OT_OK, OT_SKIPPED or a negative failure code). */
 void ot_result_get_status(int *status);
-/* The final state of node k if it had OT_NODE_CHECKPOINT and succeeded: x, p (its model's
- * sizes), S, P (NULL to skip), offset and clock. 0, or -1 if there is none. */
+/* The final state of node k if it had OT_NODE_CHECKPOINT and succeeded: x, p (its end
+ * model's sizes), S, P (NULL to skip), offset and clock. 0, or -1 if there is none. */
 int ot_result_get_checkpoint(int k, double *x, double *p, double *S, double *P,
                              double *offset_clock);
 void ot_result_free(void);
