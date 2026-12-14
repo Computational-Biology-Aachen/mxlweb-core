@@ -9,7 +9,7 @@
  * analytic-Jacobian lmder variant (jacobian_wrapper.c) and "adjoint" (Adam
  * over the continuous adjoint, adjoint_wrapper.c) — all over the same
  * experiment layout (ADR 0009), chosen
- * by the caller (`FitInitRequest.backend`) before this worker ever sees the
+ * by the caller (`FlatFitInitRequest.backend`) before this worker ever sees the
  * request; this file just dispatches to whichever the request already
  * asked for.
  *
@@ -31,6 +31,8 @@ import type {
   FitFreeRequest,
   FitInitRequest,
   FitInitResult,
+  FlatFitInitRequest,
+  TreeFitInitRequest,
   FitProgress,
   FitSolver,
   FitStopReason,
@@ -41,6 +43,12 @@ import {
   DEFAULT_SS_TOL,
   flattenExperiments,
 } from "./fitExperiments.js";
+import {
+  freeTreeFit,
+  initTreeFit,
+  treeFitRows,
+  type TreeFitSession,
+} from "./treeFit.js";
 import {
   compileModel,
   isWasmTrap,
@@ -208,7 +216,7 @@ function adjointInfoToReason(info: number): FitStopReason {
 interface FitSession {
   /** "lm-jacobian" is an internal-only variant of "lm" (jacobian_wrapper.c's
    * analytic-Jacobian lmder path) — reported to the caller as plain "lm"
-   * (see `FitInitRequest.jacobianWat`'s doc comment), distinguished here
+   * (see `FlatFitInitRequest.jacobianWat`'s doc comment), distinguished here
    * only so handleFitChunk/handleFitFree call the right exported C
    * functions. */
   backend: "lm" | "lm-jacobian" | "adjoint";
@@ -218,6 +226,8 @@ interface FitSession {
   nPars: number;
   /** Length of `FitProgress.predictions`. */
   nPredictions: number;
+  /** A tree-layout fit (`layout: "tree"`, an "lm-jacobian" session): its model handles. */
+  tree?: TreeFitSession;
 }
 let session: FitSession | null = null;
 
@@ -330,7 +340,7 @@ type InitArgs = {
 
 function withInitArgs(
   mod: EmscriptenModule,
-  req: FitInitRequest,
+  req: FlatFitInitRequest,
   flat: Flat,
   call: (a: InitArgs) => number,
 ): number {
@@ -423,6 +433,15 @@ function withInitArgs(
  * backends, `derivedGradWat`.
  */
 async function handleFitInit(req: FitInitRequest, mod: EmscriptenModule) {
+  // a tree session left without FIT_FREE: its model handles go first
+  if (session?.tree) {
+    freeTreeFit(mod, session.tree);
+    session = null;
+  }
+  if (req.layout === "tree") {
+    await handleTreeFitInit(req, mod);
+    return;
+  }
   const backend: FitSession["backend"] =
     req.backend === "adjoint"
       ? "adjoint"
@@ -538,6 +557,50 @@ async function handleFitInit(req: FitInitRequest, mod: EmscriptenModule) {
         : backend === "lm-jacobian"
           ? mod._jacobian_get_residual_norm()
           : mod._fit_get_residual_norm(),
+    initialPredictions: readPredictions(mod, session),
+  });
+}
+
+/**
+ * FIT_INIT with `layout: "tree"` (treeFit.ts): registers every structure
+ * with its sensitivity functions and starts `jacobian_init_tree`. A failed
+ * start releases every model handle and table slot (the next FIT_INIT starts
+ * from scratch); chunks and progress are the "lm-jacobian" session's.
+ */
+async function handleTreeFitInit(
+  req: TreeFitInitRequest,
+  mod: EmscriptenModule,
+) {
+  const started = await initTreeFit(
+    mod,
+    req,
+    (wat) => compileModel(wat, mod, basePath),
+    {
+      ...(req.targetResidualNorm === undefined
+        ? {}
+        : { targetResidualNorm: req.targetResidualNorm }),
+      progressInterval: req.progressUpdateInterval ?? 0,
+    },
+  );
+  if (!started.ok) {
+    postInitResult({
+      requestId: req.requestId,
+      ok: false,
+      error: started.message,
+    });
+    return;
+  }
+  session = {
+    backend: "lm-jacobian",
+    fnIdxs: [],
+    nPars: req.thetaNames.length,
+    nPredictions: treeFitRows(req),
+    tree: started.session,
+  };
+  postInitResult({
+    requestId: req.requestId,
+    ok: true,
+    initialResidualNorm: mod._jacobian_get_residual_norm(),
     initialPredictions: readPredictions(mod, session),
   });
 }
@@ -684,7 +747,9 @@ function handleAdjointChunk(
 }
 
 function handleFitFree(req: FitFreeRequest, mod: EmscriptenModule) {
-  if (session?.backend === "adjoint") {
+  if (session?.tree) {
+    freeTreeFit(mod, session.tree);
+  } else if (session?.backend === "adjoint") {
     mod._adjoint_free();
   } else if (session?.backend === "lm-jacobian") {
     mod._jacobian_free();

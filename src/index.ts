@@ -11,6 +11,8 @@
  * @module
  */
 
+import type { TreeFitWire } from "./backends/wasm/treeFit.js";
+
 export * from "./data.js";
 export * from "./modelBuilderBase.js";
 export * from "./units/index.js";
@@ -21,6 +23,7 @@ export * from "./identifiers.js";
 export * from "./pyString.js";
 export * from "./odeModelBuilder.js";
 export * from "./steadyStateModelBuilder.js";
+export type { TreeFitPrior, TreeFitWire } from "./backends/wasm/treeFit.js";
 
 /**
  * A request posted to a compute worker to run one simulation.
@@ -115,7 +118,7 @@ export type FitSolver = "radau5" | "dop853" | "dopri5" | "lsoda";
 
 /**
  * Which algorithm actually ran a fit session (ADR 0005). Chosen once, inside
- * `fit_init`, and never user-facing — see {@link FitInitRequest.backend}.
+ * `fit_init`, and never user-facing — see {@link FlatFitInitRequest.backend}.
  */
 export type FitBackend = "lm" | "adjoint";
 
@@ -193,11 +196,37 @@ export type FitExperiment =
     };
 
 /**
- * One-time setup for a fit session. Compiles `rhsWat` (and `derivedWat`, if
- * any target has kind="derived") and calls the WASM `fit_init`. Follow with
- * one or more {@link FitChunkRequest}s, then a {@link FitFreeRequest}.
+ * One-time setup for a fit session: the flat experiment layout
+ * ({@link FlatFitInitRequest}, the default) or scenario conditions as one op
+ * tree ({@link TreeFitInitRequest}). Follow with one or more
+ * {@link FitChunkRequest}s, then a {@link FitFreeRequest}; chunks, progress
+ * and free work the same for both.
  */
-export interface FitInitRequest {
+export type FitInitRequest = FlatFitInitRequest | TreeFitInitRequest;
+
+/**
+ * Scenario conditions through the C op-tree fit (`jacobian_init_tree`):
+ * `analysis`'s `buildTreeFit` builds the wire on the main thread, the worker
+ * only registers the models and starts the session. Levenberg–Marquardt with
+ * forward sensitivities; `FitProgress.params` are the θ values, in
+ * `thetaNames` order.
+ */
+export interface TreeFitInitRequest extends TreeFitWire {
+  layout: "tree";
+  requestId: string;
+  /** As {@link FlatFitInitRequest.targetResidualNorm}. */
+  targetResidualNorm?: number;
+  /** As {@link FlatFitInitRequest.progressUpdateInterval}. */
+  progressUpdateInterval?: number;
+}
+
+/**
+ * The flat experiment layout (ADR 0009): compiles `rhsWat` (and
+ * `derivedWat`, if any target has kind="derived") and calls the WASM
+ * `fit_init` (or its gradient variants).
+ */
+export interface FlatFitInitRequest {
+  layout?: "flat";
   requestId: string;
   rhsWat: string;
   /** Required iff some target has kind="derived" — see `irToWatDerived`. */

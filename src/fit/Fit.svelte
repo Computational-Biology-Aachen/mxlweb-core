@@ -180,7 +180,7 @@
   // Protocol mode: written by FitProtocolEditor.
   let protocol = $state<ProtocolStep[] | undefined>(undefined);
   let fitParameters = $state<FitParameterConfig[]>([]);
-  // Steady-state convergence (FitInitRequest.ssTol/ssTMax).
+  // Steady-state convergence (FlatFitInitRequest.ssTol/ssTMax).
   let ssTol = $state(1e-6);
   let ssTMax = $state(1e6);
 

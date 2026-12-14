@@ -1,10 +1,10 @@
 /**
- * fitExperiments.ts — marshalling of `FitInitRequest.experiments` (ADR 0009)
+ * fitExperiments.ts — marshalling of `FlatFitInitRequest.experiments` (ADR 0009)
  * into the flat arrays fit_wrapper.c's `fit_init` takes. Kept out of
  * fitWorker.ts (which installs a Worker `onmessage` on import) so it can be
  * unit-tested and reused outside a worker.
  */
-import type { FitInitRequest } from "../../index.js";
+import type { FlatFitInitRequest } from "../../index.js";
 
 /** fit_wrapper.c's EXP_* experiment kinds. */
 const EXP_TIME_COURSE = 0;
@@ -15,7 +15,7 @@ export const DEFAULT_SS_T_MAX = 1e6;
 /** Flattens `req.experiments` into fit_init's experiment arrays (see
  * fit_wrapper.c's fit_init doc comment for the layout), or returns an
  * error message. */
-export function flattenExperiments(req: FitInitRequest):
+export function flattenExperiments(req: FlatFitInitRequest):
   | {
       ovrIdx: number[];
       expKind: number[];

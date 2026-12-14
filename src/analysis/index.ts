@@ -22,3 +22,4 @@ export {
   type ValidationModel,
   type ValidationResult,
 } from "./run.js";
+export * from "./fit.js";

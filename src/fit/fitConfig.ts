@@ -58,7 +58,7 @@ export type FitConfig = {
   /** The user-facing selection this config was built from — kept around
    * purely for display (the "this fit uses the X backend" note), since
    * the wire-level `backend` field alone can't distinguish "lm" from
-   * "lm-jacobian" (both report as plain "lm", FitInitRequest.jacobianWat's
+   * "lm-jacobian" (both report as plain "lm", FlatFitInitRequest.jacobianWat's
    * doc comment). */
   backendChoice: BackendChoice;
   /** parName -> owning NN block key, for every entry in nnBlockFitIdx —
@@ -307,7 +307,7 @@ export function buildFitConfig(params: {
 
   // Wire-level `backend` only ever distinguishes "adjoint" from "lm" —
   // "lm-jacobian" is still reported as plain "lm" with jacobianWat
-  // attached (FitInitRequest.jacobianWat's doc comment); undefined
+  // attached (FlatFitInitRequest.jacobianWat's doc comment); undefined
   // defaults to "lm" inside fitWorker.ts either way.
   const backend: FitBackend | undefined =
     backendChoice === "adjoint" ? "adjoint" : undefined;
@@ -432,7 +432,7 @@ export function truncateProtocol(
   return out;
 }
 
-/** Per-kind experiment list for {@link FitInitRequest.experiments}. */
+/** Per-kind experiment list for {@link FlatFitInitRequest.experiments}. */
 function experimentsOf(config: FitConfig): FitExperiment[] {
   if (config.kind === "steadyState") {
     return (config.conditions ?? []).map((overrides, j) => ({

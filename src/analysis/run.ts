@@ -5,6 +5,7 @@
  * in the C op-tree executor in radau5.wasm ({@link wasmExecutor}).
  */
 import { KineticModelBuilder } from "../kineticModelBuilder.js";
+import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import { SteadyStateModelBuilder } from "../steadyStateModelBuilder.js";
 import type { Executor, SolverSettings } from "./executor.js";
 import { evaluate, parse, toMathml, type Value } from "./expr.js";
@@ -72,7 +73,7 @@ function scenarioValue(
 }
 
 function applyEdit(
-  model: ValidationModel,
+  model: ModelBuilderBase,
   edit: ModelEdit,
   data: Validation["data"],
 ) {
@@ -83,7 +84,10 @@ function applyEdit(
     throw new Error("A steady-state model has no reactions or variables");
   }
   if ("removeReaction" in edit) {
-    (model as KineticModelBuilder).removeReaction(edit.removeReaction);
+    if (!(model instanceof KineticModelBuilder)) {
+      throw new Error("removeReaction needs a model with reactions");
+    }
+    model.removeReaction(edit.removeReaction);
   } else if ("addParameter" in edit) {
     model.addParameter(edit.addParameter, { value: edit.value });
   } else if ("clampVariable" in edit) {
@@ -195,12 +199,12 @@ type Context = {
 };
 
 /** The model with `edits` applied, on a copy. */
-export function editedModel(
-  base: KineticModelBuilder,
+export function editedModel<M extends ModelBuilderBase>(
+  base: M,
   edits: ModelEdit[],
   data: Validation["data"],
-): KineticModelBuilder {
-  const model = base.clone();
+): M {
+  const model = base.clone() as M;
   edits.forEach((edit) => applyEdit(model, edit, data));
   return model;
 }

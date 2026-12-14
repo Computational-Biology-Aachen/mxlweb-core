@@ -70,7 +70,14 @@ export class FitSession {
     return () => this.progressHandlers.delete(handler);
   }
 
-  init(req: Omit<FitInitRequest, "requestId">) {
+  /** Either layout (`layout: "tree"`: `analysis`'s `buildTreeFit`). */
+  init(
+    req: FitInitRequest extends infer R
+      ? R extends FitInitRequest
+        ? Omit<R, "requestId">
+        : never
+      : never,
+  ) {
     this.worker?.postMessage({
       type: "FIT_INIT",
       requestId: this.requestId,
