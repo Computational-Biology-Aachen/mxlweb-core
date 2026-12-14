@@ -1,15 +1,16 @@
 /**
  * mxl-solvers' op-tree conformance vectors (tests/vendor/conformance, vendored
- * by its scripts/vendor.sh) through both executors of ./analysis:
+ * by its scripts/vendor.sh) through the C executor in radau5.wasm
+ * (`wasmExecutor`), at the vector's solver tolerances.
  *
- * - the C executor in radau5.wasm (`wasmExecutor`), at the vector's solver
- *   tolerances;
- * - the per-op executor over the WASM `simulate` (`simulateExecutor`), at
- *   solver tolerances a factor PER_OP_FACTOR tighter (floored at 1e-12).
+ * radau5.wasm stubs CVODES (no_cvodes.c), so the CVODE runs are skipped; the
+ * C and MxlPy runners still cover them. SKIPPED pins the exact list, so a new
+ * CVODE vector fails here until it is acknowledged (or the op-tree executor
+ * is linked into cvode.wasm).
  *
  * The vectors' test models (models.c) are mirrored in TS from each vector's
  * `definition` (OdeModelBuilder + the model codegen), so the C executor calls
- * the same WAT functions as any analysis. Both executors carry values only:
+ * the same WAT functions as any analysis. The executor carries values only:
  * the S / P columns of the sensitivity vectors are not compared, their values
  * are. A row passes with |a - b| <= rtol |b| + atol (the vector's).
  */
@@ -19,20 +20,14 @@ import {
   type Executor,
   type Segment,
   type SegmentOp,
-  simulateExecutor,
   wasmExecutor,
 } from "../../src/analysis/index.js";
 import {
   compileModelNode,
-  loadCvodeNode,
   loadRadauNode,
 } from "../../src/backends/wasm/nodeLoader.js";
 import { runTree } from "../../src/backends/wasm/opTree.js";
-import { runtimeFor, simulate } from "../../src/backends/wasm/simulate.js";
-import type {
-  CvodeModule,
-  EmscriptenModule,
-} from "../../src/backends/wasm/wasmLoader.js";
+import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
 import {
   type Base,
   nameRenamer,
@@ -78,23 +73,37 @@ const METHODS = [
   "cvode_bdf",
   "cvode_adams",
 ];
-/** How much tighter the per-op executor integrates than the vector asks. */
-const PER_OP_FACTOR = 1e4;
+/** Why the wasm executor can't run a solver, or undefined. */
+const skipReason = (solver: number) =>
+  solver >= 4
+    ? "CVODES isn't linked into radau5.wasm (no_cvodes.c)"
+    : undefined;
 
-/** Why a backend can't run a vector with a solver, or undefined. */
-const SKIP: Record<string, (v: Vector, solver: number) => string | undefined> =
-  {
-    wasm: (_, solver) =>
-      solver >= 4
-        ? "CVODES isn't linked into radau5.wasm (no_cvodes.c)"
-        : undefined,
-    "per-op": (v) =>
-      v.nodes.some((n) =>
-        n.ops.some((o) => o.op === "steady" && o.criterion === "rhs"),
-      )
-        ? "the per-op executor's steady state has the windows criterion only"
-        : undefined,
-  };
+/** Every `name/method` run skipped: a new one must be acknowledged here. */
+const SKIPPED = [
+  "assigned_parameter/cvode_bdf",
+  "assigned_parameter/cvode_adams",
+  "conserved_steady_state_ift/cvode_bdf",
+  "conserved_steady_state_ift/cvode_adams",
+  "conserved_steady_state_integrate/cvode_bdf",
+  "conserved_steady_state_integrate/cvode_adams",
+  "decay_sensitivities/cvode_bdf",
+  "decay_sensitivities/cvode_adams",
+  "decay_values/cvode_bdf",
+  "decay_values/cvode_adams",
+  "emit_state_and_shift/cvode_bdf",
+  "emit_state_and_shift/cvode_adams",
+  "failure_skips_descendants/cvode_bdf",
+  "failure_skips_descendants/cvode_adams",
+  "from_branch/cvode_bdf",
+  "from_branch/cvode_adams",
+  "protocol_left_limit/cvode_bdf",
+  "protocol_left_limit/cvode_adams",
+  "push_pop_pre/cvode_bdf",
+  "push_pop_pre/cvode_adams",
+  "set_reads_state/cvode_bdf",
+  "set_reads_state/cvode_adams",
+];
 
 function buildModel(v: Vector): OdeModelBuilder {
   const m = new OdeModelBuilder();
@@ -203,19 +212,12 @@ function toSegment(v: Vector, method: string, rtol: number, atol: number) {
 const close = (a: number, b: number, v: Vector) =>
   Math.abs(a - b) <= v.rtol * Math.abs(b) + v.atol;
 
-async function check(
-  v: Vector,
-  executor: Executor,
-  method: string,
-  factor: number,
-) {
-  const rtol = Math.max(v.solver_rtol / factor, 1e-12);
-  const atol = Math.max(v.solver_atol / factor, 1e-12);
+async function check(v: Vector, executor: Executor, method: string) {
   const { segment, offsets, ends, varNames, parNames } = toSegment(
     v,
     method,
-    rtol,
-    atol,
+    v.solver_rtol,
+    v.solver_atol,
   );
   const res = await executor.run(segment);
   const status = res.status.map((s) =>
@@ -258,40 +260,28 @@ async function check(
 }
 
 let radau: EmscriptenModule;
-let cvode: CvodeModule;
-const executors: Record<string, () => Executor> = {
-  wasm: () =>
-    wasmExecutor((req) =>
-      runTree(radau, req, (wat) => compileModelNode(wat, radau)),
-    ),
-  "per-op": () =>
-    simulateExecutor(async (req) => {
-      const mod = runtimeFor(req.method) === "cvode" ? cvode : radau;
-      return simulate(mod, req, (wat) => compileModelNode(wat, mod));
-    }),
-};
+const executor = (): Executor =>
+  wasmExecutor((req) =>
+    runTree(radau, req, (wat) => compileModelNode(wat, radau)),
+  );
 
 beforeAll(async () => {
   radau = await loadRadauNode();
-  cvode = await loadCvodeNode();
 });
 
-const cases = Object.keys(executors).flatMap((backend) =>
-  vectors.flatMap((v) =>
-    v.solvers.map((solver) => ({
-      backend,
-      v,
-      solver,
-      name: `${backend} ${v.name} ${METHODS[solver]}`,
-      skip: SKIP[backend](v, solver),
-    })),
-  ),
+const cases = vectors.flatMap((v) =>
+  v.solvers.map((solver) => ({
+    v,
+    solver,
+    id: `${v.name}/${METHODS[solver]}`,
+    skip: skipReason(solver),
+  })),
 );
 
 const skipped = cases.filter((c) => c.skip);
 console.log(
   `op-tree conformance: ${cases.length - skipped.length} of ${cases.length} runs; S / P columns not compared (values only)\n` +
-    skipped.map((c) => `  skip ${c.name}: ${c.skip}`).join("\n"),
+    skipped.map((c) => `  skip ${c.id}: ${c.skip}`).join("\n"),
 );
 
 describe("op-tree conformance vectors", () => {
@@ -299,15 +289,11 @@ describe("op-tree conformance vectors", () => {
     expect(vectors.length).toBeGreaterThan(0);
   });
 
-  it.each(cases.filter((c) => !c.skip))(
-    "$name",
-    async ({ backend, v, solver }) => {
-      await check(
-        v,
-        executors[backend](),
-        METHODS[solver],
-        backend === "wasm" ? 1 : PER_OP_FACTOR,
-      );
-    },
-  );
+  it("skip exactly the acknowledged CVODE runs", () => {
+    expect(skipped.map((c) => c.id).sort()).toEqual([...SKIPPED].sort());
+  });
+
+  it.each(cases.filter((c) => !c.skip))("$id", async ({ v, solver }) => {
+    await check(v, executor(), METHODS[solver]);
+  });
 });

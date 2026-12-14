@@ -1,7 +1,7 @@
 /**
  * green-sloth's validations, through ./analysis: a selection of its models
  * (copied with their `validation.ts` and frozen goldens into models/, imports
- * pointed at src) must still reproduce their goldens, on both executors. The
+ * pointed at src) must still reproduce their goldens on the wasm executor. The
  * selection covers scans, protocols, `pre` runs, edits, stage chains with
  * edits (split below a root), MCA, stability, ops, `returnRhs`, allowFailure
  * and a steady-state model.
@@ -13,7 +13,6 @@ import {
   type Executor,
   type GoldenFile,
   runValidation,
-  simulateExecutor,
   type Validation,
   type ValidationModel,
   wasmExecutor,
@@ -23,7 +22,6 @@ import {
   loadRadauNode,
 } from "../../src/backends/wasm/nodeLoader.js";
 import { runTree } from "../../src/backends/wasm/opTree.js";
-import { simulate } from "../../src/backends/wasm/simulate.js";
 import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
 
 const MODELS = new URL("./models/", import.meta.url);
@@ -38,10 +36,6 @@ const executors: Record<string, () => Executor> = {
   wasm: () =>
     wasmExecutor((req) =>
       runTree(mod, req, (wat) => compileModelNode(wat, mod)),
-    ),
-  "per-op": () =>
-    simulateExecutor((req) =>
-      simulate(mod, req, (wat) => compileModelNode(wat, mod)),
     ),
 };
 

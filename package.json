@@ -50,28 +50,11 @@
       "svelte": "./src/fit/index.ts",
       "types": "./src/fit/index.ts"
     },
-    "./backends/js": {
-      "svelte": "./src/backends/js/index.ts",
-      "types": "./src/backends/js/index.ts",
-      "default": "./dist/backends/js/index.js"
-    },
     "./backends/wasm": {
       "svelte": "./src/backends/wasm/wat-codegen.ts",
       "types": "./src/backends/wasm/wat-codegen.ts",
       "default": "./dist/backends/wasm/wat-codegen.js"
     },
-    "./backends/js/jsWorker": {
-      "svelte": "./src/backends/js/jsWorker.ts",
-      "types": "./src/backends/js/jsWorker.ts",
-      "default": "./dist/backends/js/jsWorker.js"
-    },
-    "./backends/js/jsWorker.ts": "./src/backends/js/jsWorker.ts",
-    "./backends/py/pyWorker": {
-      "svelte": "./src/backends/py/pyWorker.ts",
-      "types": "./src/backends/py/pyWorker.ts",
-      "default": "./dist/backends/py/pyWorker.js"
-    },
-    "./backends/py/pyWorker.ts": "./src/backends/py/pyWorker.ts",
     "./backends/wasm/simulate": {
       "svelte": "./src/backends/wasm/simulate.ts",
       "types": "./src/backends/wasm/simulate.ts",
@@ -99,11 +82,6 @@
       "svelte": "./src/backends/wasm/wat-context.ts",
       "types": "./src/backends/wasm/wat-context.ts",
       "default": "./dist/backends/wasm/wat-context.js"
-    },
-    "./backends/js/integrators/implicit/utils": {
-      "svelte": "./src/backends/js/integrators/implicit/utils.ts",
-      "types": "./src/backends/js/integrators/implicit/utils.ts",
-      "default": "./dist/backends/js/integrators/implicit/utils.js"
     }
   },
   "scripts": {

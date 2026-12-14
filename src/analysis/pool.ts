@@ -1,17 +1,14 @@
 /**
- * An analysis run's backends on a WASM worker pool (backends/wasm/wasmWorker.ts):
- * `simulate` for the per-op executor and `runTree` for the C executor, both
- * through the same workers. Cancelling terminates the workers, which is the
- * only way to stop a solve (as `FitSession`): no SharedArrayBuffer, no polling.
+ * An analysis run's `runTree` (the C op-tree executor, wasmExecutor.ts) on a
+ * pool of WASM workers (backends/wasm/wasmWorker.ts). Cancelling terminates
+ * the workers, which is the only way to stop a solve (as `FitSession`): no
+ * SharedArrayBuffer, no polling.
  */
-import type { SimulationResult } from "../index.js";
 import type { TreeRequest, TreeResult } from "../backends/wasm/opTree.js";
 import { WorkerPool } from "../workers/workerPool.js";
-import type { Simulate, SimulateResult } from "./executor.js";
 import type { RunTree } from "./wasmExecutor.js";
 
 export interface AnalysisPool {
-  simulate: Simulate;
   runTree: RunTree;
   /** The pool's size: pass it as `RunOptions.concurrency`. */
   concurrency: number;
@@ -22,7 +19,7 @@ export interface AnalysisPool {
 export function createAnalysisPool(pool: WorkerPool): AnalysisPool {
   const pending = new Map<
     string,
-    { resolve(r: SimulationResult | TreeResult): void; reject(e: Error): void }
+    { resolve(r: TreeResult): void; reject(e: Error): void }
   >();
   let terminated = false;
   const rejectAll = (message: string) => {
@@ -32,7 +29,7 @@ export function createAnalysisPool(pool: WorkerPool): AnalysisPool {
   pool.onMessage((data) => {
     const id = (data as { requestId?: string }).requestId;
     if (id === undefined) return;
-    pending.get(id)?.resolve(data);
+    pending.get(id)?.resolve(data as unknown as TreeResult);
     pending.delete(id);
   });
   pool.onError(() => rejectAll("A simulation worker crashed"));
@@ -44,7 +41,7 @@ export function createAnalysisPool(pool: WorkerPool): AnalysisPool {
         return;
       }
       pending.set(message.requestId, {
-        resolve: resolve as (r: SimulationResult | TreeResult) => void,
+        resolve: resolve as (r: TreeResult) => void,
         reject,
       });
       pool.postMessage(message as Parameters<WorkerPool["postMessage"]>[0]);
@@ -52,11 +49,6 @@ export function createAnalysisPool(pool: WorkerPool): AnalysisPool {
 
   return {
     concurrency: Math.max(1, pool.poolSize),
-    simulate: (req) =>
-      post<SimulateResult>({
-        ...req,
-        requestId: WorkerPool.generateRequestId(),
-      }),
     runTree: (req: TreeRequest) =>
       post<TreeResult>({ ...req, requestId: WorkerPool.generateRequestId() }),
     terminate() {

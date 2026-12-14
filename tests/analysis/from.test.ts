@@ -1,6 +1,6 @@
 /**
  * `from` continuations (mxl-schemas ADR 0016), the host's splitting and the
- * expression step durations, on both executors.
+ * expression step durations, on the wasm executor.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -10,7 +10,6 @@ import {
   runValidation,
   type Segment,
   type Scenario,
-  simulateExecutor,
   type Validation,
   wasmExecutor,
 } from "../../src/analysis/index.js";
@@ -19,7 +18,6 @@ import {
   loadRadauNode,
 } from "../../src/backends/wasm/nodeLoader.js";
 import { runTree } from "../../src/backends/wasm/opTree.js";
-import { simulate } from "../../src/backends/wasm/simulate.js";
 import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
 import { KineticModelBuilder } from "../../src/kineticModelBuilder.js";
 import { Minus, Mul, Name, Num } from "../../src/mathml/index.js";
@@ -73,10 +71,6 @@ const executors: Record<string, () => Executor> = {
   wasm: () =>
     wasmExecutor((req) =>
       runTree(mod, req, (wat) => compileModelNode(wat, mod)),
-    ),
-  "per-op": () =>
-    simulateExecutor((req) =>
-      simulate(mod, req, (wat) => compileModelNode(wat, mod)),
     ),
 };
 
@@ -289,17 +283,4 @@ describe.each(Object.keys(executors))("%s executor", (backend) => {
       /child: it continues from "never"/,
     );
   });
-});
-
-it("the per-op executor refuses sensitivities", async () => {
-  const executor = simulateExecutor(() => Promise.reject(new Error("unused")));
-  await expect(
-    executor.run({
-      model: initModel(),
-      nodes: [],
-      roots: [],
-      solver: { method: "radau5", rtol: 1e-8, atol: 1e-8 },
-      wrt: ["k"],
-    }),
-  ).rejects.toThrow(/needs the wasm backend/);
 });

@@ -1,9 +1,8 @@
 /**
  * Runs an analysis (a validation) against a pristine model: lowers its
  * scenarios to op trees (tree.ts), runs them on an {@link Executor}
- * (host.ts), then applies ops and derived columns. The executor decides
- * where the integration happens: the C op-tree executor in radau5.wasm
- * ({@link wasmExecutor}) or any `Simulate` backend ({@link simulateExecutor}).
+ * (host.ts), then applies ops and derived columns. The integration happens
+ * in the C op-tree executor in radau5.wasm ({@link wasmExecutor}).
  */
 import { KineticModelBuilder } from "../kineticModelBuilder.js";
 import { SteadyStateModelBuilder } from "../steadyStateModelBuilder.js";
