@@ -797,6 +797,8 @@ export interface JacobianGraph {
   varNames: string[];
   equations: { varName: string; expr: Base }[];
   intermediates: ModelIntermediate[];
+  /** dfDy[k][m] = ∂f_k/∂y_m, a name `intermediates` define. */
+  dfDy: Base[][];
   /** The constant arrays `intermediates` read (see {@link ModelIR.data}). */
   data?: Map<string, number[]>;
 }
@@ -923,8 +925,33 @@ export function buildJacobianGraph(
       ...sensEquations,
     ],
     intermediates: [...ir.intermediates, ...accum],
+    dfDy,
     data: ir.data,
   };
+}
+
+/**
+ * irToStateJacobianWat — df/dx as a model-shaped WAT module (`buildModelWat`):
+ * n_y² outputs, column-major (`out[k + m n_y] = ∂f_k/∂y_m`), the `jac` of
+ * op_tree.h's `OtModel` (and of discrete_adjoint.h).
+ */
+export function irToStateJacobianWat(ir: ModelIR): string {
+  const graph = buildJacobianGraph(ir, []);
+  const nY = ir.varNames.length;
+  const outputs: { varName: string; expr: Base }[] = [];
+  for (let m = 0; m < nY; m++) {
+    for (let k = 0; k < nY; k++) {
+      outputs.push({ varName: `__dfdy_${k}_${m}`, expr: graph.dfDy[k][m] });
+    }
+  }
+  return buildModelWat(
+    outputs,
+    ir.varNames,
+    ir.parNames,
+    "time",
+    graph.intermediates,
+    graph.data,
+  );
 }
 
 /**

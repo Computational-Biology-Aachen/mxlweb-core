@@ -15,6 +15,7 @@ import {
   irToAdjointWat,
   irToDerivedGradWat,
   irToJacobianWat,
+  irToStateJacobianWat,
   irToJs,
   irToJsDerived,
   irToPython,
@@ -1645,6 +1646,14 @@ export abstract class ModelBuilderBase {
   buildJacobianWat(thetaNames: string[], nExtra = 0): string {
     const { ir, names } = this.codegenIR();
     return irToJacobianWat(ir, names(thetaNames), nExtra);
+  }
+
+  /**
+   * df/dx (n_y² outputs, column-major) as a model-shaped WAT module: the
+   * `jac` of op_tree.h's `OtModel`, which taped op-tree runs need.
+   */
+  buildStateJacobianWat(): string {
+    return irToStateJacobianWat(this.codegenIR().ir);
   }
 
   /**

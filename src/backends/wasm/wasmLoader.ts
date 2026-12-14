@@ -378,6 +378,47 @@ export interface EmscriptenModule extends SimulationModule {
     offsetClockPtr: number,
   ): number;
   _ot_result_free(): void;
+  /** Op-tree adjoints (op_tree.h "Adjoints"): the model's VJP, the taped run, its backward. */
+  _ot_model_set_vjp(handle: number, vjp: number): number;
+  _ot_run_tree_taped(
+    nHandles: number,
+    handlesPtr: number,
+    nNodes: number,
+    parentPtr: number,
+    nodeModelPtr: number,
+    flagsPtr: number,
+    opStartPtr: number,
+    opCountPtr: number,
+    nOps: number,
+    opCodePtr: number,
+    opFlagsPtr: number,
+    opTauPtr: number,
+    opIargPtr: number,
+    opDargPtr: number,
+    nIargs: number,
+    iargsPtr: number,
+    nDargs: number,
+    dargsPtr: number,
+    rootXPtr: number,
+    rootPPtr: number,
+    rootPPtrSens: number,
+    rootOffsetPtr: number,
+    solverId: number,
+    rtol: number,
+    atol: number,
+    nmax: number,
+    nWrt: number,
+    maxTapeBytes: number,
+  ): number;
+  _ot_backward_flat(
+    rowCotPtr: number,
+    gradPtr: number,
+    rootLamPtr: number,
+  ): number;
+  _ot_tape_failed_node_flat(): number;
+  _ot_tape_bytes_flat(): number;
+  _ot_tape_cot_len_flat(): number;
+  _ot_tape_free_flat(): void;
   HEAP32: Int32Array;
 }
 

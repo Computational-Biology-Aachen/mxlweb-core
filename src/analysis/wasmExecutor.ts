@@ -104,9 +104,15 @@ export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
  * `OtModel`): its parameter directions are the parameters θ feeds, in θ's
  * order, so `aug_direct` applies where θ feeds one of its parameters each;
  * SET value functions get their gradients, steady states the model's
- * conserved totals, and a switch's added names dp/dθ rows of 0.
+ * conserved totals, and a switch's added names dp/dθ rows of 0. With
+ * `adjoint` every model also carries what taped runs need (treeAdjoint.ts):
+ * df/dx, its VJP over every parameter and the SET value functions' gradients.
  */
-export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
+export function lowerSegment(
+  segment: Segment,
+  requestId = "",
+  { adjoint = false }: { adjoint?: boolean } = {},
+): TreeRequest {
   const { nodes, solver } = segment;
   const solverId = OT_SOLVERS[solver.method];
   if (solverId === undefined) {
@@ -135,6 +141,14 @@ export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
         augGeneralWat: model.buildJacobianWat(dirs, nWrt),
         link: model.conservationLaws(),
         fnGradWats: [],
+      };
+    }
+    if (adjoint) {
+      wire.adjoint = {
+        jacWat: model.buildStateJacobianWat(),
+        vjpWat: model.buildAdjointWat(parNames),
+        fnGradWats: [],
+        link: model.conservationLaws(),
       };
     }
     return {
@@ -188,7 +202,11 @@ export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
       const { wire } = current;
       const plain = plainIds(exprs);
       wire.fnWats.push(current.model.buildWatValues(plain));
-      wire.sens?.fnGradWats.push(current.model.buildWatValuesGrad(plain));
+      if (wire.sens || wire.adjoint) {
+        const grad = current.model.buildWatValuesGrad(plain);
+        wire.sens?.fnGradWats.push(grad);
+        wire.adjoint?.fnGradWats.push(grad);
+      }
       return wire.fnWats.length - 1;
     };
     req.parent.push(node.parent);

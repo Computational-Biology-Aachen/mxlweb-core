@@ -351,3 +351,39 @@ describe("jacobian WAT: mechanistic reactions fit alongside a relative-multiply 
     }
   });
 });
+
+describe("state jacobian WAT (op_tree.h OtModel.jac)", () => {
+  it("is df/dx column-major, matching finite differences", () => {
+    const builder = new KineticModelBuilder()
+      .addVariable("A", { value: 1 })
+      .addVariable("B", { value: 1 })
+      .addParameter("k1", { value: 0.7 })
+      .addParameter("k2", { value: 0.3 })
+      .addReaction("v1", {
+        fn: new Mul([new Name("k1"), new Name("A"), new Name("B")]),
+        stoichiometry: [
+          { name: "A", value: new Num(-1) },
+          { name: "B", value: new Num(1) },
+        ],
+      })
+      .addReaction("v2", {
+        fn: new Mul([new Name("k2"), new Name("B")]),
+        stoichiometry: [{ name: "B", value: new Num(-1) }],
+      });
+    const nY = 2;
+    // n_y² outputs from n_y states: the helper's buffers are sized by its first argument
+    const run = compileJacobianWat(builder.buildStateJacobianWat(), nY * nY, 2);
+    const rhs = compileJsRhs(builder.buildJs());
+    const y = [1.3, 0.6];
+    const pars = builder.resolveParameters();
+    const jac = run([...y, 0, 0], pars);
+    for (let m = 0; m < nY; m++) {
+      for (let k = 0; k < nY; k++) {
+        expect(jac[k + m * nY]).toBeCloseTo(
+          centralDiff((yy) => rhs(0, yy, pars)[k], y, m),
+          6,
+        );
+      }
+    }
+  });
+});

@@ -70,6 +70,11 @@
       "types": "./src/backends/wasm/treeFit.ts",
       "default": "./dist/backends/wasm/treeFit.js"
     },
+    "./backends/wasm/treeAdjoint": {
+      "svelte": "./src/backends/wasm/treeAdjoint.ts",
+      "types": "./src/backends/wasm/treeAdjoint.ts",
+      "default": "./dist/backends/wasm/treeAdjoint.js"
+    },
     "./backends/wasm/node": "./src/backends/wasm/nodeLoader.ts",
     "./backends/wasm/wasmWorker": {
       "svelte": "./src/backends/wasm/wasmWorker.ts",

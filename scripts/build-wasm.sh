@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the Emscripten runtimes the WASM backend fetches from <base>/wasm/ at runtime:
 #   static/wasm/radau5.{js,wasm}  RADAU5, DOP853, DOPRI5, LSODA, fitting and the op-tree
-#                                 executor (always loaded; CVODES stubbed by src-c/no_cvodes.c)
+#                                 executor with its adjoints (always loaded; CVODES stubbed by
+#                                 src-c/no_cvodes.c, compiled out of the adjoints by MXS_NO_CVODES)
 #   static/wasm/cvode.{js,wasm}   SUNDIALS CVODES (loaded only when a cvode_* method runs)
 #   static/wasm/THIRD-PARTY-LICENCES.txt  licences of the solvers compiled into them
 # Sites copy static/wasm/ wholesale, so everything here is deployed next to each other.
@@ -24,12 +25,14 @@ RADAU_FNS+='"_fit_failed_experiment","_jacobian_failed_experiment",'
 # The op-tree fit (fit_tree.h through jacobian_wrapper.c), its priors and cancel hook
 RADAU_FNS+='"_jacobian_init_tree","_jacobian_set_priors","_jacobian_set_cancel_fn",'
 # The op-tree executor (op_tree.h): model handles, the flat run, its results
-RADAU_FNS+='"_ot_model_add","_ot_model_remove","_ot_model_clear","_ot_run_tree","_ot_result_rows","_ot_result_x_len","_ot_result_p_len","_ot_result_get_rows","_ot_result_get_status","_ot_result_get_checkpoint","_ot_result_free"'
+RADAU_FNS+='"_ot_model_add","_ot_model_remove","_ot_model_clear","_ot_run_tree","_ot_result_rows","_ot_result_x_len","_ot_result_p_len","_ot_result_get_rows","_ot_result_get_status","_ot_result_get_checkpoint","_ot_result_free",'
+# Its adjoints (op_tree.h "Adjoints"): the taped forward, the backward, the model's VJP
+RADAU_FNS+='"_ot_run_tree_taped","_ot_backward_flat","_ot_tape_failed_node_flat","_ot_tape_bytes_flat","_ot_tape_cot_len_flat","_ot_tape_free_flat","_ot_model_set_vjp"'
 emcc $S/radau5.c $S/dc_decsol.c $S/decsol.c $S/dop853.c $S/dopri5.c $S/lsoda.c $S/mxs_lapack.c \
   $S/radau5_wrapper.c $S/solver_common.c $S/libf2c_stubs.c $S/fit_experiments.c $S/fit_wrapper.c \
-  $S/adjoint_wrapper.c $S/jacobian_wrapper.c $S/fit_tree.c $S/op_tree.c $S/op_tree_host.c $S/no_cvodes.c \
+  $S/adjoint_wrapper.c $S/jacobian_wrapper.c $S/fit_tree.c $S/op_tree.c $S/op_tree_host.c $S/discrete_adjoint.c $S/no_cvodes.c \
   $S/minpack/{lmdif,lmder,dpmpar,enorm,fdjac2,qrfac,lmpar,qrsolv}.c \
-  -I $S -o static/wasm/radau5.js -s EXPORT_NAME=RadauModule "${COMMON[@]}" \
+  -DMXS_NO_CVODES -I $S -o static/wasm/radau5.js -s EXPORT_NAME=RadauModule "${COMMON[@]}" \
   -s "EXPORTED_FUNCTIONS=[$RADAU_FNS,$OUTPUT_FNS]"
 
 # Every SUNDIALS file mxl-solvers vendors is needed (CVODES only).

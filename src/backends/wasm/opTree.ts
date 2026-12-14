@@ -4,7 +4,8 @@
  * wasmWorker.ts runs it for `{type: "opTree"}` messages, nodeLoader.ts makes it
  * usable headless. The request is the flat wire format, built by
  * `analysis/wasmExecutor.ts`; values only (n_wrt = 0), `addTreeModels` also
- * registers the sensitivity functions the op-tree fit (treeFit.ts) needs. Every model structure
+ * registers the sensitivity functions the op-tree fit (treeFit.ts) needs and
+ * the adjoint functions of taped runs (treeAdjoint.ts). Every model structure
  * the tree uses is compiled and registered before the call; a node starts in
  * `nodeModel[k]` and an `OT.SWITCH` moves it to another one.
  */
@@ -45,6 +46,7 @@ export function opTreeStatus(code: number): string {
     [-105]: "a singular steady-state Jacobian",
     [-106]: "non-finite values",
     [-107]: "Pop without Push",
+    [-108]: "the adjoint tape of one integration exceeds max_tape_bytes",
     [-1000]: "CVODE isn't linked into radau5.wasm",
   };
   return known[code] ?? `the solver failed (code ${code})`;
@@ -68,6 +70,20 @@ export interface TreeModel {
   sens?: TreeModelSens;
   /** Derived fit targets: `buildWatDerived(names)` and its gradient [d/dx, d/dp] per output. */
   derived?: { n: number; wat: string; gradWat: string };
+  /** What taped runs (treeAdjoint.ts) need besides; derived values there need `derived` too. */
+  adjoint?: TreeModelAdjoint;
+}
+
+/** A structure's adjoint functions (op_tree.h `OtModel.jac`, `vjp`, `OtValueFn.grad`). */
+export interface TreeModelAdjoint {
+  /** `buildStateJacobianWat()`: df/dx, column-major. */
+  jacWat: string;
+  /** `buildAdjointWat(every parameter)`: dlam = -(df/dx)^T lam, dtheta = -lam^T df/dp. */
+  vjpWat: string;
+  /** Per SET value function (`fnWats`), its gradient (`buildWatValuesGrad`). */
+  fnGradWats: string[];
+  /** Conserved totals (n_link rows of n_y) for steady states' transposed implicit function theorem. */
+  link: number[][];
 }
 
 /**
@@ -110,46 +126,36 @@ export async function addTreeModels(
     for (const handle of handles.splice(0)) mod._ot_model_remove(handle);
     for (const idx of fnIdxs.splice(0)) mod.removeFunction(idx);
   };
-  const register = async (wat: string) => {
+  const register = async (wat: string, sig = "vidiii") => {
     const instance = await compile(wat);
     const idx = mod.addFunction(
       instance.exports.fcn as (...args: unknown[]) => unknown,
-      "vidiii",
+      sig,
     );
     fnIdxs.push(idx);
     return idx;
   };
-  const ptrs: number[] = [];
-  const i32 = (values: number[]) => {
-    const ptr = mod._malloc(Math.max(values.length, 1) * 4);
-    mod.HEAP32.set(values, ptr / 4);
-    ptrs.push(ptr);
-    return ptr;
-  };
-  const f64 = (values: number[]) => {
-    const ptr = mod._malloc(Math.max(values.length, 1) * 8);
-    mod.HEAPF64.set(values, ptr / 8);
-    ptrs.push(ptr);
-    return ptr;
-  };
+  const { i32, f64, free } = heapArgs(mod);
   try {
     for (const m of models) {
       const rhs = await register(m.rhsWat);
       const fns: number[] = [];
       for (const wat of m.fnWats) fns.push(await register(wat));
       const sens = m.sens;
+      const gradWats = sens?.fnGradWats ?? m.adjoint?.fnGradWats;
       const grads: number[] = [];
-      for (const wat of sens?.fnGradWats ?? []) grads.push(await register(wat));
+      for (const wat of gradWats ?? []) grads.push(await register(wat));
+      const jac = m.adjoint ? await register(m.adjoint.jacWat) : 0;
       const direct = sens?.augDirectWat ? await register(sens.augDirectWat) : 0;
       const general = sens ? await register(sens.augGeneralWat) : 0;
       const derived = m.derived ? await register(m.derived.wat) : 0;
       const derivedGrad = m.derived ? await register(m.derived.gradWat) : 0;
-      const link = sens?.link ?? [];
+      const link = sens?.link ?? m.adjoint?.link ?? [];
       const handle = mod._ot_model_add(
         m.nY,
         m.nPars,
         rhs,
-        0,
+        jac,
         sens?.dirPar.length ?? 0,
         i32(sens?.dirPar ?? []),
         direct,
@@ -158,7 +164,7 @@ export async function addTreeModels(
         f64(link.flat()),
         fns.length,
         i32(fns),
-        sens ? i32(grads) : 0,
+        gradWats ? i32(grads) : 0,
         m.derived?.n ?? 0,
         derived,
         derivedGrad,
@@ -167,12 +173,18 @@ export async function addTreeModels(
         throw new Error(`ot_model_add refused the model (code ${handle})`);
       }
       handles.push(handle);
+      if (m.adjoint) {
+        mod._ot_model_set_vjp(
+          handle,
+          await register(m.adjoint.vjpWat, "vidiiiii"),
+        );
+      }
     }
   } catch (e) {
     release();
     throw e;
   } finally {
-    for (const ptr of ptrs) mod._free(ptr);
+    free();
   }
   return { handles, release };
 }
@@ -251,24 +263,7 @@ export async function runTree(
   req: TreeRequest,
   compile: (wat: string) => Promise<WebAssembly.Instance>,
 ): Promise<TreeResult> {
-  const ptrs: number[] = [];
-  const f64 = (values: number[]) => {
-    const ptr = mod._malloc(Math.max(values.length, 1) * 8);
-    mod.HEAPF64.set(values, ptr / 8);
-    ptrs.push(ptr);
-    return ptr;
-  };
-  const i32 = (values: number[]) => {
-    const ptr = mod._malloc(Math.max(values.length, 1) * 4);
-    mod.HEAP32.set(values, ptr / 4);
-    ptrs.push(ptr);
-    return ptr;
-  };
-  const out = (n: number, bytes: number) => {
-    const ptr = mod._malloc(Math.max(n, 1) * bytes);
-    ptrs.push(ptr);
-    return ptr;
-  };
+  const { i32, f64, free } = heapArgs(mod);
   const { handles, release } = await addTreeModels(mod, req.models, compile);
   try {
     const nNodes = req.parent.length;
@@ -307,6 +302,25 @@ export async function runTree(
         `the op-tree executor refused the tree (${opTreeStatus(rc)})`,
       );
     }
+    return readTreeResult(mod, req);
+  } finally {
+    mod._ot_result_free();
+    release();
+    free();
+  }
+}
+
+/**
+ * The rows, statuses and checkpoints of the last `ot_run_tree` /
+ * `ot_run_tree_taped` call of `req` on `mod`, copied out of its result buffer.
+ */
+export function readTreeResult(
+  mod: EmscriptenModule,
+  req: TreeRequest,
+): TreeResult {
+  const { out, ints, doubles, free } = heapArgs(mod);
+  try {
+    const nNodes = req.parent.length;
     const n = mod._ot_result_rows();
     const nx = mod._ot_result_x_len();
     const np = mod._ot_result_p_len();
@@ -318,10 +332,6 @@ export async function runTree(
     mod._ot_result_get_rows(nodePtr, opPtr, 0, tPtr, xPtr, pPtr, 0, 0);
     const statusPtr = out(nNodes, 4);
     mod._ot_result_get_status(statusPtr);
-    const ints = (ptr: number, len: number) =>
-      Array.from(mod.HEAP32.subarray(ptr / 4, ptr / 4 + len));
-    const doubles = (ptr: number, len: number) =>
-      Array.from(mod.HEAPF64.subarray(ptr / 8, ptr / 8 + len));
     const checkpoints: TreeResult["checkpoints"] = {};
     const { endModel } = modelsOf(req);
     const cx = out(Math.max(...req.models.map((m) => m.nY)), 8);
@@ -344,8 +354,40 @@ export async function runTree(
       checkpoints,
     };
   } finally {
-    mod._ot_result_free();
-    release();
-    for (const ptr of ptrs) mod._free(ptr);
+    free();
   }
+}
+
+/**
+ * Arguments in `mod`'s heap: `i32` / `f64` copy values in, `out` reserves n
+ * values of `bytes` each, `ints` / `doubles` copy them back out; `free`
+ * releases every pointer handed out.
+ */
+export function heapArgs(mod: EmscriptenModule) {
+  const ptrs: number[] = [];
+  const out = (n: number, bytes: number) => {
+    const ptr = mod._malloc(Math.max(n, 1) * bytes);
+    ptrs.push(ptr);
+    return ptr;
+  };
+  return {
+    out,
+    i32(values: ArrayLike<number>) {
+      const ptr = out(values.length, 4);
+      mod.HEAP32.set(values, ptr / 4);
+      return ptr;
+    },
+    f64(values: ArrayLike<number>) {
+      const ptr = out(values.length, 8);
+      mod.HEAPF64.set(values, ptr / 8);
+      return ptr;
+    },
+    ints: (ptr: number, len: number) =>
+      Array.from(mod.HEAP32.subarray(ptr / 4, ptr / 4 + len)),
+    doubles: (ptr: number, len: number) =>
+      Array.from(mod.HEAPF64.subarray(ptr / 8, ptr / 8 + len)),
+    free() {
+      for (const ptr of ptrs.splice(0)) mod._free(ptr);
+    },
+  };
 }
