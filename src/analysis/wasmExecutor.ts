@@ -5,7 +5,9 @@
  * functions (`buildWatValues`, op_tree.h's pre / post functions) of the
  * model current at the op; constants travel as (index, value) pairs. Every
  * structure of the segment is its own model handle; a `switch` op is
- * OT_SWITCH. Values only.
+ * OT_SWITCH. The executor runs values only; `lowerSegment` with
+ * `Segment.wrt` also lowers the sensitivity functions, for the op-tree fit
+ * (fit.ts).
  */
 import {
   OT,
@@ -49,7 +51,61 @@ function plainIds(exprs: Base[]): Base[] {
   return exprs.map(rename);
 }
 
-/** The flat wire format of `segment` (op_tree.h `OtTree` + roots). */
+/**
+ * Per model of `segment`, the parameter each θ (`segment.wrt`) feeds, null
+ * where it feeds none (`Segment.wrtParameters`, else θ's own name).
+ */
+/**
+ * Throws if a switch to a structure with parameters `parNames` (sources
+ * `srcP`, -1: added at its default) adds back a parameter θ feeds (`fed`):
+ * its default would be θ's start, as C writes θ into the roots only (MxlPy
+ * refuses it too).
+ */
+export function checkAddedBack(
+  parNames: string[],
+  srcP: number[],
+  fed: ReadonlySet<string | null>,
+): void {
+  const back = parNames.filter((k, q) => srcP[q] < 0 && fed.has(k));
+  if (back.length > 0) {
+    throw new Error(
+      `an edit adds back the fitted parameters ${back.map((k) => `"${k}"`).join(", ")}`,
+    );
+  }
+}
+
+export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
+  const wrt = segment.wrt ?? [];
+  return segment.models.map((model, m) => {
+    const pars = new Set(model.getParameterNames());
+    const feeds =
+      segment.wrtParameters?.[m] ?? wrt.map((k) => (pars.has(k) ? k : null));
+    if (feeds.length !== wrt.length) {
+      throw new Error(
+        `Model ${m}: ${feeds.length} θ parameters, not ${wrt.length}`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const k of feeds) {
+      if (k === null) continue;
+      if (!pars.has(k)) throw new Error(`Model ${m} has no parameter "${k}"`);
+      if (seen.has(k)) {
+        throw new Error(`Model ${m}: two fitted names feed parameter "${k}"`);
+      }
+      seen.add(k);
+    }
+    return feeds;
+  });
+}
+
+/**
+ * The flat wire format of `segment` (op_tree.h `OtTree` + roots). With
+ * `segment.wrt` every model carries its sensitivity functions (op_tree.h's
+ * `OtModel`): its parameter directions are the parameters θ feeds, in θ's
+ * order, so `aug_direct` applies where θ feeds one of its parameters each;
+ * SET value functions get their gradients, steady states the model's
+ * conserved totals, and a switch's added names dp/dθ rows of 0.
+ */
 export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
   const { nodes, solver } = segment;
   const solverId = OT_SOLVERS[solver.method];
@@ -59,19 +115,34 @@ export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
     );
   }
   const nWrt = segment.wrt?.length ?? 0;
-  const models = segment.models.map((model) => {
+  const feeds = nWrt > 0 ? wrtFeeds(segment) : [];
+  const models = segment.models.map((model, m) => {
     const varNames = model.getNames();
     const parNames = model.getParameterNames();
+    const wire: TreeModel = {
+      rhsWat: model.buildWat(),
+      fnWats: [],
+      nY: varNames.length,
+      nPars: parNames.length,
+    };
+    if (nWrt > 0) {
+      const dirs = feeds[m].filter((k): k is string => k !== null);
+      wire.sens = {
+        dirPar: dirs.map((k) => parNames.indexOf(k)),
+        ...(dirs.length === nWrt
+          ? { augDirectWat: model.buildJacobianWat(dirs) }
+          : {}),
+        augGeneralWat: model.buildJacobianWat(dirs, nWrt),
+        link: model.conservationLaws(),
+        fnGradWats: [],
+      };
+    }
     return {
       model,
       varIdx: new Map(varNames.map((k, i) => [k, i])),
       parIdx: new Map(parNames.map((k, i) => [k, i])),
-      wire: {
-        rhsWat: model.buildWat(),
-        fnWats: [],
-        nY: varNames.length,
-        nPars: parNames.length,
-      } as TreeModel,
+      fed: new Set(feeds[m] ?? []),
+      wire,
     };
   });
   const index = (table: Map<string, number>, kind: string, k: string) => {
@@ -114,9 +185,11 @@ export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
     if (!current) throw new Error(`Unknown model ${node.model}`);
     const fn = (exprs: Base[]) => {
       if (exprs.length === 0) return -1;
-      const fns = current.wire.fnWats;
-      fns.push(current.model.buildWatValues(plainIds(exprs)));
-      return fns.length - 1;
+      const { wire } = current;
+      const plain = plainIds(exprs);
+      wire.fnWats.push(current.model.buildWatValues(plain));
+      wire.sens?.fnGradWats.push(current.model.buildWatValuesGrad(plain));
+      return wire.fnWats.length - 1;
     };
     req.parent.push(node.parent);
     req.nodeModel.push(node.model);
@@ -222,12 +295,15 @@ export function lowerSegment(segment: Segment, requestId = ""): TreeRequest {
               "A switch must give every target variable and parameter a source or a default",
             );
           }
-          if (nWrt > 0) {
-            throw new Error(
-              "A switch with sensitivities is not supported here (its default rows need MxlPy)",
-            );
-          }
-          op(OT.SWITCH, [o.model, ...o.srcX, ...o.srcP], o.defaults);
+          // with sensitivities: a dp/dθ row per added name, 0 (a constant
+          // default). One θ feeds would take θ's start value, as C writes θ
+          // into the roots only (MxlPy refuses it too).
+          checkAddedBack(target.model.getParameterNames(), o.srcP, target.fed);
+          op(
+            OT.SWITCH,
+            [o.model, ...o.srcX, ...o.srcP],
+            [...o.defaults, ...new Array<number>(added * nWrt).fill(0)],
+          );
           current = target;
           break;
         }

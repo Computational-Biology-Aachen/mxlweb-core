@@ -21,6 +21,7 @@ import {
   irToWat,
   irToWatDerived,
   irToWatValues,
+  irToWatValuesGrad,
   renameIR,
   type ModelIR,
 } from "./modelIr.js";
@@ -1423,6 +1424,15 @@ export abstract class ModelBuilderBase {
     return order.filter((k) => !arrays.has(k));
   }
 
+  /**
+   * The conserved totals of the state (rows L with L dx/dt = 0, n_link x
+   * n_y), for steady-state sensitivities: none here, {@link
+   * KineticModelBuilder} derives them from its stoichiometry.
+   */
+  conservationLaws(): number[][] {
+    return [];
+  }
+
   /** The state vector: the variables, then every block's hidden states. */
   getNames(): Array<string> {
     return [...this.variables.keys(), ...this.getHiddenStateNames()];
@@ -1632,9 +1642,9 @@ export abstract class ModelBuilderBase {
    * where an analytic Jacobian beats both finite-difference lmdif and
    * adjoint+Adam.
    */
-  buildJacobianWat(thetaNames: string[]): string {
+  buildJacobianWat(thetaNames: string[], nExtra = 0): string {
     const { ir, names } = this.codegenIR();
-    return irToJacobianWat(ir, names(thetaNames));
+    return irToJacobianWat(ir, names(thetaNames), nExtra);
   }
 
   /**
@@ -1656,6 +1666,15 @@ export abstract class ModelBuilderBase {
     const ids = this.getCodegenNames();
     const rename = nameRenamer(ids);
     return irToWatValues(this.codegenIR().ir, values.map(rename));
+  }
+
+  /**
+   * The gradients of {@link buildWatValues}' `values`: per value, d/dx then
+   * d/dp over every variable and parameter (op_tree.h `OtValueFn.grad`).
+   */
+  buildWatValuesGrad(values: Base[]): string {
+    const rename = nameRenamer(this.getCodegenNames());
+    return irToWatValuesGrad(this.codegenIR().ir, values.map(rename));
   }
 
   /** WAT module computing `selectedDerived` (see ADR 0004 in the mxlweb repo). */

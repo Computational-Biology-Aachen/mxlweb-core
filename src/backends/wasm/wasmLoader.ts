@@ -247,6 +247,59 @@ export interface EmscriptenModule extends SimulationModule {
   _jacobian_get_predictions(outPtr: number): number;
   /** See `_fit_set_progress_fn`'s doc comment. */
   _jacobian_set_progress_fn(tableIdx: number): void;
+  /** The residual Jacobian at the current estimate (m x n_theta, column-major, in x's log space). */
+  _jacobian_get_jacobian(outPtr: number): number;
+  /** The prior rows of the next `_jacobian_init*` (jacobian_wrapper.c; n = 0 clears them). */
+  _jacobian_set_priors(
+    n: number,
+    colPtr: number,
+    transformPtr: number,
+    loPtr: number,
+    hiPtr: number,
+    scalePtr: number,
+    multPtr: number,
+  ): number;
+  /** A `int(void)` table index polled after every evaluation (nonzero stops); 0 clears it. */
+  _jacobian_set_cancel_fn(tableIdx: number): void;
+  /** `jacobian_init` for op-tree experiments (fit_tree.h); see treeFit.ts. */
+  _jacobian_init_tree(
+    nHandles: number,
+    handlesPtr: number,
+    nNodes: number,
+    parentPtr: number,
+    nodeModelPtr: number,
+    opStartPtr: number,
+    opCountPtr: number,
+    nOps: number,
+    opCodePtr: number,
+    opFlagsPtr: number,
+    opTauPtr: number,
+    opIargPtr: number,
+    opDargPtr: number,
+    nIargs: number,
+    iargsPtr: number,
+    nDargs: number,
+    dargsPtr: number,
+    rootXPtr: number,
+    rootPPtr: number,
+    nTheta: number,
+    theta0Ptr: number,
+    thetaIdxPtr: number,
+    logFlagsPtr: number,
+    nTargets: number,
+    targetKindPtr: number,
+    targetIndexPtr: number,
+    targetScalePtr: number,
+    obsOffPtr: number,
+    obsNPtr: number,
+    nPoints: number,
+    dataYPtr: number,
+    solverId: number,
+    rtol: number,
+    atol: number,
+    targetResidualNorm: number,
+    progressInterval: number,
+  ): number;
   /** The experiment whose evaluation failed (a failed start: `*_init` -9, or
    * `*_chunk` -4 after 8 rejected steps in a row); -1 if none. */
   _fit_failed_experiment(): number;

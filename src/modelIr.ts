@@ -390,6 +390,28 @@ export function irToWatValues(ir: ModelIR, values: Base[]): string {
 }
 
 /**
+ * irToWatValuesGrad — the gradients of {@link irToWatValues}' `values`
+ * (op_tree.h `OtValueFn.grad`): per value, `∂v/∂y_m` for every variable then
+ * `∂v/∂p_q` for every parameter, (n_y + n_pars) outputs per value.
+ */
+export function irToWatValuesGrad(ir: ModelIR, values: Base[]): string {
+  // irToWatValues' checks: only variables, parameters and time
+  irToWatValues(ir, values);
+  const outputs: ModelIntermediate[] = [];
+  values.forEach((expr, i) => {
+    const grads: GradMap = new Map();
+    expr.pushGradient(new Num(1), grads);
+    [...ir.varNames, ...ir.parNames].forEach((name, j) =>
+      outputs.push({
+        name: `__vgrad_${i}_${j}`,
+        expr: sumContributions(grads.get(name)),
+      }),
+    );
+  });
+  return buildDerivedWat(outputs, ir.varNames, ir.parNames, "time");
+}
+
+/**
  * Reverse-mode gradients of the derived fit targets `selectedDerived` — the
  * `derivedGradWat` the gradient fit backends need for derived targets (ADR
  * 0009): for each key, `∂d/∂y_m` for every state variable then `∂d/∂θ_j`
@@ -813,6 +835,7 @@ export interface JacobianGraph {
 export function buildJacobianGraph(
   modelIr: ModelIR,
   thetaNames: string[],
+  nExtra = 0,
 ): JacobianGraph {
   const ir = liftSubexpressions(gradientForm(modelIr));
   const lengths = irArrayLengths(ir);
@@ -871,18 +894,21 @@ export function buildJacobianGraph(
     dfDTheta.push(thetaNames.map((name) => sumContributions(grads.get(name))));
   }
 
+  // Directions nTheta.. are state-only (op_tree.h's `aug_general`): J s, no
+  // df/dθ term, seeded by the executor with S = D_p (dp/dθ) + D_s.
+  const nDir = nTheta + nExtra;
   const sensVarNames: string[] = [];
-  for (let j = 0; j < nTheta; j++) {
+  for (let j = 0; j < nDir; j++) {
     for (let k = 0; k < nY; k++) sensVarNames.push(sensitivityName(j, k));
   }
 
   const sensEquations: { varName: string; expr: Base }[] = [];
-  for (let j = 0; j < nTheta; j++) {
+  for (let j = 0; j < nDir; j++) {
     for (let k = 0; k < nY; k++) {
       const terms: Base[] = ir.varNames.map(
         (_, m) => new Mul([dfDy[k][m], new Name(sensitivityName(j, m))]),
       );
-      terms.push(dfDTheta[k][j]);
+      if (j < nTheta) terms.push(dfDTheta[k][j]);
       sensEquations.push({
         varName: sensitivityName(j, k),
         expr: new Add(terms),
@@ -907,8 +933,12 @@ export function buildJacobianGraph(
  * generated lazily by callers only when a fit session actually needs the
  * "lm" backend's analytic-Jacobian path (small trained NN block(s)).
  */
-export function irToJacobianWat(ir: ModelIR, thetaNames: string[]): string {
-  const graph = buildJacobianGraph(ir, thetaNames);
+export function irToJacobianWat(
+  ir: ModelIR,
+  thetaNames: string[],
+  nExtra = 0,
+): string {
+  const graph = buildJacobianGraph(ir, thetaNames, nExtra);
   return buildModelWat(
     graph.equations,
     graph.varNames,

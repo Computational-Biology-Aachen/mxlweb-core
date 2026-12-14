@@ -65,6 +65,11 @@
       "types": "./src/backends/wasm/opTree.ts",
       "default": "./dist/backends/wasm/opTree.js"
     },
+    "./backends/wasm/treeFit": {
+      "svelte": "./src/backends/wasm/treeFit.ts",
+      "types": "./src/backends/wasm/treeFit.ts",
+      "default": "./dist/backends/wasm/treeFit.js"
+    },
     "./backends/wasm/node": "./src/backends/wasm/nodeLoader.ts",
     "./backends/wasm/wasmWorker": {
       "svelte": "./src/backends/wasm/wasmWorker.ts",

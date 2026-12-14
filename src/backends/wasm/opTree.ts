@@ -3,7 +3,8 @@
  * `ot_run_tree`) on radau5.wasm, independent of how the runtime was loaded:
  * wasmWorker.ts runs it for `{type: "opTree"}` messages, nodeLoader.ts makes it
  * usable headless. The request is the flat wire format, built by
- * `analysis/wasmExecutor.ts`; values only (n_wrt = 0). Every model structure
+ * `analysis/wasmExecutor.ts`; values only (n_wrt = 0), `addTreeModels` also
+ * registers the sensitivity functions the op-tree fit (treeFit.ts) needs. Every model structure
  * the tree uses is compiled and registered before the call; a node starts in
  * `nodeModel[k]` and an `OT.SWITCH` moves it to another one.
  */
@@ -63,6 +64,117 @@ export interface TreeModel {
   fnWats: string[];
   nY: number;
   nPars: number;
+  /** Forward sensitivities (op_tree.h `OtModel`); the op-tree fit needs them. */
+  sens?: TreeModelSens;
+  /** Derived fit targets: `buildWatDerived(names)` and its gradient [d/dx, d/dp] per output. */
+  derived?: { n: number; wat: string; gradWat: string };
+}
+
+/**
+ * A structure's sensitivity functions, op_tree.h's convention: the augmented
+ * RHS has n_y (1 + n_dir) values, direction-major; direction j < n_dir_p
+ * gets J s_j + df/dp[dirPar[j]], the rest J s_j.
+ */
+export interface TreeModelSens {
+  /** The parameter indices of the parameter directions (n_dir_p). */
+  dirPar: number[];
+  /** `buildJacobianWat(names)`: used while dp/dθ maps direction r to dirPar[r] (n_wrt = n_dir_p). */
+  augDirectWat?: string;
+  /** `buildJacobianWat(names, nWrt)`: n_dir_p parameter directions, then nWrt state ones. */
+  augGeneralWat: string;
+  /** Conserved totals (n_link rows of n_y) for steady-state sensitivities. */
+  link: number[][];
+  /** Per SET value function (`fnWats`), its gradient (`buildWatValuesGrad`). */
+  fnGradWats: string[];
+}
+
+/** Registered model handles and their table slots; `release` frees both. */
+export interface TreeModelHandles {
+  handles: number[];
+  release(): void;
+}
+
+/**
+ * `ot_model_add` of every model (in order: handle i is models[i]), each
+ * function compiled by `compile` into the function table. On a failure the
+ * models registered so far are released and the error is rethrown.
+ */
+export async function addTreeModels(
+  mod: EmscriptenModule,
+  models: TreeModel[],
+  compile: (wat: string) => Promise<WebAssembly.Instance>,
+): Promise<TreeModelHandles> {
+  const fnIdxs: number[] = [];
+  const handles: number[] = [];
+  const release = () => {
+    for (const handle of handles.splice(0)) mod._ot_model_remove(handle);
+    for (const idx of fnIdxs.splice(0)) mod.removeFunction(idx);
+  };
+  const register = async (wat: string) => {
+    const instance = await compile(wat);
+    const idx = mod.addFunction(
+      instance.exports.fcn as (...args: unknown[]) => unknown,
+      "vidiii",
+    );
+    fnIdxs.push(idx);
+    return idx;
+  };
+  const ptrs: number[] = [];
+  const i32 = (values: number[]) => {
+    const ptr = mod._malloc(Math.max(values.length, 1) * 4);
+    mod.HEAP32.set(values, ptr / 4);
+    ptrs.push(ptr);
+    return ptr;
+  };
+  const f64 = (values: number[]) => {
+    const ptr = mod._malloc(Math.max(values.length, 1) * 8);
+    mod.HEAPF64.set(values, ptr / 8);
+    ptrs.push(ptr);
+    return ptr;
+  };
+  try {
+    for (const m of models) {
+      const rhs = await register(m.rhsWat);
+      const fns: number[] = [];
+      for (const wat of m.fnWats) fns.push(await register(wat));
+      const sens = m.sens;
+      const grads: number[] = [];
+      for (const wat of sens?.fnGradWats ?? []) grads.push(await register(wat));
+      const direct = sens?.augDirectWat ? await register(sens.augDirectWat) : 0;
+      const general = sens ? await register(sens.augGeneralWat) : 0;
+      const derived = m.derived ? await register(m.derived.wat) : 0;
+      const derivedGrad = m.derived ? await register(m.derived.gradWat) : 0;
+      const link = sens?.link ?? [];
+      const handle = mod._ot_model_add(
+        m.nY,
+        m.nPars,
+        rhs,
+        0,
+        sens?.dirPar.length ?? 0,
+        i32(sens?.dirPar ?? []),
+        direct,
+        general,
+        link.length,
+        f64(link.flat()),
+        fns.length,
+        i32(fns),
+        sens ? i32(grads) : 0,
+        m.derived?.n ?? 0,
+        derived,
+        derivedGrad,
+      );
+      if (handle < 0) {
+        throw new Error(`ot_model_add refused the model (code ${handle})`);
+      }
+      handles.push(handle);
+    }
+  } catch (e) {
+    release();
+    throw e;
+  } finally {
+    for (const ptr of ptrs) mod._free(ptr);
+  }
+  return { handles, release };
 }
 
 /** One `ot_run_tree` call: a tree over `models` as op_tree.h's flat arrays. */
@@ -139,7 +251,6 @@ export async function runTree(
   req: TreeRequest,
   compile: (wat: string) => Promise<WebAssembly.Instance>,
 ): Promise<TreeResult> {
-  const fnIdxs: number[] = [];
   const ptrs: number[] = [];
   const f64 = (values: number[]) => {
     const ptr = mod._malloc(Math.max(values.length, 1) * 8);
@@ -158,44 +269,8 @@ export async function runTree(
     ptrs.push(ptr);
     return ptr;
   };
-  const register = async (wat: string) => {
-    const instance = await compile(wat);
-    const idx = mod.addFunction(
-      instance.exports.fcn as (...args: unknown[]) => unknown,
-      "vidiii",
-    );
-    fnIdxs.push(idx);
-    return idx;
-  };
-  const handles: number[] = [];
+  const { handles, release } = await addTreeModels(mod, req.models, compile);
   try {
-    for (const m of req.models) {
-      const rhs = await register(m.rhsWat);
-      const fns: number[] = [];
-      for (const wat of m.fnWats) fns.push(await register(wat));
-      const handle = mod._ot_model_add(
-        m.nY,
-        m.nPars,
-        rhs,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        fns.length,
-        i32(fns),
-        0,
-        0,
-        0,
-        0,
-      );
-      if (handle < 0) {
-        throw new Error(`ot_model_add refused the model (code ${handle})`);
-      }
-      handles.push(handle);
-    }
     const nNodes = req.parent.length;
     const rc = mod._ot_run_tree(
       handles.length,
@@ -270,8 +345,7 @@ export async function runTree(
     };
   } finally {
     mod._ot_result_free();
-    for (const handle of handles) mod._ot_model_remove(handle);
+    release();
     for (const ptr of ptrs) mod._free(ptr);
-    for (const idx of fnIdxs) mod.removeFunction(idx);
   }
 }

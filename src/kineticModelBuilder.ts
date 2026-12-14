@@ -221,6 +221,32 @@ export class KineticModelBuilder extends ModelBuilderBase {
     super();
   }
 
+  /**
+   * The conserved totals: a basis of the rows L with L N = 0 (N the
+   * stoichiometry, variables x reactions, in {@link getNames} order), as
+   * MxlPy's `structural.conservation_laws`. op_tree.h's steady-state
+   * sensitivities (OT_SS_SENS_IFT) need them, else a conserved moiety makes
+   * the steady-state Jacobian singular. None if a coefficient isn't a number
+   * or something besides the reactions moves the variables (terms, NN blocks).
+   */
+  conservationLaws(): number[][] {
+    if (this.terms.size > 0 || this.nnBlocks.size > 0) return [];
+    const names = this.getNames();
+    const row = new Map(names.map((k, i) => [k, i]));
+    // Nᵀ: one row per reaction
+    const nt: number[][] = [];
+    for (const rxn of this.reactions.values()) {
+      const r = new Array<number>(names.length).fill(0);
+      for (const { name, value } of rxn.stoichiometry) {
+        const i = row.get(name);
+        if (i === undefined || !(value instanceof Num)) return [];
+        r[i] += value.value;
+      }
+      nt.push(r);
+    }
+    return nullSpace(nt, names.length);
+  }
+
   clone(): KineticModelBuilder {
     const cl = new KineticModelBuilder();
     cl.parameters = new SvelteMap(this.parameters);
@@ -584,4 +610,43 @@ ${defsBlock}def get_model() -> Model:
 ${factory}
 ${nnBlock}`;
   }
+}
+
+/**
+ * A basis of the null space of `a` (rows x n): reduced row echelon form with
+ * partial pivoting, one basis vector per free column, scaled so its largest
+ * entry is 1.
+ */
+function nullSpace(a: number[][], n: number): number[][] {
+  const m = a.map((r) => [...r]);
+  const tol = 1e-10;
+  const pivots: number[] = [];
+  let r = 0;
+  for (let c = 0; c < n && r < m.length; c++) {
+    let best = r;
+    for (let i = r + 1; i < m.length; i++) {
+      if (Math.abs(m[i][c]) > Math.abs(m[best][c])) best = i;
+    }
+    if (Math.abs(m[best][c]) <= tol) continue;
+    [m[r], m[best]] = [m[best], m[r]];
+    const p = m[r][c];
+    for (let j = 0; j < n; j++) m[r][j] /= p;
+    for (let i = 0; i < m.length; i++) {
+      if (i === r || m[i][c] === 0) continue;
+      const f = m[i][c];
+      for (let j = 0; j < n; j++) m[i][j] -= f * m[r][j];
+    }
+    pivots.push(c);
+    r++;
+  }
+  const out: number[][] = [];
+  for (let free = 0; free < n; free++) {
+    if (pivots.includes(free)) continue;
+    const v = new Array<number>(n).fill(0);
+    v[free] = 1;
+    pivots.forEach((c, i) => (v[c] = -m[i][free]));
+    const big = Math.max(...v.map(Math.abs));
+    out.push(v.map((x) => (Math.abs(x) <= tol ? 0 : x / big)));
+  }
+  return out;
 }

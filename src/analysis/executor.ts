@@ -38,8 +38,9 @@ export type SegmentOp =
 /**
  * Switch to `Segment.models[model]` (an `Edit`): target variable i / parameter
  * q takes the incoming x[srcX[i]] / p[srcP[q]], or for -1 (a name the target
- * adds) the next of `defaults` (x slots, then p slots). Values only (no
- * sensitivities). Needs no rows pending and no open `push`.
+ * adds) the next of `defaults` (x slots, then p slots). With sensitivities
+ * an added name's dp/dθ row is 0 (`lowerSegment` refuses one θ feeds). Needs
+ * no rows pending and no open `push`.
  */
 export interface SwitchOp {
   op: "switch";
@@ -73,8 +74,17 @@ export interface Segment {
   /** Each root's start (in its start model), in root order. */
   roots: Array<{ x: number[]; p: number[]; offset: number }>;
   solver: SolverSettings;
-  /** Forward sensitivities with respect to these parameters (none yet: values only). */
+  /**
+   * Forward sensitivities with respect to θ = these names (the op-tree fit,
+   * `lowerSegment`; `wasmExecutor` runs values only).
+   */
   wrt?: string[];
+  /**
+   * Per model, the parameter each θ feeds (null: none), as C's theta_idx.
+   * Default: the parameter of θ's name, if the model has it (`buildTreeFit`
+   * always uses the default; the conformance vectors name their map).
+   */
+  wrtParameters?: Array<Array<string | null>>;
 }
 
 /** Node status, as op_tree.h: OK, SKIPPED (an ancestor failed), or < 0 failed. */
