@@ -25,8 +25,8 @@ export * from "./steadyStateModelBuilder.js";
 /**
  * A request posted to a compute worker to run one simulation.
  *
- * The model is shipped as source strings — `rhsFn` (JS/Python right-hand side)
- * or `rhsWat` (WAT for the native WASM backend) — plus the functions for
+ * The model is shipped as source strings — `rhsWat` (the right-hand side as
+ * WAT, run by the C solvers in WASM) — plus the functions for
  * computing and selecting derived quantities, the initial state, parameters,
  * time span and chosen `method`. An optional `protocol` splits the run into
  * segments whose entries override named parameters (e.g. a changing light
@@ -36,9 +36,8 @@ export * from "./steadyStateModelBuilder.js";
 export interface SimulationRequest {
   // Required; don't change!
   requestId: string;
-  rhsFn?: string;
-  /** WAT module string for the native WASM backend (method 'radau5', 'dop853', 'dopri5', 'lsoda', 'cvode_bdf' or 'cvode_adams') */
-  rhsWat?: string;
+  /** WAT module string of the right-hand side (method 'radau5', 'dop853', 'dopri5', 'lsoda', 'cvode_bdf' or 'cvode_adams') */
+  rhsWat: string;
   allDerivedFn: string;
   selectDerivedFn: string;
   initialValues: number[];
@@ -54,25 +53,24 @@ export interface SimulationRequest {
   type?: string;
   parNames?: string[];
   protocol?: Array<{ t_end: number } & Record<string, number>>;
-  /** Relative solver tolerance. Defaults per backend if omitted. */
+  /** Relative solver tolerance (default 1e-6). */
   rtol?: number;
-  /** Absolute solver tolerance. Defaults per backend if omitted. */
+  /** Absolute solver tolerance (default 1e-8). */
   atol?: number;
   /**
    * Output exactly these ascending times, inside [0, tEnd], from the solver's
-   * own dense output, instead of `nTimePoints` interpolated ones. Every WASM
-   * method; times outside the span or out of order are an error.
+   * own dense output, instead of `nTimePoints` interpolated ones. Times outside the span or out of order are an error.
    */
   tEval?: number[];
   /**
    * Start time of the integration (default 0), so a model reading `time` sees
    * it: `tEval` then lies inside [tStart, tEnd], and a steady state starts its
-   * windows there. WASM only, without `protocol`.
+   * windows there. Not with `protocol`.
    */
   tStart?: number;
-  /** Integrate until steady, returning that one state. WASM only. */
+  /** Integrate until steady, returning that one state. */
   steadyState?: { tol?: number; tMax?: number };
-  /** Also return dy/dt at each output point. WASM only. */
+  /** Also return dy/dt at each output point. */
   returnRhs?: boolean;
 }
 

@@ -1,10 +1,10 @@
 /**
  * mxlweb-core simulates only with the C solvers (ADR 0010). The current docs
  * and the sources must not point at the removed JS / Pyodide backends or the
- * per-op executor. ADR history and tests are not checked (pyodide stays a
+ * per-op executor (nor ship Pyodide's static/main.py). ADR history and tests are not checked (pyodide stays a
  * devDependency of the codegen tests).
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const ROOT = new URL("../", import.meta.url);
@@ -27,6 +27,10 @@ const checked = [
 ];
 
 describe("no references to the removed backends", () => {
+  it("ships no Pyodide script", () => {
+    expect(existsSync(new URL("static/main.py", ROOT))).toBe(false);
+  });
+
   it.each(checked.map((url) => ({ url, path: url.pathname })))(
     "$path",
     ({ url }) => {

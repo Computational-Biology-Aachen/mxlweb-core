@@ -7,8 +7,7 @@ export type BuildOpts = {
 };
 
 export type BackendRequest = {
-  rhsFn?: string;
-  rhsWat?: string;
+  rhsWat: string;
   allDerivedFn: string;
   selectDerivedFn: string;
   pars: number[];
@@ -16,8 +15,8 @@ export type BackendRequest = {
   method: string;
 };
 
-/** One compute backend (a worker pool plus how to build its requests) —
- * defined per site, since which backends a site ships (js/py/wasm) differs. */
+/** One compute backend: a pool of WASM workers plus how to build its
+ * requests (one per solver method), defined per site. */
 export interface SimulationBackend {
   id: string;
   label: string;

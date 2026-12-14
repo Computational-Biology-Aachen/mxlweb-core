@@ -28,7 +28,7 @@ vendored in `mxlweb-core`'s own `static/`). See
 [ADR 0004](0004-three-backends-evolution.md) for why.
 _Superseded (2026-12-14):_ the Pyodide backend was removed; mxlweb-core simulates only with
 the C solvers of mxl-solvers in wasm, the same code MxlPy's native integrator builds
-([ADR 0010](0010-c-solvers-only.md)). Independence from mxlpy's Python code still holds.
+([ADR 0010](0010-c-solvers-only.md)), and its `static/main.py` with it. Independence from mxlpy's Python code still holds.
 
 ## 3. Rationale
 
