@@ -209,6 +209,8 @@ int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptio
     }
   }
   if (T->n_nodes < 0 || T->n_ops < 0) return OT_BAD_TREE;
+  int ops_end = 0; /* nodes' op ranges are disjoint, in node order (rows are sized by their op's
+                      model, so an op shared by nodes in different models would misread them) */
   for (int k = 0; k < T->n_nodes; k++) {
     const int par = T->parent[k];
     if (par >= k || par < -1) return OT_BAD_TREE;
@@ -217,6 +219,10 @@ int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptio
     if (par >= 0 && end_model_of(T, n_models, par) != T->model[k]) return OT_BAD_TREE;
     const int s = T->op_start[k], c = T->op_count[k];
     if (s < 0 || c < 0 || s + c > T->n_ops) return OT_BAD_TREE;
+    if (c > 0) {
+      if (s < ops_end) return OT_BAD_TREE;
+      ops_end = s + c;
+    }
     int depth = 0, cur = T->model[k];
     int pending = 0; /* rows in the run's buffer: none at the node's start */
     for (int o = s; o < s + c; o++) {

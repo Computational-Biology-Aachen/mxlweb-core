@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at ef796ad7aeb958168bf726befe1f62fff89b6685.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 74db457d6b56ed2d92c235654db74740c4b0bba7.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 da5d9b896c422aa002b6d8fc3c7003a6e6345454afd700ae65fa3cd944ab12e5  radau5.c
 8d2173c6ae898e77a71c2dc52e027ce2b6185d91170bd5f031b185aff6e1d354  dc_decsol.c
@@ -35,8 +35,8 @@ dc6c15799c362b8e3a71e8815ae70b92c2ecc47a4653ea01ca834e7c5a412d3a  nordsieck_tape
 259c2dbed2a135cdb7be33b58733c7ea2f85142f9a06543508e2bbb0d4c8f63e  finite_jacobian.h
 32af57e7a8c27209b4f1f0737ba3f4c59ba9171e05ab5113b9cef681ad342c51  cvodes_wrapper.c
 54006fc0467255ef136da6cbd7ba9d4a6aa9e49c7505739f35561ac39b7ec573  cvodes_wrapper.h
-1b8c1acbf4f44524c8e6b508a04e11d5ea2434983c5e6665210c033a3b8bf135  op_tree.c
-585c5d4616091ce4c9922af981c91a1412c9816202055fd84816552d55461165  op_tree.h
+ab4ccd8586958936e8a867fcc35e15e395703534466360711cf74b800e2b0f2d  op_tree.c
+0a04585306059d88c7a2ea3605767110974e46b786c52f90000729dd5968ef6c  op_tree.h
 7438612e49332a8f0bf616f374da0c8389ff5d82a6d975b1496ffd181fde08d3  op_tree_host.c
 546905469baa4e8e034bbeb661d515be6f39d0dc531ae6472899c9f1748d764c  fit_tree.c
 d02e7fcd08cda51239b03cdbe9ad6dd7e316a6a070969e782b1b58727253b138  fit_tree.h

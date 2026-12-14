@@ -165,7 +165,7 @@ typedef struct {
   const int *parent;   /* preorder: parent[k] < k, -1 for a root */
   const int *model;    /* model index each node starts in (a child: its parent's end model) */
   const int *flags;    /* OT_NODE_* */
-  const int *op_start; /* first op of node k */
+  const int *op_start; /* first op of node k (ranges disjoint, in node order) */
   const int *op_count;
   int n_ops;
   const int *op_code;
