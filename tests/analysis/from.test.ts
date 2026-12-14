@@ -224,7 +224,7 @@ describe.each(Object.keys(executors))("%s executor", (backend) => {
     expect(result.column("state.x")).toEqual([result.column("run.x")[1]]);
   });
 
-  it("splits at edits below a root and maps the state by name", async () => {
+  it("switches structure at edits below a root, mapping the state by name", async () => {
     const { segments, executor } = counting(executors[backend]);
     const result = await runValidation(
       {
@@ -250,8 +250,13 @@ describe.each(Object.keys(executors))("%s executor", (backend) => {
       initModel(),
       executor,
     );
-    // three structures in turn: unedited, clamped, and `after` on the clamped one
-    expect(segments).toHaveLength(2);
+    // one call over both structures: unedited, clamped (and `after` on the clamped one)
+    expect(segments).toHaveLength(1);
+    expect(segments[0].models).toHaveLength(2);
+    expect(segments[0].nodes.map((n) => n.model)).toEqual([0, 1]);
+    expect(segments[0].nodes[0].ops.filter((o) => o.op === "switch")).toEqual([
+      { op: "switch", model: 1, srcX: [1], srcP: [0, 1, 2, -1], defaults: [1] },
+    ]);
     expect(result.column("chain.time")).toEqual([0, 1, 2, 3, 4]);
     expect(result.column("chain.x").slice(3).every(Number.isNaN)).toBe(true);
     expect(result.column("after.time")).toEqual([4, 5]);

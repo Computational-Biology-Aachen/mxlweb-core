@@ -1,11 +1,11 @@
 /**
- * The executor interface for single-structure op trees ("segments"), values
- * only.
+ * The executor interface for op trees ("segments"), values only.
  *
- * The host (host.ts) splits every scenario tree at each `Edit` that changes the
- * model structure and runs each single-structure piece as one segment: nodes
- * in preorder, each starting from its parent's final state, roots from given
- * states. The ops mean what mxl-solvers' op_tree.h says; the only
+ * The host (host.ts) runs scenario trees as segments: nodes in preorder, each
+ * starting from its parent's final state, roots from given states. An `Edit`
+ * that changes the model structure is a `switch` op inside its node (a gather
+ * by name, op_tree.h's OT_SWITCH), so a segment spans every structure its
+ * nodes use. The ops mean what mxl-solvers' op_tree.h says; the only
  * {@link Executor} is {@link wasmExecutor} (wasmExecutor.ts), one
  * `ot_run_tree` call of mxl-solvers' C executor in radau5.wasm per segment.
  * mxlweb-core runs analyses on the C solvers only (ADR 0010).
@@ -32,13 +32,32 @@ export type SegmentOp =
   /** Hand on the run's rows; the output offset moves by `shift`. */
   | { op: "emit"; shift: number }
   | { op: "emitState" }
-  | { op: "discard" };
+  | { op: "discard" }
+  | SwitchOp;
+
+/**
+ * Switch to `Segment.models[model]` (an `Edit`): target variable i / parameter
+ * q takes the incoming x[srcX[i]] / p[srcP[q]], or for -1 (a name the target
+ * adds) the next of `defaults` (x slots, then p slots). With sensitivities,
+ * `defaultRows` holds each added slot's d default / dθ (one row per default,
+ * `wrt` long). Needs no rows pending and no open `push`.
+ */
+export interface SwitchOp {
+  op: "switch";
+  model: number;
+  srcX: number[];
+  srcP: number[];
+  defaults: number[];
+  defaultRows?: number[][];
+}
 
 export interface SegmentNode {
   /** Index of the parent node in the segment (preorder), -1 for a root. */
   parent: number;
+  /** Index into `Segment.models` the node starts in: a child's is its parent's end model. */
+  model: number;
   ops: SegmentOp[];
-  /** Hand on the final state (the host continues a split tree from it). */
+  /** Hand on the final state (the host continues the tree from it in another segment). */
   checkpoint: boolean;
 }
 
@@ -50,10 +69,10 @@ export interface SolverSettings {
 }
 
 export interface Segment {
-  /** The structure: x is `model.getNames()`, p `model.getParameterNames()`. */
-  model: ModelBuilderBase;
+  /** The structures: in each, x is `model.getNames()`, p `model.getParameterNames()`. */
+  models: ModelBuilderBase[];
   nodes: SegmentNode[];
-  /** Each root's start, in root order. */
+  /** Each root's start (in its start model), in root order. */
   roots: Array<{ x: number[]; p: number[]; offset: number }>;
   solver: SolverSettings;
   /** Forward sensitivities with respect to these parameters (none yet: values only). */
@@ -70,6 +89,7 @@ export interface SegmentRow {
   op: number;
   /** Local (run-clock) time. */
   t: number;
+  /** In the model of the recording op. */
   x: number[];
   p: number[];
 }
@@ -80,7 +100,7 @@ export interface SegmentResult {
   status: number[];
   /** Why a failed node failed. */
   messages: Array<string | undefined>;
-  /** Final states of the checkpoint nodes that succeeded. */
+  /** Final states of the checkpoint nodes that succeeded, in each node's end model. */
   checkpoints: Map<number, { x: number[]; p: number[] }>;
 }
 

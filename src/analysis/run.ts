@@ -195,7 +195,7 @@ type Context = {
 };
 
 /** The model with `edits` applied, on a copy. */
-function editedModel(
+export function editedModel(
   base: KineticModelBuilder,
   edits: ModelEdit[],
   data: Validation["data"],

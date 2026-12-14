@@ -2,17 +2,18 @@
  * Runs op trees (tree.ts) on an {@link Executor}: the host side of MxlPy's
  * `_native_tree` (MxlPy #296).
  *
- * Every node is cut at each `Edit` that changes the model structure (also
- * below roots, e.g. a stage chain with edits). The pieces form a forest; each
- * connected run of pieces with one structure and one solver setting is one
- * segment, executed by one `Executor.run` call. A segment root starts from
- * its parent's checkpoint, mapped by name with MxlPy `_edit` semantics
- * (variables and parameters kept by name, new ones from the edited model's
- * defaults). A root scenario's leading `Edit` + `initialise` run here. All
- * times are known up front: grids (`integrateGrid`), emit shifts and output
- * offsets are computed while cutting, so the executors only integrate.
+ * An `Edit` that changes the model structure (also below roots, e.g. a stage
+ * chain with edits) lowers to a `switch` op inside its node: a gather by name
+ * with MxlPy `_edit` semantics (variables and parameters kept by name, new
+ * ones from the edited model's defaults). A connected run of nodes with one
+ * solver setting is one segment, executed by one `Executor.run` call over
+ * every structure it uses. A root scenario's leading `Edit` + `initialise`
+ * run here. All times are known up front: grids (`integrateGrid`), emit
+ * shifts and output offsets are computed while lowering, so the executors
+ * only integrate.
  */
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
+import { Base } from "../mathml/index.js";
 import {
   NODE_OK,
   NODE_SKIPPED,
@@ -24,6 +25,7 @@ import {
   type SegmentRow,
   type SolverSettings,
   type State,
+  type SwitchOp,
 } from "./executor.js";
 import type { Frame } from "./ops.js";
 import { integrateGrid, type SetOp, type TreeNode } from "./tree.js";
@@ -37,7 +39,8 @@ const compile = <T>(src: string) => new Function(`return (${src})`)() as T;
 
 /** One model structure: the base model with some edits applied. */
 interface Structure {
-  key: string;
+  /** Index into the host's structures (a `switch` op's model until a segment renumbers it). */
+  id: number;
   model: ModelBuilderBase;
   varNames: string[];
   parNames: string[];
@@ -47,27 +50,23 @@ interface Structure {
   rhs: Fn;
 }
 
-type EmitMeta =
-  | {
-      kind: "emit";
-      op: number;
-      keep?: number[];
-      first: boolean;
-      steadyState: boolean;
-      offset: number;
-    }
-  | { kind: "state"; op: number; offset: number };
+type EmitMeta = { structure: Structure; op: number; offset: number } & (
+  | { kind: "emit"; keep?: number[]; first: boolean; steadyState: boolean }
+  | { kind: "state" }
+);
 
+/** One tree node as the host runs it. */
 interface Piece {
   node: TreeNode;
+  /** The structure it starts in, and the one it ends in (its children's start). */
   structure: Structure;
+  end: Structure;
   solver: SolverSettings;
   solverKey: string;
+  /** `switch` ops name host structure ids. */
   ops: SegmentOp[];
   emits: EmitMeta[];
   parent?: Piece;
-  /** Starts on another structure than its parent's: its start is mapped. */
-  mapped: boolean;
   /** A root scenario's leading `initialise`. */
   rootSet?: SetOp;
   startOffset: number;
@@ -95,6 +94,13 @@ export interface HostOptions {
   onProgress?: (done: number, total: number) => void;
 }
 
+/** The names sensitivities are taken with respect to. */
+export interface SensitivityNames {
+  wrt: string[];
+  /** The `wrt` names that are fitted initial values of variables (the rest are parameters). */
+  initialValues: ReadonlySet<string>;
+}
+
 /** JSON with sorted keys: one key per structure, whatever the authoring order. */
 function stableKey(value: unknown): string {
   return JSON.stringify(value, (_, v: unknown) =>
@@ -110,6 +116,69 @@ function stableKey(value: unknown): string {
 
 const zip = (names: string[], values: number[]) =>
   new Map(names.map((k, i) => [k, values[i]]));
+
+/**
+ * The `switch` from structure `from` to `to` (an `Edit`, MxlPy
+ * `Executor._edit`): each of `to`'s variables / parameters comes from the
+ * one of the same name in `from` (a parameter only ever from a parameter),
+ * or is added at `to`'s default. With `sens`, each added name's row
+ * d default / dθ: a unit row for a fitted name back at its fitted default
+ * (a fitted parameter, or a fitted initial value of a variable; a clamp's
+ * parameter is never one), 0 for a constant. An initial value computed from
+ * other names while there are sensitivities is refused (no gradient here).
+ */
+export function switchGather(
+  from: ModelBuilderBase,
+  to: ModelBuilderBase,
+  sens?: SensitivityNames,
+): Omit<SwitchOp, "op" | "model"> {
+  const fromX = new Map(from.getNames().map((k, i) => [k, i]));
+  const fromP = new Map(from.getParameterNames().map((k, i) => [k, i]));
+  const varNames = to.getNames();
+  const parNames = to.getParameterNames();
+  const srcX = varNames.map((k) => fromX.get(k) ?? -1);
+  const srcP = parNames.map((k) => fromP.get(k) ?? -1);
+  const addedX = varNames.filter((_, i) => srcX[i] < 0);
+  const addedP = parNames.filter((_, q) => srcP[q] < 0);
+  let initial: number[] = [];
+  if (addedX.length > 0) initial = to.resolveInitialValues();
+  const parameters = to.resolveParameters();
+  const defaults = [
+    ...varNames.flatMap((_, i) => (srcX[i] < 0 ? [initial[i]] : [])),
+    ...parNames.flatMap((_, q) => (srcP[q] < 0 ? [parameters[q]] : [])),
+  ];
+  if (!sens || sens.wrt.length === 0) return { srcX, srcP, defaults };
+  const { wrt, initialValues } = sens;
+  const unit = (name: string) => {
+    const row = wrt.map(() => 0);
+    row[wrt.indexOf(name)] = 1;
+    return row;
+  };
+  const fittedParameters = new Set(wrt.filter((k) => !initialValues.has(k)));
+  const xRow = (name: string) => {
+    if (initialValues.has(name)) return unit(name);
+    const value = to.variables.get(name)?.value;
+    if (value instanceof Base) {
+      const reads = [...value.getSymbols(new Set())].filter(
+        (s) => !to.parameters.has(s) || fittedParameters.has(s),
+      );
+      if (reads.length > 0) {
+        throw new Error(
+          `An edit adds "${name}" back with an initial value computed from ${reads.map((s) => `"${s}"`).join(", ")}: its sensitivity with respect to the fitted names needs MxlPy`,
+        );
+      }
+    }
+    return wrt.map(() => 0);
+  };
+  const pRow = (name: string) =>
+    fittedParameters.has(name) ? unit(name) : wrt.map(() => 0);
+  return {
+    srcX,
+    srcP,
+    defaults,
+    defaultRows: [...addedX.map(xRow), ...addedP.map(pRow)],
+  };
+}
 
 /** The model's initial values with these parameter values. */
 function initialValuesAt(
@@ -147,6 +216,7 @@ export async function executeTrees(
   opts: HostOptions,
 ): Promise<Map<string, ScenarioOutcome>> {
   const structures = new Map<string, Structure>();
+  const byId: Structure[] = [];
   const structureFor = (edits: ModelEdit[]): Structure => {
     const key = stableKey(edits);
     let s = structures.get(key);
@@ -159,7 +229,7 @@ export async function executeTrees(
       const all = compile<Fn>(allDerived);
       const select = compile<(all: number[]) => number[]>(selectDerived);
       s = {
-        key,
+        id: byId.length,
         model,
         varNames,
         parNames,
@@ -172,12 +242,13 @@ export async function executeTrees(
         rhs: compile<Fn>(model.buildJs()),
       };
       structures.set(key, s);
+      byId.push(s);
     }
     return s;
   };
 
-  // Cut the trees into pieces
-  const piecesOf = new Map<TreeNode, Piece[]>();
+  // Lower every node: edits become switch ops
+  const pieces = new Map<TreeNode, Piece>();
   const rootPieces: Piece[] = [];
   type Walk = {
     structure: Structure;
@@ -187,32 +258,8 @@ export async function executeTrees(
   };
   const cut = (node: TreeNode, parent: Piece | undefined, w: Walk) => {
     const solver = opts.solverFor(node.scenario);
-    const solverKey = stableKey(solver);
-    const make = (
-      structure: Structure,
-      from: Piece | undefined,
-      mapped: boolean,
-    ): Piece => {
-      const piece: Piece = {
-        node,
-        structure,
-        solver,
-        solverKey,
-        ops: [],
-        emits: [],
-        mapped,
-        startOffset: w.offset,
-        children: [],
-        checkpoint: false,
-        rows: [],
-        ...(from ? { parent: from } : {}),
-      };
-      if (from) from.children.push(piece);
-      (piecesOf.get(node) ?? piecesOf.set(node, []).get(node)!).push(piece);
-      return piece;
-    };
     let ops = node.ops;
-    let piece: Piece;
+    let rootSet: SetOp | undefined;
     if (!parent) {
       const [edit, set] = ops;
       if (edit?.op !== "edit" || set?.op !== "set" || !set.initialise) {
@@ -221,21 +268,46 @@ export async function executeTrees(
         );
       }
       w.structure = structureFor(edit.edits);
-      piece = make(w.structure, undefined, false);
-      piece.rootSet = set;
-      rootPieces.push(piece);
+      rootSet = set;
       ops = ops.slice(2);
-    } else {
-      piece = make(w.structure, parent, false);
     }
+    const piece: Piece = {
+      node,
+      structure: w.structure,
+      end: w.structure,
+      solver,
+      solverKey: stableKey(solver),
+      ops: [],
+      emits: [],
+      startOffset: w.offset,
+      children: [],
+      checkpoint: false,
+      rows: [],
+      ...(parent ? { parent } : {}),
+      ...(rootSet ? { rootSet } : {}),
+    };
+    if (parent) parent.children.push(piece);
+    else rootPieces.push(piece);
+    pieces.set(node, piece);
+    // op_tree.h's SWITCH preconditions: no rows pending, no open push
+    let pending = false;
+    let depth = 0;
     for (const op of ops) {
       switch (op.op) {
         case "edit": {
           const next = structureFor(op.edits);
-          if (next.key !== w.structure.key) {
-            w.structure = next;
-            piece = make(next, piece, true);
+          if (next === w.structure) break;
+          if (pending || depth > 0) {
+            throw new Error(
+              `${node.id}: an edit ${pending ? "with recorded rows not yet emitted" : "inside a push"} (the model structure changes only between runs)`,
+            );
           }
+          piece.ops.push({
+            op: "switch",
+            model: next.id,
+            ...switchGather(w.structure.model, next.model),
+          });
+          w.structure = next;
           break;
         }
         case "set":
@@ -251,6 +323,7 @@ export async function executeTrees(
         case "restart":
           w.clock = 0;
           w.first = true;
+          pending = false;
           piece.ops.push(op);
           break;
         case "integrate":
@@ -266,15 +339,18 @@ export async function executeTrees(
           });
           w.clock = op.tEnd;
           w.first = false;
+          pending = true;
           break;
         case "steady":
           piece.ops.push({ op: "steady", tol: op.tol ?? DEFAULT_SS_TOL });
           w.first = false;
+          pending = true;
           break;
         case "emit": {
           const shift = op.keep ? op.keep[op.keep.length - 1] : w.clock;
           piece.emits.push({
             kind: "emit",
+            structure: w.structure,
             op: piece.ops.length,
             ...(op.keep ? { keep: op.keep } : {}),
             first: op.first,
@@ -283,20 +359,33 @@ export async function executeTrees(
           });
           piece.ops.push({ op: "emit", shift });
           w.offset += shift;
+          pending = false;
           break;
         }
         case "emitState":
           piece.emits.push({
             kind: "state",
+            structure: w.structure,
             op: piece.ops.length,
             offset: w.offset,
           });
           piece.ops.push({ op: "emitState" });
           break;
-        default:
+        case "discard":
+          pending = false;
           piece.ops.push(op);
+          break;
+        case "push":
+          depth++;
+          piece.ops.push(op);
+          break;
+        case "pop":
+          depth--;
+          piece.ops.push(op);
+          break;
       }
     }
+    piece.end = w.structure;
     for (const child of node.children) cut(child, piece, { ...w });
   };
   for (const root of roots) {
@@ -309,10 +398,9 @@ export async function executeTrees(
   }
 
   const isSegmentRoot = (p: Piece) =>
-    !p.parent || p.mapped || p.parent.solverKey !== p.solverKey;
-  for (const pieces of piecesOf.values()) {
-    for (const p of pieces)
-      if (p.parent && isSegmentRoot(p)) p.parent.checkpoint = true;
+    !p.parent || p.parent.solverKey !== p.solverKey;
+  for (const p of pieces.values()) {
+    if (p.parent && isSegmentRoot(p)) p.parent.checkpoint = true;
   }
 
   const skip = (p: Piece) => {
@@ -344,32 +432,47 @@ export async function executeTrees(
     return p;
   });
 
-  const nodes = [...piecesOf.keys()];
   let reported = 0;
   const progress = () => {
     if (!opts.onProgress) return;
-    const done = nodes.filter((n) =>
-      piecesOf.get(n)!.every((p) => p.status !== undefined),
-    ).length;
-    if (done > reported) opts.onProgress((reported = done), nodes.length);
+    let done = 0;
+    for (const p of pieces.values()) if (p.status !== undefined) done++;
+    if (done > reported) opts.onProgress((reported = done), pieces.size);
   };
 
   const runSegment = async (segRoots: Piece[]) => {
     const order: Piece[] = [];
     const segNodes: SegmentNode[] = [];
+    // host structure id -> index into the segment's models
+    const local = new Map<number, number>();
+    const models: ModelBuilderBase[] = [];
+    const modelOf = (id: number) => {
+      let m = local.get(id);
+      if (m === undefined) {
+        local.set(id, (m = models.length));
+        models.push(byId[id].model);
+      }
+      return m;
+    };
     const visit = (p: Piece, parent: number) => {
       const k = order.length;
       order.push(p);
-      segNodes.push({ parent, ops: p.ops, checkpoint: p.checkpoint });
+      segNodes.push({
+        parent,
+        model: modelOf(p.structure.id),
+        ops: p.ops.map((o) =>
+          o.op === "switch" ? { ...o, model: modelOf(o.model) } : o,
+        ),
+        checkpoint: p.checkpoint,
+      });
       for (const c of p.children) if (!isSegmentRoot(c)) visit(c, k);
     };
     segRoots.forEach((r) => visit(r, -1));
-    const first = segRoots[0];
     const segment: Segment = {
-      model: first.structure.model,
+      models,
       nodes: segNodes,
       roots: segRoots.map((r) => r.start!),
-      solver: first.solver,
+      solver: segRoots[0].solver,
     };
     const res = await opts.executor.run(segment);
     order.forEach((p, k) => {
@@ -386,16 +489,7 @@ export async function executeTrees(
           skip(c);
           continue;
         }
-        const s = c.structure;
-        const vars = zip(p.structure.varNames, cp.x);
-        const pars = zip(p.structure.parNames, cp.p);
-        c.start = {
-          x: s.varNames.map((n) => vars.get(n) ?? s.defaults.variables.get(n)!),
-          p: s.parNames.map(
-            (n) => pars.get(n) ?? s.defaults.parameters.get(n)!,
-          ),
-          offset: c.startOffset,
-        };
+        c.start = { x: cp.x, p: cp.p, offset: c.startOffset };
         next.push(c);
       }
     });
@@ -407,8 +501,9 @@ export async function executeTrees(
   while (ready.length > 0) {
     const groups = new Map<string, Piece[]>();
     for (const p of ready) {
-      const key = `${p.structure.key}\u0000${p.solverKey}`;
-      (groups.get(key) ?? groups.set(key, []).get(key)!).push(p);
+      (
+        groups.get(p.solverKey) ?? groups.set(p.solverKey, []).get(p.solverKey)!
+      ).push(p);
     }
     const tasks: Piece[][] = [];
     for (const members of groups.values()) {
@@ -425,13 +520,12 @@ export async function executeTrees(
   }
 
   const out = new Map<string, ScenarioOutcome>();
-  for (const [node, pieces] of piecesOf) {
-    const failed = pieces.find((p) => p.status !== undefined && p.status < 0);
-    if (failed) {
-      out.set(node.id, { ok: false, message: failed.message ?? "failed" });
+  for (const [node, piece] of pieces) {
+    if (piece.status !== undefined && piece.status < 0) {
+      out.set(node.id, { ok: false, message: piece.message ?? "failed" });
       continue;
     }
-    if (pieces.some((p) => p.status !== NODE_OK)) {
+    if (piece.status !== NODE_OK) {
       out.set(node.id, {
         ok: false,
         message: `it continues from "${node.scenario.from}", which failed`,
@@ -440,66 +534,64 @@ export async function executeTrees(
     }
     out.set(node.id, {
       ok: true,
-      frame: assemble(pieces, opts.returnRhs ?? false),
+      frame: assemble(piece, opts.returnRhs ?? false),
     });
   }
   return out;
 }
 
 /** A scenario's emitted rows as one frame, as MxlPy's `Executor._output`. */
-function assemble(pieces: Piece[], returnRhs: boolean): Frame {
+function assemble(piece: Piece, returnRhs: boolean): Frame {
   const parts: Array<Record<string, number[]>> = [];
-  for (const piece of pieces) {
-    const s = piece.structure;
-    const rows = piece.rows;
-    let at = 0;
-    for (const meta of piece.emits) {
-      let run: SegmentRow[];
-      if (meta.kind === "state") {
-        run = rows[at]?.op === meta.op ? [rows[at++]] : [];
-      } else {
-        run = [];
-        while (at < rows.length && rows[at].op < meta.op) run.push(rows[at++]);
-      }
-      let times: number[];
-      let picked: SegmentRow[];
-      if (meta.kind === "state") {
-        picked = run;
-        times = run.map(() => meta.offset);
-      } else if (meta.keep) {
-        picked = meta.keep.map((k) => {
-          let best = run[0];
-          for (const r of run)
-            if (Math.abs(r.t - k) < Math.abs(best.t - k)) best = r;
-          return best;
-        });
-        times = meta.keep.map((k) => k + meta.offset);
-      } else {
-        picked = run;
-        times = run.map((r) => (meta.steadyState ? 0 : r.t) + meta.offset);
-      }
-      if (picked.some((r) => r === undefined)) {
-        throw new Error("An emitted run has no rows");
-      }
-      const local = (r: SegmentRow) =>
-        meta.kind === "state" ? meta.offset : r.t;
-      const part: Record<string, number[]> = { time: times };
-      s.varNames.forEach((name, j) => (part[name] = picked.map((r) => r.x[j])));
-      const derived = picked.map((r) => s.derived(local(r), r.x, r.p));
-      s.derivedNames.forEach(
-        (name, j) => (part[name] = derived.map((d) => d[j])),
-      );
-      if (returnRhs) {
-        const rhs = picked.map((r) => s.rhs(local(r), r.x, r.p));
-        s.varNames.forEach(
-          (name, j) => (part[`ddt.${name}`] = rhs.map((d) => d[j])),
-        );
-      }
-      if (meta.kind === "emit" && !meta.first && parts.length > 0) {
-        for (const k of Object.keys(part)) part[k] = part[k].slice(1);
-      }
-      parts.push(part);
+  const rows = piece.rows;
+  let at = 0;
+  for (const meta of piece.emits) {
+    const s = meta.structure;
+    let run: SegmentRow[];
+    if (meta.kind === "state") {
+      run = rows[at]?.op === meta.op ? [rows[at++]] : [];
+    } else {
+      run = [];
+      while (at < rows.length && rows[at].op < meta.op) run.push(rows[at++]);
     }
+    let times: number[];
+    let picked: SegmentRow[];
+    if (meta.kind === "state") {
+      picked = run;
+      times = run.map(() => meta.offset);
+    } else if (meta.keep) {
+      picked = meta.keep.map((k) => {
+        let best = run[0];
+        for (const r of run)
+          if (Math.abs(r.t - k) < Math.abs(best.t - k)) best = r;
+        return best;
+      });
+      times = meta.keep.map((k) => k + meta.offset);
+    } else {
+      picked = run;
+      times = run.map((r) => (meta.steadyState ? 0 : r.t) + meta.offset);
+    }
+    if (picked.some((r) => r === undefined)) {
+      throw new Error("An emitted run has no rows");
+    }
+    const local = (r: SegmentRow) =>
+      meta.kind === "state" ? meta.offset : r.t;
+    const part: Record<string, number[]> = { time: times };
+    s.varNames.forEach((name, j) => (part[name] = picked.map((r) => r.x[j])));
+    const derived = picked.map((r) => s.derived(local(r), r.x, r.p));
+    s.derivedNames.forEach(
+      (name, j) => (part[name] = derived.map((d) => d[j])),
+    );
+    if (returnRhs) {
+      const rhs = picked.map((r) => s.rhs(local(r), r.x, r.p));
+      s.varNames.forEach(
+        (name, j) => (part[`ddt.${name}`] = rhs.map((d) => d[j])),
+      );
+    }
+    if (meta.kind === "emit" && !meta.first && parts.length > 0) {
+      for (const k of Object.keys(part)) part[k] = part[k].slice(1);
+    }
+    parts.push(part);
   }
   const columns = new Set(parts.flatMap((p) => Object.keys(p)));
   const frame: Frame = {};

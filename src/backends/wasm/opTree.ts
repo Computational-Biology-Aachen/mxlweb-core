@@ -3,7 +3,9 @@
  * `ot_run_tree`) on radau5.wasm, independent of how the runtime was loaded:
  * wasmWorker.ts runs it for `{type: "opTree"}` messages, nodeLoader.ts makes it
  * usable headless. The request is the flat wire format, built by
- * `analysis/wasmExecutor.ts`; values only (n_wrt = 0).
+ * `analysis/wasmExecutor.ts`; values only (n_wrt = 0). Every model structure
+ * the tree uses is compiled and registered before the call; a node starts in
+ * `nodeModel[k]` and an `OT.SWITCH` moves it to another one.
  */
 import type { EmscriptenModule } from "./wasmLoader.js";
 
@@ -18,6 +20,7 @@ export const OT = {
   EMIT: 6,
   EMIT_STATE: 7,
   DISCARD: 8,
+  SWITCH: 9,
 } as const;
 
 /** op_tree.h's node flags, steady-state criteria and node status. */
@@ -54,16 +57,22 @@ export const OT_SOLVERS: Record<string, number> = {
   lsoda: 3,
 };
 
-/** One `ot_run_tree` call: a single-structure tree as op_tree.h's flat arrays. */
-export interface TreeRequest {
-  type: "opTree";
-  requestId: string;
-  /** The model's RHS (`buildWat`) and the SET value functions (`buildWatValues`). */
+/** One model structure of a tree: its RHS (`buildWat`) and SET value functions (`buildWatValues`). */
+export interface TreeModel {
   rhsWat: string;
   fnWats: string[];
   nY: number;
   nPars: number;
+}
+
+/** One `ot_run_tree` call: a tree over `models` as op_tree.h's flat arrays. */
+export interface TreeRequest {
+  type: "opTree";
+  requestId: string;
+  models: TreeModel[];
   parent: number[];
+  /** The model each node starts in (a child: its parent's end model). */
+  nodeModel: number[];
   flags: number[];
   opStart: number[];
   opCount: number[];
@@ -72,7 +81,7 @@ export interface TreeRequest {
   opDarg: number[];
   iargs: number[];
   dargs: number[];
-  /** Each root's x / p (concatenated, in root order) and output offset. */
+  /** Each root's x / p (its start model's sizes, concatenated in root order) and output offset. */
   rootX: number[];
   rootP: number[];
   rootOffset: number[];
@@ -85,7 +94,7 @@ export interface TreeRequest {
 
 export interface TreeResult {
   requestId?: string;
-  /** Every emitted row: node, op, local time, x (nY each) and p (nPars each). */
+  /** Every emitted row: node, op, local time, x and p (concatenated; each row its op's model's nY / nPars: {@link modelsOf}). */
   node: number[];
   op: number[];
   tLocal: number[];
@@ -93,9 +102,31 @@ export interface TreeResult {
   p: number[];
   /** OT_OK, OT_SKIPPED or a negative failure code, per node. */
   status: number[];
-  /** Final states of the OT_NODE_CHECKPOINT nodes that succeeded. */
+  /** Final states of the OT_NODE_CHECKPOINT nodes that succeeded (in each node's end model). */
   checkpoints: Record<number, { x: number[]; p: number[] }>;
   err?: { message: string };
+}
+
+/**
+ * The model in effect at each op (of a SWITCH: the one it leaves) and at
+ * each node's end, as op_tree.h's `ot_models_of`.
+ */
+export function modelsOf(req: TreeRequest): {
+  opModel: number[];
+  endModel: number[];
+} {
+  const opModel = new Array<number>(req.opCode.length).fill(0);
+  const endModel = new Array<number>(req.parent.length).fill(0);
+  req.parent.forEach((_, k) => {
+    let m = req.nodeModel[k];
+    const start = req.opStart[k];
+    for (let o = start; o < start + req.opCount[k]; o++) {
+      opModel[o] = m;
+      if (req.opCode[o] === OT.SWITCH) m = req.iargs[req.opIarg[o]];
+    }
+    endModel[k] = m;
+  });
+  return { opModel, endModel };
 }
 
 /**
@@ -136,39 +167,42 @@ export async function runTree(
     fnIdxs.push(idx);
     return idx;
   };
-  let handle = -1;
+  const handles: number[] = [];
   try {
-    const rhs = await register(req.rhsWat);
-    const fns: number[] = [];
-    for (const wat of req.fnWats) fns.push(await register(wat));
-    handle = mod._ot_model_add(
-      req.nY,
-      req.nPars,
-      rhs,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      fns.length,
-      i32(fns),
-      0,
-      0,
-      0,
-      0,
-    );
-    if (handle < 0) {
-      throw new Error(`ot_model_add refused the model (code ${handle})`);
+    for (const m of req.models) {
+      const rhs = await register(m.rhsWat);
+      const fns: number[] = [];
+      for (const wat of m.fnWats) fns.push(await register(wat));
+      const handle = mod._ot_model_add(
+        m.nY,
+        m.nPars,
+        rhs,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        fns.length,
+        i32(fns),
+        0,
+        0,
+        0,
+        0,
+      );
+      if (handle < 0) {
+        throw new Error(`ot_model_add refused the model (code ${handle})`);
+      }
+      handles.push(handle);
     }
     const nNodes = req.parent.length;
     const rc = mod._ot_run_tree(
-      1,
-      i32([handle]),
+      handles.length,
+      i32(handles),
       nNodes,
       i32(req.parent),
-      i32(req.parent.map(() => 0)),
+      i32(req.nodeModel),
       i32(req.flags),
       i32(req.opStart),
       i32(req.opCount),
@@ -199,11 +233,13 @@ export async function runTree(
       );
     }
     const n = mod._ot_result_rows();
+    const nx = mod._ot_result_x_len();
+    const np = mod._ot_result_p_len();
     const nodePtr = out(n, 4);
     const opPtr = out(n, 4);
     const tPtr = out(n, 8);
-    const xPtr = out(n * req.nY, 8);
-    const pPtr = out(n * req.nPars, 8);
+    const xPtr = out(nx, 8);
+    const pPtr = out(np, 8);
     mod._ot_result_get_rows(nodePtr, opPtr, 0, tPtr, xPtr, pPtr, 0, 0);
     const statusPtr = out(nNodes, 4);
     mod._ot_result_get_status(statusPtr);
@@ -212,27 +248,29 @@ export async function runTree(
     const doubles = (ptr: number, len: number) =>
       Array.from(mod.HEAPF64.subarray(ptr / 8, ptr / 8 + len));
     const checkpoints: TreeResult["checkpoints"] = {};
-    const cx = out(req.nY, 8);
-    const cp = out(req.nPars, 8);
+    const { endModel } = modelsOf(req);
+    const cx = out(Math.max(...req.models.map((m) => m.nY)), 8);
+    const cp = out(Math.max(...req.models.map((m) => m.nPars)), 8);
     const oc = out(2, 8);
     for (let k = 0; k < nNodes; k++) {
       if (!(req.flags[k] & OT_NODE_CHECKPOINT)) continue;
+      const { nY, nPars } = req.models[endModel[k]];
       if (mod._ot_result_get_checkpoint(k, cx, cp, 0, 0, oc) === 0) {
-        checkpoints[k] = { x: doubles(cx, req.nY), p: doubles(cp, req.nPars) };
+        checkpoints[k] = { x: doubles(cx, nY), p: doubles(cp, nPars) };
       }
     }
     return {
       node: ints(nodePtr, n),
       op: ints(opPtr, n),
       tLocal: doubles(tPtr, n),
-      x: doubles(xPtr, n * req.nY),
-      p: doubles(pPtr, n * req.nPars),
+      x: doubles(xPtr, nx),
+      p: doubles(pPtr, np),
       status: ints(statusPtr, nNodes),
       checkpoints,
     };
   } finally {
     mod._ot_result_free();
-    if (handle >= 0) mod._ot_model_remove(handle);
+    for (const handle of handles) mod._ot_model_remove(handle);
     for (const ptr of ptrs) mod._free(ptr);
     for (const idx of fnIdxs) mod.removeFunction(idx);
   }
