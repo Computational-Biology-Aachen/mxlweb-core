@@ -197,6 +197,8 @@ export async function runAdjoint(
 ): Promise<AdjointRun> {
   const adjoint = await runTreeAdjoint(mod, req, compile);
   try {
+    // a failed solve has no rows to weight: backward throws its node's error
+    if (adjoint.result.status.some((s) => s < 0)) adjoint.backward([]);
     const rows = rowCotangents(
       req,
       adjoint.result,

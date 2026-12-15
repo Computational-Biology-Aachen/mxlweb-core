@@ -319,6 +319,31 @@ describe("adjointGradient", () => {
     expect(ok.gradient.grad.length).toBe(tree.req.nWrt);
   });
 
+  it("rejects with the failed node's error, not its missing rows", async () => {
+    // x' = k x^2 from 4 blows up at t = 0.25
+    const m = buildModel({
+      variables: { x: { rhs: "k * x * x", initial: 4 } },
+      parameters: { k: 1 },
+      fns: {},
+    });
+    const tree = adjointTree(
+      { s: { simulate: { kind: "timeCourse", tEval: [0, 2] } } },
+      {
+        modelFor: (edits: ModelEdit[]) => editedModel(m, edits, undefined),
+        solver: { method: "radau5", rtol: 1e-8, atol: 1e-8 },
+      },
+    );
+    const failed = inProcessPool().runAdjoint(tree.req, {
+      observables: tree.observables,
+      scenarioOf: tree.order.map((p) => p.node.id),
+      cotangents: { s: { time: [2], values: { x: [1] } } },
+    });
+    await expect(failed).rejects.toMatchObject({
+      name: "AdjointNodeFailedError",
+      message: expect.stringContaining("node 0"),
+    });
+  });
+
   it("refuses an unknown name", () => {
     const tree = adjointTree({ s: { simulate } }, opts);
     expect(() =>
