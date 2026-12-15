@@ -724,6 +724,7 @@ function handleJacobianChunk(
   postProgress({
     requestId: req.requestId,
     backend: "lm",
+    ...(info === FIT_CANCELLED ? { budgetSpent: true } : {}),
     nfev: mod._jacobian_get_nfev(),
     residualNorm: mod._jacobian_get_residual_norm(),
     params,

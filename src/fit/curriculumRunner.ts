@@ -40,7 +40,20 @@ export type CurriculumRunSettings = {
    * solver failure, mirroring jax/train.py's `perturb_model`: each entry is
    * nudged by `N(0, perturbationScale * (abs(value) + 1e-12))`. */
   perturbationScale: number;
+  /** Wall-clock budget of a chunk in ms (default {@link DEFAULT_CHUNK_BUDGET_MS}),
+   * on sessions that honour it (`FitInitResult.cancellable`): a chunk stops
+   * once it is spent, so Stop frees the session instead of terminating the
+   * worker. A chunk cut short without improving doubles it for the rest of
+   * the run (up to {@link MAX_CHUNK_BUDGET_DOUBLINGS} times), so a model too
+   * slow for one step per budget still progresses; only at that cap does
+   * such a chunk count towards `patienceChunks`. One that overran it (the
+   * session terminated the worker) doubles it too and restarts the stage
+   * from the last good parameters; at the cap it is a solver error. */
+  chunkBudgetMs?: number;
 };
+
+export const DEFAULT_CHUNK_BUDGET_MS = 1000;
+export const MAX_CHUNK_BUDGET_DOUBLINGS = 5;
 
 export type CurriculumRunHandlers = {
   /** FIT_INIT itself failed (a config problem, e.g. no fit targets) — not
@@ -105,6 +118,13 @@ export function runCurriculumFit(
   let lastGoodPars = initialPars;
   let stageMaxIterations = stages[0].maxIterations;
   let stageCutoffT = resolveCutoffT(stages[0], tEnd, minT);
+  // kept across stages: how slow the model is doesn't change with the stage
+  let budgetDoublings = 0;
+
+  function chunk(maxIterations: number, settings: CurriculumRunSettings) {
+    const base = settings.chunkBudgetMs ?? DEFAULT_CHUNK_BUDGET_MS;
+    session.chunk(maxIterations, base * 2 ** budgetDoublings);
+  }
 
   function perturb(pars: number[], settings: CurriculumRunSettings): number[] {
     return pars.map(
@@ -176,14 +196,24 @@ export function runCurriculumFit(
           finalStageBudget(stages, settings.maxFunctionEvaluations),
         )
       : Math.min(settings.chunkMaxfev, stageMaxIterations);
-    session.chunk(Math.max(budget, 0));
+    chunk(Math.max(budget, 0), settings);
   });
 
   session.onProgress((progress) => {
     if (cancelled) return;
     const settings = getSettings();
 
+    const atCap = budgetDoublings >= MAX_CHUNK_BUDGET_DOUBLINGS;
+
     if (progress.err) {
+      // The chunk overran its budget and took the worker with it. Maybe one
+      // evaluation is just slow: same parameters, more time. At the cap it
+      // counts as a solver failure.
+      if (progress.budgetSpent && !atCap) {
+        budgetDoublings += 1;
+        retryCurrentStage(lastGoodPars, settings);
+        return;
+      }
       consecutiveErrors += 1;
       if (consecutiveErrors > settings.maxConsecutiveSolverErrors) {
         if (stageIndex + 1 < stages.length) {
@@ -207,18 +237,25 @@ export function runCurriculumFit(
     });
     if (progress.intermediate) return;
 
+    // nfev is the session's running total and every chunk, a cut one too,
+    // evaluates at least once: the nfev budgets below always end a stage.
+    const improvement = Number.isFinite(bestResidual)
+      ? (bestResidual - progress.residualNorm) / bestResidual
+      : Infinity;
+    const improved = improvement > settings.minDelta;
+    if (improved) bestResidual = progress.residualNorm;
+    // cut by the wall clock before getting anywhere: the budget was too short, not the fit stalled
+    const cutShort = progress.budgetSpent === true && !improved;
+    if (cutShort && !atCap) budgetDoublings += 1;
+
     if (isFinal) {
       const finalBudget = finalStageBudget(
         stages,
         settings.maxFunctionEvaluations,
       );
-      const improvement = Number.isFinite(bestResidual)
-        ? (bestResidual - progress.residualNorm) / bestResidual
-        : Infinity;
-      if (improvement > settings.minDelta) {
-        bestResidual = progress.residualNorm;
+      if (improved) {
         staleChunks = 0;
-      } else {
+      } else if (!cutShort || atCap) {
         staleChunks += 1;
       }
       const stalled = staleChunks >= settings.patienceChunks;
@@ -237,7 +274,7 @@ export function runCurriculumFit(
         !stalled &&
         budget > 0
       ) {
-        session.chunk(budget);
+        chunk(budget, settings);
       } else {
         session.free();
         handlers.onDone({ stalled });
@@ -249,7 +286,7 @@ export function runCurriculumFit(
         stageMaxIterations - progress.nfev,
       );
       if (!progress.done && !reachedBudget && budget > 0) {
-        session.chunk(budget);
+        chunk(budget, settings);
       } else {
         const next = stageIndex + 1;
         handlers.onStageAdvance?.(next, stages.length);

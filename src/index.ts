@@ -394,6 +394,10 @@ export interface FitProgress {
    * ordinary (non-intermediate) `FitProgress` a `FitChunkRequest` itself
    * resolves with. Absent (not just `false`) on every other report. */
   intermediate?: boolean;
+  /** True when {@link FitChunkRequest.budgetMs} cut the chunk short
+   * (`done: false`): it ran out of wall clock, not of `maxIterations`. With
+   * `err`: it overran the budget and `FitSession` terminated the worker. */
+  budgetSpent?: boolean;
 }
 
 export interface FitFreeRequest {

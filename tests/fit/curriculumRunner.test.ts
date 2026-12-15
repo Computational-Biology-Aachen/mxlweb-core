@@ -36,6 +36,7 @@ class FakeFitSession {
   static instances: FakeFitSession[] = [];
   initCalls: { dataT: number[]; pars: number[] }[] = [];
   chunkCalls: number[] = [];
+  chunkBudgets: Array<number | undefined> = [];
   freeCalls = 0;
   cancelCalls = 0;
   initHandlers: Handler<{
@@ -63,8 +64,9 @@ class FakeFitSession {
       pars: req.pars,
     });
   }
-  chunk(n: number) {
+  chunk(n: number, budgetMs?: number) {
     this.chunkCalls.push(n);
+    this.chunkBudgets.push(budgetMs);
   }
   free() {
     this.freeCalls += 1;
@@ -84,7 +86,11 @@ class FakeFitSession {
 vi.mock("../../src/workers/fitSession", () => ({ FitSession: FakeFitSession }));
 
 // Imported after the mock so runCurriculumFit picks up FakeFitSession.
-const { runCurriculumFit } = await import("../../src/fit/curriculumRunner");
+const {
+  DEFAULT_CHUNK_BUDGET_MS,
+  MAX_CHUNK_BUDGET_DOUBLINGS,
+  runCurriculumFit,
+} = await import("../../src/fit/curriculumRunner");
 
 function makeConfig(): FitConfig {
   return {
@@ -259,5 +265,141 @@ describe("runCurriculumFit — live settings", () => {
     });
 
     expect(onDone).toHaveBeenCalledWith({ stalled: false });
+  });
+});
+
+describe("runCurriculumFit — chunk wall-clock budget", () => {
+  /** A chunk the budget cut short (`FitProgress.budgetSpent`). */
+  const cut = (nfev: number, residualNorm: number) => ({
+    nfev,
+    residualNorm,
+    params: [1],
+    done: false,
+    budgetSpent: true,
+  });
+
+  it("passes chunkBudgetMs (default 1 s) with every chunk", () => {
+    FakeFitSession.instances.length = 0;
+    const stages: CurriculumStage[] = [
+      { cutoffT: Infinity, maxIterations: 1000 },
+    ];
+    const settings = baseSettings();
+    runCurriculumFit(makeConfig(), [1], stages, () => settings, noopHandlers());
+    const session = FakeFitSession.instances.at(-1)!;
+    session.fireInit({ ok: true, initialResidualNorm: 5 });
+    settings.chunkBudgetMs = 250;
+    session.fireProgress({
+      nfev: 10,
+      residualNorm: 4,
+      params: [1],
+      done: false,
+    });
+    expect(session.chunkBudgets).toEqual([DEFAULT_CHUNK_BUDGET_MS, 250]);
+  });
+
+  it("doubles the budget on chunks cut short without improving, and only counts them as stale at the cap", () => {
+    FakeFitSession.instances.length = 0;
+    const stages: CurriculumStage[] = [
+      { cutoffT: Infinity, maxIterations: 100_000 },
+    ];
+    const settings = {
+      ...baseSettings(),
+      maxFunctionEvaluations: 100_000,
+      patienceChunks: 2,
+      chunkBudgetMs: 100,
+    };
+    const onDone = vi.fn();
+    runCurriculumFit(
+      makeConfig(),
+      [1],
+      stages,
+      () => settings,
+      noopHandlers({ onDone }),
+    );
+    const session = FakeFitSession.instances.at(-1)!;
+    session.fireInit({ ok: true, initialResidualNorm: 5 });
+    let nfev = 0;
+    // the first report sets the best residual
+    session.fireProgress(cut((nfev += 1), 5));
+    for (let i = 0; i < MAX_CHUNK_BUDGET_DOUBLINGS - 1; i++) {
+      session.fireProgress(cut((nfev += 1), 5));
+    }
+    expect(onDone).not.toHaveBeenCalled();
+    // a cut chunk that improves counts as progress and keeps the budget
+    session.fireProgress(cut((nfev += 1), 4));
+    session.fireProgress(cut((nfev += 1), 4));
+    expect(onDone).not.toHaveBeenCalled();
+    expect(session.chunkBudgets).toEqual([
+      100, 100, 200, 400, 800, 1600, 1600, 3200,
+    ]);
+    // at the cap a cut chunk without improvement is stale: patience ends the fit
+    session.fireProgress(cut((nfev += 1), 4));
+    expect(onDone).not.toHaveBeenCalled();
+    session.fireProgress(cut(nfev + 1, 4));
+    expect(onDone).toHaveBeenCalledWith({ stalled: true });
+    expect(Math.max(...session.chunkBudgets.map(Number))).toBe(
+      100 * 2 ** MAX_CHUNK_BUDGET_DOUBLINGS,
+    );
+  });
+
+  it("ends a non-final stage on its nfev budget even if every chunk is cut", () => {
+    FakeFitSession.instances.length = 0;
+    const stages: CurriculumStage[] = [
+      { cutoffT: 2, maxIterations: 3 },
+      { cutoffT: Infinity, maxIterations: 100 },
+    ];
+    const onStageAdvance = vi.fn();
+    runCurriculumFit(
+      makeConfig(),
+      [1],
+      stages,
+      () => baseSettings(),
+      noopHandlers({ onStageAdvance }),
+    );
+    const session = FakeFitSession.instances.at(-1)!;
+    session.fireInit({ ok: true, initialResidualNorm: 5 });
+    session.fireProgress(cut(1, 5));
+    session.fireProgress(cut(2, 5));
+    expect(onStageAdvance).not.toHaveBeenCalled();
+    session.fireProgress(cut(3, 5));
+    expect(onStageAdvance).toHaveBeenCalledWith(1, 2);
+    expect(session.initCalls.at(-1)!.dataT.length).toBe(5);
+  });
+
+  it("restarts an overrun stage with twice the budget, and fails it at the cap", () => {
+    FakeFitSession.instances.length = 0;
+    const settings = {
+      ...baseSettings(),
+      chunkBudgetMs: 100,
+      maxConsecutiveSolverErrors: 0,
+    };
+    const onRunError = vi.fn();
+    runCurriculumFit(
+      makeConfig(),
+      [1],
+      [{ cutoffT: Infinity, maxIterations: 1000 }],
+      () => settings,
+      noopHandlers({ onRunError }),
+    );
+    const session = FakeFitSession.instances.at(-1)!;
+    session.fireInit({ ok: true, initialResidualNorm: 5 });
+    const overrun = {
+      nfev: 0,
+      residualNorm: 0,
+      params: [],
+      done: true,
+      budgetSpent: true,
+      err: { message: "overran" },
+    };
+    for (let i = 0; i < MAX_CHUNK_BUDGET_DOUBLINGS; i++) {
+      session.fireProgress(overrun);
+      // unperturbed: the parameters aren't at fault
+      expect(session.initCalls.at(-1)!.pars).toEqual([1]);
+      session.fireInit({ ok: true, initialResidualNorm: 5 });
+    }
+    expect(session.chunkBudgets).toEqual([100, 200, 400, 800, 1600, 3200]);
+    expect(onRunError).not.toHaveBeenCalled();
+    session.fireProgress(overrun);
+    expect(onRunError).toHaveBeenCalledWith("overran");
   });
 });

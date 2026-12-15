@@ -33,7 +33,8 @@ const FREE_GRACE_MS = 1000;
  * Chunks with a `budgetMs` (on a {@link FitInitResult.cancellable} session)
  * stop themselves once it is spent; one overrunning it by 2× + 1 s (a stuck
  * solve: the budget is polled between evaluations) terminates the worker
- * and reports an error. `cancel()` sends no more chunks: between chunks or
+ * and reports an error with `budgetSpent`; `init()` then starts a new worker.
+ * `cancel()` sends no more chunks: between chunks or
  * during a budgeted one it frees the session (FIT_FREE) and then ends the
  * worker, otherwise (an init or an unbudgeted chunk running) it terminates
  * the worker outright.
@@ -51,6 +52,10 @@ export class FitSession {
   private initHandlers = new Set<(r: FitInitResult) => void>();
 
   constructor() {
+    this.spawn();
+  }
+
+  private spawn() {
     if (!isBrowser) return;
     this.worker = new Worker(fitWorkerUrl, { type: "module" });
     // the worker appends "/wasm/..." itself, so hand it the base path without the trailing slash
@@ -122,7 +127,9 @@ export class FitSession {
         : never
       : never,
   ) {
-    if (!this.worker || this.closing) return;
+    if (this.closing) return;
+    if (!this.worker) this.spawn(); // an overrun ended the last one
+    if (!this.worker) return;
     this.cancellable = false;
     this.running = "unbounded";
     this.worker.postMessage({
@@ -138,16 +145,17 @@ export class FitSession {
    */
   chunk(maxIterations: number, budgetMs?: number) {
     if (!this.worker || this.closing) return;
+    const budget = this.cancellable ? budgetMs : undefined;
     const req: FitChunkRequest & { type: string } = {
       type: "FIT_CHUNK",
       requestId: this.requestId,
       maxIterations,
-      ...(budgetMs === undefined ? {} : { budgetMs }),
+      ...(budget === undefined ? {} : { budgetMs: budget }),
     };
     this.worker.postMessage(req);
-    if (budgetMs !== undefined && this.cancellable) {
+    if (budget !== undefined) {
       this.running = "budgeted";
-      this.arm(2 * budgetMs + 1000, () => this.overrun());
+      this.arm(2 * budget + 1000, () => this.overrun());
     } else {
       this.running = "unbounded";
     }
@@ -165,6 +173,7 @@ export class FitSession {
       params: [],
       done: true,
       reason: "error",
+      budgetSpent: true,
       err: {
         message: "A fit chunk overran its time budget; the fit was stopped.",
         hints: ["A single simulation may be stuck: try a stiff solver."],
