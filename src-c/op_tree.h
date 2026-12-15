@@ -184,8 +184,9 @@ typedef struct {
   int n_ops;
   const int *op_code;
   const int *op_flags; /* OT_FLAG_*, NULL: all 0 */
-  /* -1, or (a taped INTEGRATE only) an offset into dargs of 2 n_wrt doubles: dτ_start/dθ,
-   * then dτ_end/dθ of a moving step boundary. NULL: all -1. */
+  /* -1, or (an INTEGRATE only) an offset into dargs of 2 n_wrt doubles: dτ_start/dθ, then
+   * dτ_end/dθ of a moving step boundary. ot_run shifts S by f dτ at both ends (rows inside
+   * the op carry the start shift, not the end's); ot_backward the transpose. NULL: all -1. */
   const int *op_tau;
   const int *op_iarg;  /* offset into iargs */
   const int *op_darg;  /* offset into dargs */

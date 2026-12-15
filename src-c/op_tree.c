@@ -94,17 +94,18 @@ static int check_op(const OtModel *M, const OtTree *T, const OtOptions *opt, int
   if (code < 0 || code >= OT_N_OPS) return OT_BAD_TREE;
   const int fl = T->op_flags ? T->op_flags[o] : 0, tau = T->op_tau ? T->op_tau[o] : -1;
   if (!taped) {
-    if (fl != 0 || tau != -1) return OT_UNSUPPORTED;
+    if (fl != 0) return OT_UNSUPPORTED;
   } else {
     /* all or none (v1): every INTEGRATE / STEADY is taped, nothing else is flagged */
     if (fl != ((code == OT_INTEGRATE || code == OT_STEADY) ? OT_FLAG_TAPE : 0))
       return OT_UNSUPPORTED;
-    if (tau != -1) {
-      if (code != OT_INTEGRATE) return OT_UNSUPPORTED;
-      if (tau < 0 || tau + 2 * opt->n_wrt > T->n_dargs) return OT_BAD_TREE;
-      for (int k = 0; k < 2 * opt->n_wrt; k++)
-        if (!isfinite(T->dargs[tau + k])) return OT_BAD_TREE;
-    }
+  }
+  if (tau != -1) {
+    /* a moving step boundary: forward shifts (ot_run) or their transpose (ot_backward) */
+    if (code != OT_INTEGRATE) return OT_UNSUPPORTED;
+    if (tau < 0 || tau + 2 * opt->n_wrt > T->n_dargs) return OT_BAD_TREE;
+    for (int k = 0; k < 2 * opt->n_wrt; k++)
+      if (!isfinite(T->dargs[tau + k])) return OT_BAD_TREE;
   }
   const int need_grad = opt->n_wrt > 0 || taped;
   if (ia < 0 || ia > T->n_iargs || da < 0 || da > T->n_dargs) return OT_BAD_TREE;
@@ -1089,6 +1090,35 @@ static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, in
   return 0;
 }
 
+/* S -= f(x) dτ (sign -1) or S += f(x) dτ (sign +1) at the clock: S is in wrt space after
+ * unpack (the chain applied), so the update is per direction r. */
+static void shift_by_rhs(Exec *E, const OtModel *M, State *s, const double *dtau, double sign) {
+  const int n = s->n_y, w = s->n_wrt;
+  double *f = E->z;
+  M->rhs(n, s->clock, s->x, f, s->p);
+  for (int r = 0; r < w; r++) {
+    const double c = sign * dtau[r];
+    if (c == 0.0) continue;
+    for (int i = 0; i < n; i++) s->S[(size_t)r * n + i] += c * f[i];
+  }
+}
+
+/* integrate_op with a moving step boundary's shifts (op_tau): S -= f(x_start) dτ_start
+ * before, so the op's grid rows carry it, and S += f(x_end) dτ_end after the rows, so a row
+ * exactly on the end is the left limit (MxlPy ForwardCarrier.integrate). Every path of
+ * integrate_op (the zero-length step too) goes through here. */
+static int integrate_shifted(Exec *E, const OtModel *M, State *s, int node, int o, int record) {
+  const OtTree *T = E->T;
+  const int tau = T->op_tau ? T->op_tau[o] : -1;
+  if (tau < 0 || s->n_wrt == 0) return integrate_op(E, M, s, node, o, record);
+  const double *dtau = T->dargs + tau;
+  shift_by_rhs(E, M, s, dtau, -1.0);
+  const int rc = integrate_op(E, M, s, node, o, record);
+  if (rc != 0) return rc;
+  shift_by_rhs(E, M, s, dtau + s->n_wrt, 1.0);
+  return 0;
+}
+
 /* integrate_op of a taped run: values only, through the op's own discrete-adjoint tape
  * (a fresh IVP from the carried state at the clock), which also gives the grid rows. */
 static int integrate_taped(Exec *E, const OtModel *M, State *s, int o, int record) {
@@ -1354,7 +1384,8 @@ static int run_node(Exec *E, int k, State *s) {
         rows_clear(rows);
         break;
       case OT_INTEGRATE:
-        rc = E->tape ? integrate_taped(E, M, s, o, record) : integrate_op(E, M, s, k, o, record);
+        rc = E->tape ? integrate_taped(E, M, s, o, record)
+                    : integrate_shifted(E, M, s, k, o, record);
         simulated = 1;
         break;
       case OT_STEADY:
