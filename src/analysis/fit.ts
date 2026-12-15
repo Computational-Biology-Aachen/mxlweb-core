@@ -27,6 +27,7 @@ import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import type { Segment, SegmentNode, SegmentOp } from "./executor.js";
 import {
   DEFAULT_SS_TOL,
+  fromChain,
   lowerPieces,
   makeStructure,
   type Piece,
@@ -111,21 +112,6 @@ function reason(c: FitCondition, theta: string[]): string | undefined {
     return `initial values are fitted (${fittedInitial.join(", ")})`;
   }
   return undefined;
-}
-
-/** The scenarios of `id`'s `from` chain, root first. */
-function chainOf(c: FitCondition): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (let at: string | undefined = c.scenario; at !== undefined;) {
-    if (seen.has(at)) throw new Error(`a cycle of \`from\` at "${at}"`);
-    seen.add(at);
-    const s: Scenario | undefined = c.scenarios[at];
-    if (!s) throw new Error(`unknown scenario "${at}"`);
-    out.unshift(at);
-    at = s.from;
-  }
-  return out;
 }
 
 /** `s` recording at the local times `local` (MxlPy `_conditions._retimed`). */
@@ -281,7 +267,7 @@ export function buildTreeFit(
       return;
     }
     try {
-      const chain = chainOf(c);
+      const chain = fromChain(c.scenarios, c.scenario);
       const parameter = (k: string) => c.model.parameters.get(k)?.value;
       const bound = bindDurations(
         Object.fromEntries(chain.map((k) => [k, c.scenarios[k]])),

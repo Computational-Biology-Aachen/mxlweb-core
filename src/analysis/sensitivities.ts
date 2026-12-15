@@ -20,7 +20,7 @@ import {
 } from "../backends/wasm/opTree.js";
 import { Base, gradient } from "../mathml/index.js";
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
-import { durationGradient } from "./durations.js";
+import { durationRow } from "./durations.js";
 import {
   applySet,
   type DurationTerm,
@@ -31,14 +31,14 @@ import {
 } from "./executor.js";
 import { evaluate } from "./expr.js";
 import {
+  fromChain,
   initialValuesAt,
   lowerPieces,
-  makeStructure,
   type Piece,
   rootStart,
   segmentOf,
-  stableKey,
   type Structure,
+  structureTable,
 } from "./pieces.js";
 import { bindDurations, lower, type SetOp } from "./tree.js";
 import type { ModelEdit, Scenario, Simulation } from "./types.js";
@@ -50,23 +50,6 @@ export interface SensitivityOptions {
   solver: SolverSettings;
   /** The analysis' default simulation. */
   simulate?: Simulation;
-}
-
-/** Structures by edit list, ids in first-use order (as host.ts). */
-function structureTable(modelFor: (edits: ModelEdit[]) => ModelBuilderBase) {
-  const byKey = new Map<string, Structure>();
-  const byId: Structure[] = [];
-  const structureFor = (edits: ModelEdit[]): Structure => {
-    const key = stableKey(edits);
-    let s = byKey.get(key);
-    if (!s) {
-      s = makeStructure(modelFor(edits), byId.length);
-      byKey.set(key, s);
-      byId.push(s);
-    }
-    return s;
-  };
-  return { byId, structureFor };
 }
 
 /** The scenarios lowered with sensitivity grids and moving boundaries. */
@@ -379,18 +362,6 @@ function setWithRows(
   return { state, s: sens, chain };
 }
 
-/** The scenarios of `run`'s `from` chain, root first. */
-function chainOf(scenarios: Record<string, Scenario>, run: string): string[] {
-  const out: string[] = [];
-  for (let at: string | undefined = run; at !== undefined;) {
-    if (out.includes(at)) throw new Error(`a cycle of \`from\` at "${at}"`);
-    if (!scenarios[at]) throw new Error(`Unknown scenario "${at}"`);
-    out.unshift(at);
-    at = scenarios[at].from;
-  }
-  return out;
-}
-
 /**
  * Forward sensitivities of scenario `run` w.r.t. `wrt` (parameters, or
  * variables for their initial values), as MxlPy's
@@ -407,7 +378,7 @@ export async function forwardChain(
   wrt: string[],
   opts: SensitivityOptions & { runTree: RunTree },
 ): Promise<ForwardCall[]> {
-  const ids = chainOf(scenarios, run);
+  const ids = fromChain(scenarios, run);
   const { rootPieces, structures } = sensitivityPieces(
     Object.fromEntries(ids.map((k) => [k, scenarios[k]])),
     opts,
@@ -438,7 +409,6 @@ export async function forwardChain(
       .filter((k) => s0.parNames.includes(k) && !own.includes(k))
       .sort(),
   ];
-  const nWrt = wrt.length;
   let carried: Carried = {
     state: s0.defaults,
     s: wrt.map(() => s0.varNames.map(() => 0)),
@@ -529,22 +499,13 @@ export async function forwardChain(
     // the output offset moves on by the node's moving run ends
     const moved = own(p.endTerms);
     if (moved.length > 0) {
-      const row = offsetSens
-        ? [...offsetSens]
-        : new Array<number>(nWrt).fill(0);
-      for (const term of moved) {
-        const g = durationGradient(term, {
-          model: s0.id,
-          parNames: s0.parNames,
-          p: start.p,
-          fixed: sets,
-        });
-        for (const [name, d] of g) {
-          const q = s0.parNames.indexOf(name);
-          pSens.forEach((pRow, r) => (row[r] += d * pRow[q]));
-        }
-      }
-      offsetSens = row;
+      const row = durationRow(
+        moved,
+        { model: s0.id, parNames: s0.parNames, p: start.p, fixed: sets },
+        pSens,
+      );
+      const prev = offsetSens;
+      offsetSens = prev ? row.map((v, r) => v + prev[r]) : row;
     }
     offset = cp.offset ?? offset;
   }

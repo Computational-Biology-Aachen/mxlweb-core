@@ -60,3 +60,22 @@ export function durationGradient(
   });
   return out;
 }
+
+/**
+ * D (the sum of `terms`) / dθ: each term's {@link durationGradient} times
+ * the root's dp/dθ (`pSens`, θ rows over `root.parNames`).
+ */
+export function durationRow(
+  terms: DurationTerm[],
+  root: { model: number; parNames: string[]; p: number[]; fixed: Set<string> },
+  pSens: number[][],
+): number[] {
+  const out = pSens.map(() => 0);
+  for (const term of terms) {
+    for (const [name, d] of durationGradient(term, root)) {
+      const q = root.parNames.indexOf(name);
+      pSens.forEach((pRow, r) => (out[r] += d * pRow[q]));
+    }
+  }
+  return out;
+}

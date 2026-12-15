@@ -137,6 +137,40 @@ export function makeStructure(model: ModelBuilderBase, id: number): Structure {
   };
 }
 
+/** Structures by edit list (`modelFor`), ids in first-use order. */
+export function structureTable(
+  modelFor: (edits: ModelEdit[]) => ModelBuilderBase,
+): { byId: Structure[]; structureFor: (edits: ModelEdit[]) => Structure } {
+  const byKey = new Map<string, Structure>();
+  const byId: Structure[] = [];
+  const structureFor = (edits: ModelEdit[]): Structure => {
+    const key = stableKey(edits);
+    let s = byKey.get(key);
+    if (!s) {
+      s = makeStructure(modelFor(edits), byId.length);
+      byKey.set(key, s);
+      byId.push(s);
+    }
+    return s;
+  };
+  return { byId, structureFor };
+}
+
+/** The scenarios of `run`'s `from` chain, root first. */
+export function fromChain(
+  scenarios: Record<string, Scenario>,
+  run: string,
+): string[] {
+  const out: string[] = [];
+  for (let at: string | undefined = run; at !== undefined;) {
+    if (out.includes(at)) throw new Error(`a cycle of \`from\` at "${at}"`);
+    if (!scenarios[at]) throw new Error(`Unknown scenario "${at}"`);
+    out.unshift(at);
+    at = scenarios[at].from;
+  }
+  return out;
+}
+
 /**
  * The run-clock times a forward or adjoint run records for an integrate op
  * from `start` (MxlPy `_native_tree._forward_grid`, `ForwardCarrier`): every

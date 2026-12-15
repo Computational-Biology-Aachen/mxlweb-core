@@ -23,12 +23,10 @@ import {
 import type { Frame } from "./ops.js";
 import {
   lowerPieces,
-  makeStructure,
   type Piece,
   rootStart,
   segmentOf,
-  stableKey,
-  type Structure,
+  structureTable,
 } from "./pieces.js";
 import type { TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario } from "./types.js";
@@ -70,18 +68,7 @@ export async function executeTrees(
   roots: TreeNode[],
   opts: HostOptions,
 ): Promise<Map<string, ScenarioOutcome>> {
-  const structures = new Map<string, Structure>();
-  const byId: Structure[] = [];
-  const structureFor = (edits: ModelEdit[]): Structure => {
-    const key = stableKey(edits);
-    let s = structures.get(key);
-    if (!s) {
-      s = makeStructure(opts.modelFor(edits), byId.length);
-      structures.set(key, s);
-      byId.push(s);
-    }
-    return s;
-  };
+  const { byId, structureFor } = structureTable(opts.modelFor);
   const { pieces, rootPieces } = lowerPieces(
     roots,
     structureFor,

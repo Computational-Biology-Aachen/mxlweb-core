@@ -35,7 +35,7 @@ import type {
   SegmentResult,
   SegmentRow,
 } from "./executor.js";
-import { durationGradient } from "./durations.js";
+import { durationRow } from "./durations.js";
 
 /** One op-tree call, e.g. through a worker (pool.ts) or headless (opTree.ts `runTree`). */
 export type RunTree = (req: TreeRequest) => Promise<TreeResult>;
@@ -487,27 +487,21 @@ export function lowerSegment(
 
   // moving step boundaries: their rows after every op's dargs (MxlPy `fill_tau`)
   const opTau = req.opCode.map(() => -1);
+  // an adjoint's root dp/dθ is its identity block, so one chain rule serves both
   const row = (terms: DurationTerm[], k: number): number[] | undefined => {
     if (terms.length === 0) return undefined;
     const b = rootOf[k];
-    const out = new Array<number>(nWrt).fill(0);
-    for (const term of terms) {
-      const g = durationGradient(term, {
-        model: nodes[rootNode[b]].model,
-        parNames: parNames[nodes[rootNode[b]].model],
+    const m = nodes[rootNode[b]].model;
+    return durationRow(
+      terms,
+      {
+        model: m,
+        parNames: parNames[m],
         p: segment.roots[b].p,
         fixed: setOnPath[k],
-      });
-      for (const [name, d] of g) {
-        if (adjoint) {
-          out[b * names.length + nameIdx.get(name)!] += d;
-        } else {
-          const q = parNames[nodes[rootNode[b]].model].indexOf(name);
-          rootPSens[b].forEach((pRow, r) => (out[r] += d * pRow[q]));
-        }
-      }
-    }
-    return out;
+      },
+      rootPSens[b],
+    );
   };
   for (const { o, k, moving } of taus) {
     let start = row(moving.start, k);
