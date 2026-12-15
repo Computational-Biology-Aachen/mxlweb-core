@@ -73,13 +73,6 @@ export interface TreeFitWire {
   opDarg: number[];
   iargs: number[];
   dargs: number[];
-  /**
-   * Per op -1, or (an INTEGRATE) the offset into `dargs` of its moving step
-   * boundary's dτ_start/dθ then dτ_end/dθ (2 · nTheta doubles, thetaNames
-   * order; op_tree.h `op_tau`). Omitted: no moving boundaries. `buildTreeFit`
-   * doesn't lower expression durations yet.
-   */
-  opTau?: number[];
   /** Each root's x / p in its start model, concatenated in root order. */
   rootX: number[];
   rootP: number[];
@@ -209,7 +202,7 @@ export async function initTreeFit(
         wire.opCode.length,
         i32(wire.opCode),
         0,
-        wire.opTau ? i32(wire.opTau) : 0,
+        0,
         i32(wire.opIarg),
         i32(wire.opDarg),
         wire.iargs.length,
