@@ -28,6 +28,7 @@ import {
   segmentOf,
   structureTable,
 } from "./pieces.js";
+import { nearestRows } from "./nearest.js";
 import type { TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario } from "./types.js";
 
@@ -192,12 +193,7 @@ function assemble(piece: Piece, returnRhs: boolean): Frame {
       picked = run;
       times = run.map(() => meta.offset);
     } else if (meta.keep) {
-      picked = meta.keep.map((k) => {
-        let best = run[0];
-        for (const r of run)
-          if (Math.abs(r.t - k) < Math.abs(best.t - k)) best = r;
-        return best;
-      });
+      picked = nearestRows(run, meta.keep);
       times = meta.keep.map((k) => k + meta.offset);
     } else {
       picked = run;
