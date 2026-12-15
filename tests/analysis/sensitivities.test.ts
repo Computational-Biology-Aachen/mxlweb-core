@@ -104,7 +104,8 @@ describe("adjointGradient", () => {
   const cotangent = { time: tEval, values: { x: [1, 0.5, -0.25, 2, 1.5] } };
   const simulate = { kind: "timeCourse" as const, tEval };
   // MxlPy scenario_pullback (Native Radau, rtol = atol 1e-10,
-  // discrete_adjoint) of the same model, scenario and cotangents
+  // discrete_adjoint) of the same model, scenario and cotangents (the last
+  // two also within 6e-8 of its central differences)
   const cases: Array<{
     name: string;
     assigned?: boolean;
@@ -142,6 +143,20 @@ describe("adjointGradient", () => {
       assigned: true,
       scenario: { parameters: { u: 0.3 }, simulate },
       mxlpy: [10.738805159671948, 0, 2.734319992388594],
+    },
+    {
+      // x0 reads the set k, not θ_k
+      name: "x0 = 8k, a root setting k",
+      assigned: true,
+      scenario: { parameters: { k: 0.9 }, simulate },
+      mxlpy: [0, 3.0737772047648577, 1.983600515711628],
+    },
+    {
+      // d x0 / dk passes on to u through k's value
+      name: "x0 = 8k, a root setting k = 2u + 0.1",
+      assigned: true,
+      scenario: { parameters: { k: "2 * param.u + 0.1" }, simulate },
+      mxlpy: [0, 64.61364193115007, 4.1989174401504235],
     },
   ];
 
@@ -194,12 +209,6 @@ describe("adjointGradient", () => {
     });
     const want = cases[1].mxlpy.map((g, i) => g + cases[2].mxlpy[i]);
     got.forEach((g, i) => expect(g).toBeCloseTo(want[i], 8));
-  });
-
-  it("refuses a root setting a parameter an initial assignment reads", async () => {
-    await expect(
-      gradientOf({ parameters: { k: 0.9 }, simulate }, true),
-    ).rejects.toThrow(/sets "k", which the initial assignments of "x" read/);
   });
 
   it("refuses an unknown name", () => {

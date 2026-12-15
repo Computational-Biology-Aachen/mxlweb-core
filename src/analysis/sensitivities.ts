@@ -186,12 +186,16 @@ export function adjointGradient(
 /**
  * VJP of a root's leading `set` + `initialise` (`rootStart`), as MxlPy's
  * `_set_values_vjp`: from the cotangents at the root's start (θ by name,
- * λ by variable) to `wrt`. A set parameter cuts θ's own name and passes
- * its cotangent on to what its value reads, a set variable likewise its λ;
- * the initial values' λ goes to a variable's own name and, through initial
- * assignments (d x0 / dp by central differences, as MxlPy's
- * `_chain_factors`), to the parameters they read. Throws for a parameter
- * the root sets that an initial assignment reads.
+ * λ by variable) to `wrt`. The initial values are computed at the new
+ * parameters, so the untouched variables' λ first reaches the parameters
+ * through the initial assignments (d x0 / dp at the new parameters, by
+ * central differences as MxlPy's `_chain_factors`): a parameter the root
+ * leaves alone takes it directly, a set one adds it to its in-force θ.
+ * A set parameter then cuts θ's own name and passes that cotangent on to
+ * what its value reads, a set variable likewise its λ. What the values put
+ * on the state before the set reaches `wrt` as the initial values' λ does
+ * (the root's start is its initial values): to a variable's own name and
+ * through the initial assignments.
  */
 function rootVjp(
   p: Piece,
@@ -203,15 +207,55 @@ function rootVjp(
   const op = p.rootSet!;
   if (op.post) throw new Error(`${p.node.id}: a root's set with post values`);
   const before = s.defaults;
-  const thetaIn = new Map(theta);
-  const lamIn = new Map(lam);
-  for (const k of Object.keys(op.parameters)) thetaIn.delete(k);
-  for (const k of Object.keys(op.variables)) lamIn.set(k, 0);
   const add = (m: Map<string, number>, k: string, d: number) =>
     m.set(k, (m.get(k) ?? 0) + d);
+  const setParameters = new Set(Object.keys(op.parameters));
+  // λ of the initialised values the set leaves alone
+  const untouched = new Map(lam);
+  for (const k of Object.keys(op.variables)) untouched.set(k, 0);
+  const assigned = s.varNames.filter(
+    (k) => s.model.variables.get(k)?.value instanceof Base,
+  );
+  const { parameters } = applySet(before, op, (pars) =>
+    initialValuesAt(s, pars),
+  );
+  const slopes = new Map<string, Map<string, number>>();
+  /** Σ_x weight_x d x0 / d p_k at the new parameters (assigned x only). */
+  const throughInitial = (k: string, weight: Map<string, number>) => {
+    if (!parameters.has(k)) return 0;
+    if (!assigned.some((x) => weight.get(x))) return 0;
+    let slope = slopes.get(k);
+    if (!slope) {
+      const value = parameters.get(k)!;
+      const h = value !== 0 ? 1e-3 * Math.abs(value) : 1e-3;
+      const up = initialValuesAt(s, new Map(parameters).set(k, value + h));
+      const down = initialValuesAt(s, new Map(parameters).set(k, value - h));
+      slope = new Map(
+        assigned.map((x) => [x, (up.get(x)! - down.get(x)!) / (2 * h)]),
+      );
+      slopes.set(k, slope);
+    }
+    let d = 0;
+    for (const x of assigned) d += (weight.get(x) ?? 0) * slope.get(x)!;
+    return d;
+  };
+  const out = new Map<string, number>();
+  for (const k of wrt) {
+    if (!setParameters.has(k)) {
+      out.set(
+        k,
+        (theta.get(k) ?? 0) +
+          (untouched.get(k) ?? 0) +
+          throughInitial(k, untouched),
+      );
+    }
+  }
+  // the set values, weighted by their in-force cotangents
+  const onBefore = new Map<string, number>();
   const sets = [
     ...Object.entries(op.parameters).map(
-      ([k, v]) => [theta.get(k) ?? 0, v] as const,
+      ([k, v]) =>
+        [(theta.get(k) ?? 0) + throughInitial(k, untouched), v] as const,
     ),
     ...Object.entries(op.variables).map(
       ([k, v]) => [lam.get(k) ?? 0, v] as const,
@@ -220,46 +264,13 @@ function rootVjp(
   for (const [weight, v] of sets) {
     if (weight === 0 || typeof v === "number") continue;
     for (const [scope, name, d] of valueGradient(v, before)) {
-      add(scope === "param" ? thetaIn : lamIn, name, weight * d);
+      add(scope === "param" ? out : onBefore, name, weight * d);
     }
   }
-  const out = new Map<string, number>();
   for (const k of wrt) {
-    out.set(k, (thetaIn.get(k) ?? 0) + (lamIn.get(k) ?? 0));
+    add(out, k, (onBefore.get(k) ?? 0) + throughInitial(k, onBefore));
   }
-  const assigned = s.varNames.filter(
-    (k) => s.model.variables.get(k)?.value instanceof Base && lamIn.get(k),
-  );
-  if (assigned.length === 0) return out;
-  const { parameters } = applySet(before, op, (pars) =>
-    initialValuesAt(s, pars),
-  );
-  const read = (k: string, h: number) => {
-    const shifted = new Map(parameters).set(k, parameters.get(k)! + h);
-    return initialValuesAt(s, shifted);
-  };
-  const columns = new Set([
-    ...wrt.filter((k) => parameters.has(k)),
-    ...Object.keys(op.parameters),
-  ]);
-  for (const k of columns) {
-    const value = parameters.get(k)!;
-    const h = value !== 0 ? 1e-3 * Math.abs(value) : 1e-3;
-    const up = read(k, h);
-    const down = read(k, -h);
-    let d = 0;
-    for (const x of assigned) {
-      d += (lamIn.get(x)! * (up.get(x)! - down.get(x)!)) / (2 * h);
-    }
-    if (d === 0) continue;
-    if (k in op.parameters) {
-      throw new Error(
-        `${p.node.id}: sets "${k}", which the initial assignments of ${assigned.map((x) => `"${x}"`).join(", ")} read: their adjoint isn't supported`,
-      );
-    }
-    add(out, k, d);
-  }
-  return out;
+  return new Map(wrt.map((k) => [k, out.get(k) ?? 0]));
 }
 
 /** One forward call of a scenario chain: its node's piece, wire and result. */
