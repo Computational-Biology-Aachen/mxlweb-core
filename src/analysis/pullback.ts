@@ -3,7 +3,7 @@
  * onto names: the host side of `TreeAdjoint.backward` for a wire of
  * `lowerSegment(..., { mode: "adjoint" })`, as MxlPy's `NativeTree._cotangents`
  * (`adjoint_sensitivities/_native_tree.py`). `runTreeAdjoint` stays the
- * low-level API. Internal: not exported from `./analysis` until a site uses it.
+ * low-level API. `./analysis` exports `rowCotangents`.
  */
 import { modelsOf, OT, type TreeRequest } from "../backends/wasm/opTree.js";
 import type { TreeResult } from "../backends/wasm/opTree.js";

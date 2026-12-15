@@ -6,8 +6,8 @@
  * `adjoint_sensitivities._native_tree.native_tree`) make, built on the
  * values lowering (tree.ts, pieces.ts) and `lowerSegment`. A root's leading
  * `edit` + `initialise` (and, forward, a `from` child's leading `set`) run
- * on the host, with their chain rule. Internal: not exported from
- * `./analysis` until a site uses it.
+ * on the host, with their chain rule. `./analysis` exports the adjoint
+ * side (`adjointTree`, `adjointGradient`); the forward chain stays internal.
  */
 import type {
   AdjointGradient,

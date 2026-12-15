@@ -23,3 +23,10 @@ export {
   type ValidationResult,
 } from "./run.js";
 export * from "./fit.js";
+export {
+  adjointGradient,
+  adjointTree,
+  type AdjointTree,
+  type SensitivityOptions,
+} from "./sensitivities.js";
+export { rowCotangents, type Cotangent } from "./pullback.js";
