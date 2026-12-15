@@ -6,7 +6,7 @@
  * `runtimeForSolver`).
  *
  * The vector's models are built in TS (vectorSegment.ts) and its tree
- * lowered by `lowerSegment(..., { adjoint: true })` alone: the switches'
+ * lowered by `lowerSegment(..., { mode: "adjoint" })` alone: the switches'
  * default rows, the moving boundaries' `opTau` rows and the roots' dp/dθ
  * seeds are its own (θ: every parameter per root). Cotangents are per row in
  * its op's model: variables by index, then derived values in the order of
@@ -74,7 +74,7 @@ const METHODS = [
 const SKIPPED: Record<string, string> = {};
 
 /**
- * The vector on the wire: `lowerSegment(..., { adjoint: true })`, θ every
+ * The vector on the wire: `lowerSegment(..., { mode: "adjoint" })`, θ every
  * parameter per root. The vector's θ = `wrt` feeds each root's parameter of
  * its name and each switch default of it, so its gradient sums those blocks
  * ({@link wrtGradient}).
@@ -88,7 +88,7 @@ function adjointWire(v: AdjointVector, solver: number) {
     v.solver_atol,
   );
   const wire = lowerSegment(segment, v.name, {
-    adjoint: true,
+    mode: "adjoint",
     derived: names.map((k) => Object.keys(v.models[k].derived)),
   });
   const rootModels = wire.parent.flatMap((p, k) =>

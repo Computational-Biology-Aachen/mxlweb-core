@@ -6,8 +6,9 @@
  * model current at the op; constants travel as (index, value) pairs. Every
  * structure of the segment is its own model handle; a `switch` op is
  * OT_SWITCH. The executor runs values only; `lowerSegment` with
- * `Segment.wrt` also lowers the sensitivity functions, for the op-tree fit
- * (fit.ts) and forward analyses, and with `adjoint` a taped run's wire
+ * `mode` `fit` / `forward` also lowers the sensitivity functions over
+ * `Segment.wrt`, for the op-tree fit (fit.ts) and forward analyses, and
+ * `adjoint` a taped run's wire
  * (sensitivities.ts).
  */
 import {
@@ -88,43 +89,45 @@ export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
   });
 }
 
-/** What {@link lowerSegment} lowers besides values. */
+/**
+ * What a wire lowers (`LowerOptions.mode`):
+ * - `values`: the executor's run (no `Segment.wrt`).
+ * - `fit`: a tree fit over `Segment.wrt`: every model carries its
+ *   sensitivity functions, its parameter directions the parameters θ feeds,
+ *   in θ's order, so `aug_direct` applies where θ feeds one of its
+ *   parameters each; a switch's added names get dp/dθ rows of 0.
+ * - `forward`: a forward analysis over `Segment.wrt`, as MxlPy's
+ *   `run_forward`: directions per model (`Segment.directions`, then
+ *   `switched_wrt`), a switch's added names their default rows
+ *   (`forward_switch_rows`), the roots' S / dp/dθ seeds and `opTau` rows.
+ * - `adjoint`: a taped run's wire (treeAdjoint.ts), as MxlPy's adjoint
+ *   `Lowering`: θ is every parameter name of the segment's models per root
+ *   ("root:name", `theta`; no `Segment.wrt`), each root's dp/dθ its
+ *   identity block, a switch's added parameter a unit row of its root's
+ *   block, and moving step boundaries `opTau` rows; the roots' host-side
+ *   starts are pulled back by the caller.
+ */
+export type LowerMode = "values" | "fit" | "forward" | "adjoint";
+
+/** What {@link lowerSegment} lowers. */
 export interface LowerOptions {
-  /**
-   * A taped run's wire (treeAdjoint.ts), as MxlPy's adjoint `Lowering`: θ is
-   * every parameter name of the segment's models per root ("root:name",
-   * `theta`), each root's dp/dθ its identity block, a switch's added
-   * parameter a unit row of its root's block, and moving step boundaries
-   * `opTau` rows; the roots' host-side starts are pulled back by the caller.
-   */
-  adjoint?: boolean;
-  /**
-   * A forward analysis' wire (`Segment.wrt`), as MxlPy's `run_forward`:
-   * directions per model (`Segment.directions`, then `switched_wrt`), a
-   * switch's added names their default rows (`forward_switch_rows`), the
-   * roots' S / dp/dθ seeds and `opTau` rows. Without it, `Segment.wrt`
-   * lowers a tree fit.
-   */
-  forward?: boolean;
+  /** The wire's kind (default `values`), see {@link LowerMode}. */
+  mode?: LowerMode;
   /** Per model, derived values its rows carry (fit targets, cotangents). */
   derived?: string[][];
 }
 
 /**
- * The flat wire format of `segment` (op_tree.h `OtTree` + roots). With
- * `segment.wrt` every model carries its sensitivity functions (op_tree.h's
- * `OtModel`): in a fit its parameter directions are the parameters θ feeds,
- * in θ's order, so `aug_direct` applies where θ feeds one of its parameters
- * each, and a switch's added names get dp/dθ rows of 0; SET value functions
- * get their gradients, steady states the model's conserved totals. With
- * `forward` / `adjoint` see {@link LowerOptions}; an adjoint's models carry
- * what taped runs need: df/dx, its VJP over every parameter and the SET
- * value functions' gradients.
+ * The flat wire format of `segment` (op_tree.h `OtTree` + roots), as
+ * `mode` (see {@link LowerMode}). Sensitivity wires' models carry SET value
+ * functions' gradients, steady states the model's conserved totals; an
+ * adjoint's models carry what taped runs need: df/dx and its VJP over every
+ * parameter.
  */
 export function lowerSegment(
   segment: Segment,
-  requestId?: string,
-  options?: LowerOptions & { adjoint: true },
+  requestId: string,
+  options: LowerOptions & { mode: "adjoint" },
 ): TreeAdjointRequest;
 export function lowerSegment(
   segment: Segment,
@@ -134,7 +137,7 @@ export function lowerSegment(
 export function lowerSegment(
   segment: Segment,
   requestId = "",
-  { adjoint = false, forward = false, derived = [] }: LowerOptions = {},
+  { mode = "values", derived = [] }: LowerOptions = {},
 ): TreeRequest {
   const { nodes, solver } = segment;
   const solverId = OT_SOLVERS[solver.method];
@@ -144,18 +147,16 @@ export function lowerSegment(
     );
   }
   const wrt = segment.wrt ?? [];
-  if (adjoint && forward) {
-    throw new Error("A wire is either forward or adjoint");
-  }
-  if (adjoint && wrt.length > 0) {
+  const fit = mode === "fit";
+  const forward = mode === "forward";
+  const adjoint = mode === "adjoint";
+  if ((fit || forward) !== wrt.length > 0) {
     throw new Error(
-      "An adjoint differentiates every parameter (θ = root × parameter); Segment.wrt is for forward runs",
+      fit || forward
+        ? `A ${mode} wire needs Segment.wrt`
+        : `A ${mode} wire takes no Segment.wrt`,
     );
   }
-  if (forward && wrt.length === 0) {
-    throw new Error("A forward wire needs Segment.wrt");
-  }
-  const fit = !adjoint && !forward && wrt.length > 0;
   const varNames = segment.models.map((m) => m.getNames());
   const parNames = segment.models.map((m) => m.getParameterNames());
 

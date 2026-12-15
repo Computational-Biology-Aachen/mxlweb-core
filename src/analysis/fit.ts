@@ -491,7 +491,7 @@ export function buildTreeFit(
       const names = c.model.getParameterNames();
       return c.model.resolveParameters()[names.indexOf(k)];
     });
-  const req = lowerSegment(segment);
+  const req = lowerSegment(segment, "", { mode: "fit" });
   structures.forEach((s, m) => {
     const names = derivedNames[m];
     if (names.length > 0) {

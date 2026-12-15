@@ -1,7 +1,7 @@
 /**
  * Cotangents of scenario outputs onto a taped op tree's rows, and its θ back
  * onto names: the host side of `TreeAdjoint.backward` for a wire of
- * `lowerSegment(..., { adjoint: true })`, as MxlPy's `NativeTree._cotangents`
+ * `lowerSegment(..., { mode: "adjoint" })`, as MxlPy's `NativeTree._cotangents`
  * (`adjoint_sensitivities/_native_tree.py`). `runTreeAdjoint` stays the
  * low-level API. Internal: not exported from `./analysis` until a site uses it.
  */

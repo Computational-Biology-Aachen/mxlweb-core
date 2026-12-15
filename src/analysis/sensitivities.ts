@@ -106,7 +106,7 @@ export function adjointTree(
     return (opts.derived ?? []).filter((k) => own.has(k));
   });
   const req = lowerSegment(segment, opts.requestId ?? "adjoint", {
-    adjoint: true,
+    mode: "adjoint",
     derived,
   });
   return {
@@ -466,7 +466,7 @@ export async function forwardChain(
     segment.wrt = wrt;
     segment.directions = directions;
     const req = lowerSegment(segment, `forward-${p.node.id}`, {
-      forward: true,
+      mode: "forward",
     });
     const result = await opts.runTree(req);
     if (result.err) throw new Error(result.err.message);

@@ -163,7 +163,7 @@ export function fitWire(raw: FitVector, solver: number): TreeFitWire {
     v.solver_atol,
   );
   segment.wrt = v.theta;
-  const req = lowerSegment(segment);
+  const req = lowerSegment(segment, "", { mode: "fit" });
   const feeds = wrtFeeds(segment);
   names.forEach((k, m) => {
     const spec = v.models[k];

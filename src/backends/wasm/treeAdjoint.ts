@@ -36,7 +36,7 @@ const OT_TAPE_TOO_LARGE = -108;
 
 /**
  * A taped tree: `runTree`'s request, every model with its `adjoint`
- * functions (`lowerSegment(segment, id, { adjoint: true })`). With
+ * functions (`lowerSegment(segment, id, { mode: "adjoint" })`). With
  * `nWrt > 0` a switch's dargs carry its added names' dp/dθ rows, as for
  * forward sensitivities (op_tree.h OT_SWITCH).
  */
