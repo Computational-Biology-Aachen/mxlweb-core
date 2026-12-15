@@ -434,7 +434,15 @@ function canonTs(
               : null,
         });
         if (code === OT.SWITCH) current = iargs[0];
-        if (code === OT.INTEGRATE) pending.push(...dargs.slice(1));
+        if (code === OT.INTEGRATE) {
+          // an op recording its start (forward / adjoint grids) repeats the
+          // previous op's end: hosts keep that row once
+          for (const t of dargs.slice(1, 1 + iargs[0])) {
+            if (pending.length === 0 || t !== pending[pending.length - 1]) {
+              pending.push(t);
+            }
+          }
+        }
         if (code === OT.RESTART || code === OT.DISCARD) pending = [];
         if (code === OT.EMIT_STATE) {
           emits.shift();
