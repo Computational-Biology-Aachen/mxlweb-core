@@ -115,7 +115,18 @@ describe("expression step durations", () => {
       { a: { simulate: sim("2 * param.tau") } },
       (id) => (id === "tau" ? 2 : undefined),
     );
-    expect(scenarios.a.simulate).toEqual(sim(4));
+    expect(scenarios.a.simulate).toEqual({
+      kind: "protocol",
+      steps: [{ duration: 4, durationExpr: "2 * param.tau", set: { L: 2 } }],
+    });
+    // binding again re-evaluates the kept expression
+    const again = bindDurations(scenarios, (id) =>
+      id === "tau" ? 3 : undefined,
+    );
+    expect(again.scenarios.a.simulate).toEqual({
+      kind: "protocol",
+      steps: [{ duration: 6, durationExpr: "2 * param.tau", set: { L: 2 } }],
+    });
   });
 
   it("can't read a parameter the scenario chain sets, nor a fitted one", () => {
@@ -133,7 +144,7 @@ describe("expression step durations", () => {
       bindDurations({ a: { simulate: sim("param.tau") } }, value, {
         fitted: ["tau"],
       }),
-    ).toThrow(/fitted parameter "tau"/);
+    ).toThrow(/step duration "param.tau" reads the fitted parameter "tau"/);
   });
 });
 

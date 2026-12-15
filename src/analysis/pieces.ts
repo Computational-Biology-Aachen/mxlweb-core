@@ -6,13 +6,19 @@
  * shifts and output offsets are computed here, so executors only integrate.
  * Internal: not exported from `./analysis`.
  */
+import type { Base } from "../mathml/index.js";
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
-import type {
-  SegmentOp,
-  SegmentRow,
-  SolverSettings,
-  State,
-  SwitchOp,
+import {
+  applySet,
+  type DurationTerm,
+  type Segment,
+  type SegmentNode,
+  type SegmentOp,
+  type SegmentRoot,
+  type SegmentRow,
+  type SolverSettings,
+  type State,
+  type SwitchOp,
 } from "./executor.js";
 import { integrateGrid, type SetOp, type TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario } from "./types.js";
@@ -56,6 +62,8 @@ export interface Piece {
   /** A root scenario's leading `initialise`. */
   rootSet?: SetOp;
   startOffset: number;
+  /** The output offset's moving terms at its end: its children start there. */
+  endTerms: DurationTerm[];
   children: Piece[];
   checkpoint: boolean;
   start?: { x: number[]; p: number[]; offset: number };
@@ -85,7 +93,7 @@ export const zip = (names: string[], values: number[]) =>
  * `Executor._edit`): each of `to`'s variables / parameters comes from the
  * one of the same name in `from` (a parameter only ever from a parameter),
  * or is added at `to`'s default. Values: with sensitivities, lowerSegment
- * appends the default rows (zero; an added fitted parameter is refused).
+ * appends the default rows.
  */
 export function switchGather(
   from: Pick<Structure, "varNames" | "parNames">,
@@ -130,15 +138,42 @@ export function makeStructure(model: ModelBuilderBase, id: number): Structure {
 }
 
 /**
+ * The run-clock times a forward or adjoint run records for an integrate op
+ * from `start` (MxlPy `_native_tree._forward_grid`, `ForwardCarrier`): every
+ * op records its start too. With `steps`, `Simulator`'s points (`steps`
+ * intervals; MxlPy's carrier takes `steps` points there).
+ */
+export function sensitivityGrid(
+  op: { tEnd: number; steps?: number; tEval?: number[] },
+  start: number,
+): number[] {
+  let grid: number[];
+  if (op.tEval !== undefined) grid = [...op.tEval];
+  else if (op.steps !== undefined) grid = integrateGrid(op, start, true);
+  else grid = [op.tEnd];
+  if (grid.length === 0 || grid[0] !== start) grid.unshift(start);
+  if (grid[0] < start || grid.some((t, i) => i > 0 && t < grid[i - 1])) {
+    throw new Error("time points before the step's start or out of order");
+  }
+  if (grid[grid.length - 1] !== op.tEnd) {
+    throw new Error("time points that end before the step");
+  }
+  return grid;
+}
+
+/**
  * Cuts the trees `roots` into pieces: each node's ops as segment ops in the
  * structures `structureFor` gives per edit list (a `switch` names its
  * structure's id), its emits' metadata and output offsets. A root's leading
- * `edit` + `initialise` stay out of its ops (`rootSet`).
+ * `edit` + `initialise` stay out of its ops (`rootSet`). `sensitivities`:
+ * the grids forward and adjoint runs record ({@link sensitivityGrid}), and
+ * every integration's moving boundaries (`moving`, MxlPy `Lowering.node`).
  */
 export function lowerPieces(
   roots: TreeNode[],
   structureFor: (edits: ModelEdit[]) => Structure,
   solverFor: (scenario: Scenario) => SolverSettings,
+  { sensitivities = false }: { sensitivities?: boolean } = {},
 ): { pieces: Map<TreeNode, Piece>; rootPieces: Piece[] } {
   // Lower every node: edits become switch ops
   const pieces = new Map<TreeNode, Piece>();
@@ -148,6 +183,8 @@ export function lowerPieces(
     clock: number;
     first: boolean;
     offset: number;
+    /** The output offset's moving terms (MxlPy's `offset_terms`). */
+    terms: DurationTerm[];
   };
   const cut = (node: TreeNode, parent: Piece | undefined, w: Walk) => {
     const solver = solverFor(node.scenario);
@@ -173,6 +210,7 @@ export function lowerPieces(
       ops: [],
       emits: [],
       startOffset: w.offset,
+      endTerms: [],
       children: [],
       checkpoint: false,
       rows: [],
@@ -185,6 +223,8 @@ export function lowerPieces(
     // op_tree.h's SWITCH preconditions: no rows pending, no open push
     let pending = false;
     let depth = 0;
+    // the run clock's moving terms (MxlPy's `clock_terms`)
+    let clockTerms: DurationTerm[] = [];
     for (const op of ops) {
       switch (op.op) {
         case "edit": {
@@ -217,6 +257,7 @@ export function lowerPieces(
           w.clock = 0;
           w.first = true;
           pending = false;
+          clockTerms = [];
           piece.ops.push(op);
           break;
         case "integrate":
@@ -225,11 +266,28 @@ export function lowerPieces(
               `${node.id}: integrating back from ${w.clock} to ${op.tEnd}`,
             );
           }
-          piece.ops.push({
-            op: "integrate",
-            tEnd: op.tEnd,
-            grid: integrateGrid(op, w.clock, w.first),
-          });
+          if (sensitivities) {
+            const term = (expr: Base | undefined): DurationTerm[] =>
+              expr ? [{ expr, model: w.structure.id }] : [];
+            const base = depth === 0 ? w.terms : [];
+            clockTerms = term(op.end);
+            piece.ops.push({
+              op: "integrate",
+              tEnd: op.tEnd,
+              grid: sensitivityGrid(op, w.clock),
+              moving: {
+                start: [...base, ...term(op.start)],
+                end: [...base, ...clockTerms],
+                seeded: depth === 0,
+              },
+            });
+          } else {
+            piece.ops.push({
+              op: "integrate",
+              tEnd: op.tEnd,
+              grid: integrateGrid(op, w.clock, w.first),
+            });
+          }
           w.clock = op.tEnd;
           w.first = false;
           pending = true;
@@ -252,6 +310,7 @@ export function lowerPieces(
           });
           piece.ops.push({ op: "emit", shift });
           w.offset += shift;
+          if (!op.keep && depth === 0) w.terms = [...w.terms, ...clockTerms];
           pending = false;
           break;
         }
@@ -279,6 +338,7 @@ export function lowerPieces(
       }
     }
     piece.end = w.structure;
+    piece.endTerms = w.terms;
     for (const child of node.children) cut(child, piece, { ...w });
   };
   for (const root of roots) {
@@ -287,7 +347,110 @@ export function lowerPieces(
       clock: 0,
       first: true,
       offset: 0,
+      terms: [],
     });
   }
   return { pieces, rootPieces };
+}
+
+/** The model's initial values with these parameter values. */
+export function initialValuesAt(
+  s: Structure,
+  parameters: Map<string, number>,
+): Map<string, number> {
+  const changed = [...parameters].filter(
+    ([k, v]) => s.defaults.parameters.get(k) !== v,
+  );
+  if (changed.length === 0) return new Map(s.defaults.variables);
+  const m = s.model.clone();
+  for (const [k, v] of changed) {
+    m.updateParameter(k, { ...m.parameters.get(k)!, value: v });
+  }
+  return zip(s.varNames, m.resolveInitialValues());
+}
+
+/** A root piece's start: its leading `edit` + `initialise`, run on the host. */
+export function rootStart(p: Piece): SegmentRoot {
+  const s = p.structure;
+  let state: State;
+  try {
+    state = applySet(s.defaults, p.rootSet!, (pars) =>
+      initialValuesAt(s, pars),
+    );
+  } catch (e) {
+    throw new Error(
+      `${p.node.id}: ${e instanceof Error ? e.message : String(e)}`,
+      { cause: e },
+    );
+  }
+  return {
+    x: s.varNames.map((k) => state.variables.get(k)!),
+    p: s.parNames.map((k) => state.parameters.get(k)!),
+    offset: 0,
+  };
+}
+
+/**
+ * The segment of the pieces `roots` (each with its `start`) and their
+ * descendants `within` keeps, nodes in preorder (`order`): its models are
+ * the structures it reaches (`structures` by id), renumbered.
+ */
+export function segmentOf(
+  roots: Piece[],
+  structures: Structure[],
+  within: (p: Piece) => boolean = () => true,
+): { segment: Segment; order: Piece[] } {
+  const order: Piece[] = [];
+  const nodes: SegmentNode[] = [];
+  // structure id -> index into the segment's models
+  const local = new Map<number, number>();
+  const models: ModelBuilderBase[] = [];
+  const modelOf = (id: number) => {
+    let m = local.get(id);
+    if (m === undefined) {
+      local.set(id, (m = models.length));
+      models.push(structures[id].model);
+    }
+    return m;
+  };
+  const visit = (p: Piece, parent: number) => {
+    const k = order.length;
+    order.push(p);
+    nodes.push({
+      parent,
+      model: modelOf(p.structure.id),
+      ops: p.ops.map((o) =>
+        o.op === "switch"
+          ? { ...o, model: modelOf(o.model) }
+          : o.op === "integrate" && o.moving
+            ? {
+                ...o,
+                moving: {
+                  ...o.moving,
+                  start: o.moving.start.map((t) => ({
+                    ...t,
+                    model: modelOf(t.model),
+                  })),
+                  end: o.moving.end.map((t) => ({
+                    ...t,
+                    model: modelOf(t.model),
+                  })),
+                },
+              }
+            : o,
+      ),
+      checkpoint: p.checkpoint,
+    });
+    for (const c of p.children) if (within(c)) visit(c, k);
+  };
+  roots.forEach((r) => visit(r, -1));
+  return {
+    segment: {
+      models,
+      nodes,
+      roots: roots.map((r) => r.start!),
+      solver: roots[0].solver,
+    },
+    order,
+  };
 }

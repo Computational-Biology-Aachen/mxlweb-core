@@ -13,6 +13,11 @@ export interface ProtocolStep {
   set: Record<string, number>;
   /** Output intervals for this step; overrides `pointsPerStep`. */
   points?: number;
+  /**
+   * The expression `duration` was evaluated from (tree.ts `bindDurations`,
+   * MxlPy's `durationExpr`): its boundaries move with the parameters it reads.
+   */
+  durationExpr?: string;
 }
 
 /**

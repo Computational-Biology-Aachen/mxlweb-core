@@ -16,22 +16,19 @@ import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import {
   NODE_OK,
   NODE_SKIPPED,
-  applySet,
   type Executor,
-  type Segment,
-  type SegmentNode,
   type SegmentRow,
   type SolverSettings,
-  type State,
 } from "./executor.js";
 import type { Frame } from "./ops.js";
 import {
   lowerPieces,
   makeStructure,
   type Piece,
+  rootStart,
+  segmentOf,
   stableKey,
   type Structure,
-  zip,
 } from "./pieces.js";
 import type { TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario } from "./types.js";
@@ -52,22 +49,6 @@ export interface HostOptions {
   returnRhs?: boolean;
   /** Called when scenarios finish. */
   onProgress?: (done: number, total: number) => void;
-}
-
-/** The model's initial values with these parameter values. */
-function initialValuesAt(
-  s: Structure,
-  parameters: Map<string, number>,
-): Map<string, number> {
-  const changed = [...parameters].filter(
-    ([k, v]) => s.defaults.parameters.get(k) !== v,
-  );
-  if (changed.length === 0) return new Map(s.defaults.variables);
-  const m = s.model.clone();
-  for (const [k, v] of changed) {
-    m.updateParameter(k, { ...m.parameters.get(k)!, value: v });
-  }
-  return zip(s.varNames, m.resolveInitialValues());
 }
 
 async function mapLimited<T>(
@@ -120,25 +101,7 @@ export async function executeTrees(
 
   // Root starts: the leading initialise, here
   let ready: Piece[] = rootPieces.map((p) => {
-    const s = p.structure;
-    let state: State;
-    try {
-      state = applySet(s.defaults, p.rootSet!, (pars) =>
-        initialValuesAt(s, pars),
-      );
-    } catch (e) {
-      throw new Error(
-        `${p.node.id}: ${e instanceof Error ? e.message : String(e)}`,
-        {
-          cause: e,
-        },
-      );
-    }
-    p.start = {
-      x: s.varNames.map((k) => state.variables.get(k)!),
-      p: s.parNames.map((k) => state.parameters.get(k)!),
-      offset: 0,
-    };
+    p.start = rootStart(p);
     return p;
   });
 
@@ -151,39 +114,11 @@ export async function executeTrees(
   };
 
   const runSegment = async (segRoots: Piece[]) => {
-    const order: Piece[] = [];
-    const segNodes: SegmentNode[] = [];
-    // host structure id -> index into the segment's models
-    const local = new Map<number, number>();
-    const models: ModelBuilderBase[] = [];
-    const modelOf = (id: number) => {
-      let m = local.get(id);
-      if (m === undefined) {
-        local.set(id, (m = models.length));
-        models.push(byId[id].model);
-      }
-      return m;
-    };
-    const visit = (p: Piece, parent: number) => {
-      const k = order.length;
-      order.push(p);
-      segNodes.push({
-        parent,
-        model: modelOf(p.structure.id),
-        ops: p.ops.map((o) =>
-          o.op === "switch" ? { ...o, model: modelOf(o.model) } : o,
-        ),
-        checkpoint: p.checkpoint,
-      });
-      for (const c of p.children) if (!isSegmentRoot(c)) visit(c, k);
-    };
-    segRoots.forEach((r) => visit(r, -1));
-    const segment: Segment = {
-      models,
-      nodes: segNodes,
-      roots: segRoots.map((r) => r.start!),
-      solver: segRoots[0].solver,
-    };
+    const { segment, order } = segmentOf(
+      segRoots,
+      byId,
+      (c) => !isSegmentRoot(c),
+    );
     const res = await opts.executor.run(segment);
     order.forEach((p, k) => {
       p.status = res.status[k];

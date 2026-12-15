@@ -6,7 +6,7 @@
  * `discard`) integrates on its own clock from 0; recorded output is shifted by
  * the output offset, which moves on to the run's last output time.
  */
-import type { Base } from "../mathml/index.js";
+import { Add, type Base, Num } from "../mathml/index.js";
 import { evaluate, parse, refs } from "./expr.js";
 import type {
   ExpressionStep,
@@ -40,8 +40,20 @@ export type Op =
   | { op: "edit"; edits: ModelEdit[] }
   | SetOp
   | { op: "restart" }
-  /** Integrate to `tEnd` on the run's clock: `steps` intervals, or at `tEval`. */
-  | { op: "integrate"; tEnd: number; steps?: number; tEval?: number[] }
+  /**
+   * Integrate to `tEnd` on the run's clock: `steps` intervals, or at `tEval`.
+   * `start` / `end`: the op's boundaries on the run's clock as expressions
+   * over `param.<id>` (a protocol with expression durations, MxlPy's
+   * `IntegrateTo.start` / `end`); they move with the parameters they read.
+   */
+  | {
+      op: "integrate";
+      tEnd: number;
+      steps?: number;
+      tEval?: number[];
+      start?: Base;
+      end?: Base;
+    }
   /** Integrate to a steady state; the clock doesn't move. */
   | { op: "steady"; tol?: number }
   | { op: "push" }
@@ -118,6 +130,23 @@ function cumulative(xs: number[]): number[] {
   return xs.map((x) => (t += x));
 }
 
+/**
+ * The steps' ends τ_i = Σ_{j≤i} d_j on the run's clock as expressions, if a
+ * step has an expression duration (MxlPy `_switch_times.end_expressions`).
+ */
+function endExpressions(steps: ProtocolStep[]): Base[] | undefined {
+  if (!steps.some((s) => s.durationExpr !== undefined)) return undefined;
+  const terms: Base[] = [];
+  return steps.map((s) => {
+    terms.push(
+      s.durationExpr === undefined
+        ? new Num(s.duration)
+        : parse(s.durationExpr),
+    );
+    return new Add([...terms]);
+  });
+}
+
 /** The ops of one run, and the output times it keeps (MxlPy `_run_ops`). */
 function runOps(sim: Simulation, id: string): { ops: Op[]; keep?: number[] } {
   if (sim.kind === "timeCourse") {
@@ -136,6 +165,11 @@ function runOps(sim: Simulation, id: string): { ops: Op[]; keep?: number[] } {
   }
   const steps = numericSteps(sim.steps, id);
   const ends = cumulative(steps.map((s) => s.duration));
+  const moving = endExpressions(steps);
+  const bounds = (i: number) =>
+    moving
+      ? { ...(i > 0 ? { start: moving[i - 1] } : {}), end: moving[i] }
+      : {};
   const ops: Op[] = [];
   if (sim.tEval) {
     const grid = [...new Set([...ends, ...sim.tEval])].sort((a, b) => a - b);
@@ -148,6 +182,7 @@ function runOps(sim: Simulation, id: string): { ops: Op[]; keep?: number[] } {
           op: "integrate",
           tEnd: end,
           tEval: grid.filter((t) => t > start && t <= end),
+          ...bounds(i),
         },
       );
       start = end;
@@ -158,7 +193,12 @@ function runOps(sim: Simulation, id: string): { ops: Op[]; keep?: number[] } {
   steps.forEach((step, i) => {
     ops.push(
       { op: "set", parameters: { ...step.set }, variables: {} },
-      { op: "integrate", tEnd: ends[i], steps: step.points ?? perStep },
+      {
+        op: "integrate",
+        tEnd: ends[i],
+        steps: step.points ?? perStep,
+        ...bounds(i),
+      },
     );
   });
   return { ops };
@@ -310,8 +350,11 @@ export interface BindOptions {
 /**
  * `scenarios` (and `simulate`) with every expression step duration evaluated
  * at `parameter`'s values (the model's defaults), as MxlPy's
- * `_switch_times.bind_durations`. A duration reading a parameter its scenario
- * chain sets raises, as one reading a fitted parameter.
+ * `_switch_times.bind_durations`; each bound step keeps its expression
+ * (`durationExpr`), so forward and adjoint analyses move its boundaries
+ * (`lowerSegment`'s `opTau`). A duration reading a parameter its scenario
+ * chain sets raises (MxlPy too), as one reading a fitted parameter: a TS
+ * fit runs fixed step boundaries.
  */
 export function bindDurations(
   scenarios: Record<string, Scenario>,
@@ -324,15 +367,19 @@ export function bindDurations(
     forbidden: Set<string>,
     id: string,
   ): S => {
+    // a bound step binds again from its expression, as MxlPy's
+    const source = (step: ProtocolStep | ExpressionStep) =>
+      typeof step.duration === "string" ? step.duration : step.durationExpr;
     if (
       sim.kind !== "protocol" ||
-      sim.steps.every((s) => typeof s.duration === "number")
+      sim.steps.every((s) => source(s) === undefined)
     ) {
       return sim;
     }
     const steps = sim.steps.map((step) => {
-      if (typeof step.duration === "number") return step;
-      const expr = parse(step.duration);
+      const text = source(step);
+      if (text === undefined) return step;
+      const expr = parse(text);
       for (const path of refs(expr)) {
         const name = path.slice(1).join(".");
         if (path[0] !== "param") {
@@ -342,7 +389,7 @@ export function bindDurations(
         }
         if (fit.has(name)) {
           throw new Error(
-            `${id}: a step duration reads the fitted parameter "${name}"; fits over expression durations need MxlPy`,
+            `${id}: the step duration "${text}" reads the fitted parameter "${name}": its boundaries would move, and TS fits run fixed ones (MxlPy fits them)`,
           );
         }
         if (forbidden.has(name)) {
@@ -358,11 +405,9 @@ export function bindDurations(
         return v;
       });
       if (typeof duration !== "number") {
-        throw new Error(
-          `${id}: step duration "${step.duration}" is not a number`,
-        );
+        throw new Error(`${id}: step duration "${text}" is not a number`);
       }
-      return { ...step, duration };
+      return { ...step, duration, durationExpr: text };
     });
     return { ...sim, steps };
   };
