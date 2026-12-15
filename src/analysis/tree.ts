@@ -93,11 +93,21 @@ const values = (
     ]),
   );
 
+/**
+ * A step `bindDurations` evaluated: `durationExpr` is the expression its
+ * `duration` came from (MxlPy's `durationExpr`), whose boundaries move with
+ * the parameters it reads. Internal: bound scenarios carry it on their
+ * steps, the schema's `ProtocolStep` doesn't.
+ */
+interface BoundStep extends ProtocolStep {
+  durationExpr?: string;
+}
+
 /** The steps of a protocol with every duration a number. */
 function numericSteps(
-  steps: Array<ProtocolStep | ExpressionStep>,
+  steps: Array<BoundStep | ExpressionStep>,
   id: string,
-): ProtocolStep[] {
+): BoundStep[] {
   return steps.map((step) => {
     if (typeof step.duration !== "number") {
       throw new Error(`${id}: unbound step duration "${step.duration}"`);
@@ -134,7 +144,7 @@ function cumulative(xs: number[]): number[] {
  * The steps' ends τ_i = Σ_{j≤i} d_j on the run's clock as expressions, if a
  * step has an expression duration (MxlPy `_switch_times.end_expressions`).
  */
-function endExpressions(steps: ProtocolStep[]): Base[] | undefined {
+function endExpressions(steps: BoundStep[]): Base[] | undefined {
   if (!steps.some((s) => s.durationExpr !== undefined)) return undefined;
   const terms: Base[] = [];
   return steps.map((s) => {
@@ -368,8 +378,10 @@ export function bindDurations(
     id: string,
   ): S => {
     // a bound step binds again from its expression, as MxlPy's
-    const source = (step: ProtocolStep | ExpressionStep) =>
-      typeof step.duration === "string" ? step.duration : step.durationExpr;
+    const source = (step: BoundStep | ExpressionStep) =>
+      typeof step.duration === "string"
+        ? step.duration
+        : (step as BoundStep).durationExpr;
     if (
       sim.kind !== "protocol" ||
       sim.steps.every((s) => source(s) === undefined)
@@ -407,7 +419,8 @@ export function bindDurations(
       if (typeof duration !== "number") {
         throw new Error(`${id}: step duration "${text}" is not a number`);
       }
-      return { ...step, duration, durationExpr: text };
+      const bound: BoundStep = { ...step, duration, durationExpr: text };
+      return bound;
     });
     return { ...sim, steps };
   };
