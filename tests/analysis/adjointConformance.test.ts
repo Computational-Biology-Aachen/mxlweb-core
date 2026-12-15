@@ -241,6 +241,7 @@ describe("op-tree adjoint conformance vectors", () => {
     const bad: string[] = [];
     const adjoint = await runTreeAdjoint(radau, wire, compile);
     let tapeBytes: number;
+    let adjointOut: unknown;
     let cot: number[][];
     try {
       const { result } = adjoint;
@@ -291,7 +292,9 @@ describe("op-tree adjoint conformance vectors", () => {
         return;
       }
 
-      const { grad, rootLambda } = adjoint.backward(cot);
+      const out = adjoint.backward(cot);
+      adjointOut = out;
+      const { grad, rootLambda } = out;
       v.wrt.forEach((k, q) => {
         if (!close(grad[q], v.expected.gradient[k])) {
           bad.push(`dL/d${k}: ${grad[q]} vs ${v.expected.gradient[k]}`);
@@ -312,6 +315,27 @@ describe("op-tree adjoint conformance vectors", () => {
       adjoint.free();
     }
     expect(bad).toEqual([]);
+
+    // just under the tapes' total: the backward re-records op by op, the same
+    // gradient (or one op alone is over it, as mxl-solvers' test_op_tree)
+    if (tapeBytes > 0) {
+      const under = await runTreeAdjoint(
+        radau,
+        { ...wire, maxTapeBytes: tapeBytes * 0.999 },
+        compile,
+      );
+      try {
+        let same: ReturnType<typeof under.backward> | undefined;
+        try {
+          same = under.backward(cot);
+        } catch (e) {
+          expect(e).toBeInstanceOf(TapeTooLargeError);
+        }
+        if (same) expect(same).toEqual(adjointOut);
+      } finally {
+        under.free();
+      }
+    }
 
     // one integration alone over the tape limit
     if (tapeBytes > 0) {

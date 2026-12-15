@@ -49,7 +49,7 @@ export interface TreeAdjointRequest extends TreeRequest {
    * dτ_start/dθ, then dτ_end/dθ of a moving step boundary. Default: all -1.
    */
   opTau?: number[];
-  /** Bytes the integration tapes may hold together (<= 0: no limit, the default); above it the backward re-records them one at a time. */
+  /** Bytes the integration tapes may hold together (default `DEFAULT_MAX_TAPE_BYTES`, as MxlPy's `Native`; <= 0: no limit); above it the backward re-records them one at a time. */
   maxTapeBytes?: number;
 }
 
@@ -64,6 +64,9 @@ export class OpTreeAdjointError extends Error {
     this.name = new.target.name;
   }
 }
+
+/** The default tape limit (1 GiB), as MxlPy's `Native.max_tape_bytes`. */
+export const DEFAULT_MAX_TAPE_BYTES = 2 ** 30;
 
 /** One integration's tape alone exceeds `maxTapeBytes` (OT_TAPE_TOO_LARGE). */
 export class TapeTooLargeError extends OpTreeAdjointError {}
@@ -183,7 +186,7 @@ export async function runTreeAdjoint(
       req.atol,
       req.nmax,
       req.nWrt,
-      req.maxTapeBytes ?? 0,
+      req.maxTapeBytes ?? DEFAULT_MAX_TAPE_BYTES,
     );
     if (rc !== 0) throw adjointError("the taped op-tree run failed", rc, -1);
     result = readTreeResult(mod, req);
