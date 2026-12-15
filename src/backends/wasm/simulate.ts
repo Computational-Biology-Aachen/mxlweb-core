@@ -3,6 +3,7 @@
  * runtime was loaded: wasmWorker.ts runs it in a browser Worker, nodeLoader.ts
  * makes it usable headless.
  */
+import { OT_SOLVERS, runtimeForSolver } from "./opTree.js";
 import type { SimulationRequest } from "../../index.js";
 import type {
   CvodeModule,
@@ -32,9 +33,10 @@ export function wasmSolver(method: string): WasmSolver {
   return method as WasmSolver;
 }
 
-/** Which Emscripten runtime (static/wasm/<runtime>.wasm) a method runs in. */
+/** Which Emscripten runtime (static/wasm/<runtime>.wasm) a method runs in:
+ * the op tree's rule, by its solver id ({@link runtimeForSolver}). */
 export function runtimeFor(method: string): Runtime {
-  return wasmSolver(method).startsWith("cvode_") ? "cvode" : "radau5";
+  return runtimeForSolver(OT_SOLVERS[wasmSolver(method)]);
 }
 
 type RunFn = (

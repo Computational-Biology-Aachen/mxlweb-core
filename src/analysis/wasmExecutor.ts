@@ -1,6 +1,6 @@
 /**
  * The C executor: each segment is one `ot_run_tree` call of mxl-solvers'
- * op-tree executor in radau5.wasm (backends/wasm/opTree.ts). SET expressions
+ * op-tree executor in radau5.wasm or cvode.wasm (backends/wasm/opTree.ts). SET expressions
  * over `init.` / `param.` are compiled by the model's codegen into value
  * functions (`buildWatValues`, op_tree.h's pre / post functions) of the
  * model current at the op; constants travel as (index, value) pairs. Every
@@ -117,7 +117,7 @@ export function lowerSegment(
   const solverId = OT_SOLVERS[solver.method];
   if (solverId === undefined) {
     throw new Error(
-      `"${solver.method}" doesn't run in the op-tree executor (radau5.wasm runs ${Object.keys(OT_SOLVERS).join(", ")})`,
+      `"${solver.method}" doesn't run in the op-tree executor (methods: ${Object.keys(OT_SOLVERS).join(", ")})`,
     );
   }
   const nWrt = segment.wrt?.length ?? 0;

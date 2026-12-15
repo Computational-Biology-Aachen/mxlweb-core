@@ -85,8 +85,9 @@ export interface TreeFitOptions {
   simulate?: Simulation;
 }
 
-/** The solvers radau5.wasm runs in an op tree. */
-export type TreeFitSolver = "radau5" | "dop853" | "dopri5" | "lsoda";
+/** The solvers of an op-tree fit (CVODE's in cvode.wasm, the rest in radau5.wasm). */
+export type TreeFitSolver =
+  "radau5" | "dop853" | "dopri5" | "lsoda" | "cvode_bdf" | "cvode_adams";
 
 /**
  * Per-condition problems come back in `rejected`; a call that can't be right
@@ -215,7 +216,7 @@ export function buildTreeFit(
   const solverId = OT_SOLVERS[solver.method];
   if (solverId === undefined) {
     throw new Error(
-      `"${solver.method}" doesn't run in the op-tree fit (radau5.wasm runs ${Object.keys(OT_SOLVERS).join(", ")})`,
+      `"${solver.method}" doesn't run in the op-tree fit (methods: ${Object.keys(OT_SOLVERS).join(", ")})`,
     );
   }
   const ssTol = options.ssTol ?? DEFAULT_SS_TOL;

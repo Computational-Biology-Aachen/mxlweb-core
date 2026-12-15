@@ -18,7 +18,9 @@
  *   3. Post SimulationResult
  *
  * A `{type: "opTree"}` message (opTree.ts `TreeRequest`) runs one call of the
- * op-tree executor on radau5.wasm instead and posts a `TreeResult`.
+ * op-tree executor instead and posts a `TreeResult`: on cvode.wasm (a superset
+ * of radau5.wasm) for a CVODE solver id, else on radau5.wasm
+ * (`runtimeForSolver`).
  */
 
 import type {
@@ -30,18 +32,24 @@ import {
   compileModel,
   loadCvode,
   loadRadau,
-  RuntimeSlot,
+  RuntimeSlots,
   type EmscriptenModule,
-  type SimulationModule,
 } from "./wasmLoader.js";
-import { runTree, type TreeRequest, type TreeResult } from "./opTree.js";
+import {
+  runTree,
+  runtimeForSolver,
+  type TreeRequest,
+  type TreeResult,
+} from "./opTree.js";
 import { runtimeFor, simulate } from "./simulate.js";
 export {}; // make it a module
 
 let basePath = "";
-// Rebuilt after a trap (RuntimeSlot), so a trapped solve can't poison the next
-const radau = new RuntimeSlot<EmscriptenModule>(() => loadRadau(basePath));
-const cvode = new RuntimeSlot<SimulationModule>(() => loadCvode(basePath));
+// Each rebuilt after a trap (RuntimeSlot), so a trapped solve can't poison the next
+const slots = new RuntimeSlots<EmscriptenModule>({
+  radau5: () => loadRadau(basePath),
+  cvode: () => loadCvode(basePath),
+});
 
 function postError(requestId: string, err: SimulationError) {
   postMessage({ time: [], values: [], requestId, err } as SimulationResult);
@@ -50,15 +58,17 @@ function postError(requestId: string, err: SimulationError) {
 onmessage = async function (event: MessageEvent) {
   if (event.data.type === "__INIT__") {
     basePath = event.data.basePath || "";
-    radau.drop();
-    void radau.get();
+    slots.radau5.drop();
+    slots.cvode.drop();
+    void slots.radau5.get().catch(() => {}); // reported by the first request
     return;
   }
 
   if (event.data.type === "opTree") {
     const req = event.data as TreeRequest;
     try {
-      const result = await radau.run((m) =>
+      const slot = slots.slot(runtimeForSolver(req.solverId));
+      const result = await slot.run((m) =>
         runTree(m, req, (wat) => compileModel(wat, m, basePath)),
       );
       postMessage({ ...result, requestId: req.requestId } as TreeResult);
@@ -74,9 +84,9 @@ onmessage = async function (event: MessageEvent) {
   const req = event.data as SimulationRequest;
   const { requestId } = req;
   const runtime = runtimeFor(req.method);
-  const slot = runtime === "cvode" ? cvode : radau;
+  const slot = slots.slot(runtime);
 
-  let mod: SimulationModule | null;
+  let mod: EmscriptenModule | null;
   try {
     mod = await slot.get();
   } catch (e) {
@@ -91,7 +101,6 @@ onmessage = async function (event: MessageEvent) {
         "Check the browser console for fetch errors",
       ],
     });
-    if (runtime === "cvode") cvode.drop(); // retry on the next request
     return;
   }
 

@@ -1,12 +1,8 @@
 /**
  * mxl-solvers' op-tree conformance vectors (tests/vendor/conformance, vendored
- * by its scripts/vendor.sh) through the C executor in radau5.wasm
- * (`wasmExecutor`), at the vector's solver tolerances.
- *
- * radau5.wasm stubs CVODES (no_cvodes.c), so the CVODE runs are skipped; the
- * C and MxlPy runners still cover them. SKIPPED pins the exact list, so a new
- * CVODE vector fails here until it is acknowledged (or the op-tree executor
- * is linked into cvode.wasm).
+ * by its scripts/vendor.sh) through the C executor (`wasmExecutor`), at the
+ * vector's solver tolerances: CVODE runs in cvode.wasm, every other solver in
+ * radau5.wasm (`runtimeForSolver`), as the worker routes them.
  *
  * The vectors' test models (models.c) are mirrored in TS from each vector's
  * `definition` (or each of its `models`, for the ones that switch structure;
@@ -23,9 +19,10 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { type Executor, wasmExecutor } from "../../src/analysis/index.js";
 import {
   compileModelNode,
+  loadCvodeNode,
   loadRadauNode,
 } from "../../src/backends/wasm/nodeLoader.js";
-import { runTree } from "../../src/backends/wasm/opTree.js";
+import { runTree, runtimeForSolver } from "../../src/backends/wasm/opTree.js";
 import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
 import { type Vector, toSegment } from "./vectorSegment.js";
 
@@ -42,55 +39,9 @@ const METHODS = [
   "cvode_bdf",
   "cvode_adams",
 ];
-/** Why the wasm executor can't run a solver, or undefined. */
-const skipReason = (solver: number) =>
-  solver >= 4
-    ? "CVODES isn't linked into radau5.wasm (no_cvodes.c)"
-    : undefined;
-
-/** Every `name/method` run skipped: a new one must be acknowledged here. */
-const SKIPPED = [
-  "assigned_parameter/cvode_bdf",
-  "assigned_parameter/cvode_adams",
-  "conserved_steady_state_ift/cvode_bdf",
-  "conserved_steady_state_ift/cvode_adams",
-  "conserved_steady_state_integrate/cvode_bdf",
-  "conserved_steady_state_integrate/cvode_adams",
-  "decay_sensitivities/cvode_bdf",
-  "decay_sensitivities/cvode_adams",
-  "decay_values/cvode_bdf",
-  "decay_values/cvode_adams",
-  "emit_state_and_shift/cvode_bdf",
-  "emit_state_and_shift/cvode_adams",
-  "failure_skips_descendants/cvode_bdf",
-  "failure_skips_descendants/cvode_adams",
-  "from_branch/cvode_bdf",
-  "from_branch/cvode_adams",
-  "protocol_left_limit/cvode_bdf",
-  "protocol_left_limit/cvode_adams",
-  "push_pop_pre/cvode_bdf",
-  "push_pop_pre/cvode_adams",
-  "set_reads_state/cvode_bdf",
-  "set_reads_state/cvode_adams",
-  "switch_add_drop_direct/cvode_bdf",
-  "switch_add_drop_direct/cvode_adams",
-  "switch_add_drop_general/cvode_bdf",
-  "switch_add_drop_general/cvode_adams",
-  "switch_bad_tree_push_open/cvode_bdf",
-  "switch_bad_tree_push_open/cvode_adams",
-  "switch_bad_tree_rows_pending/cvode_bdf",
-  "switch_bad_tree_rows_pending/cvode_adams",
-  "switch_default_rows/cvode_bdf",
-  "switch_default_rows/cvode_adams",
-  "switch_failures/cvode_bdf",
-  "switch_failures/cvode_adams",
-  "switch_in_branches/cvode_bdf",
-  "switch_in_branches/cvode_adams",
-  "switch_then_assigned/cvode_bdf",
-  "switch_then_assigned/cvode_adams",
-  "switch_then_steady/cvode_bdf",
-  "switch_then_steady/cvode_adams",
-];
+/** Runs the wasm executor can't do, by `name/method`, with the reason
+ * (none today). A run listed here that no vector has fails the test below. */
+const SKIPPED: Record<string, string> = {};
 
 /**
  * Runs whose expected failures only sensitivities have: the executor carries
@@ -165,14 +116,15 @@ async function check(v: Vector, executor: Executor, method: string) {
   expect(bad).toEqual([]);
 }
 
-let radau: EmscriptenModule;
+let mods: Record<"radau5" | "cvode", EmscriptenModule>;
 const executor = (): Executor =>
-  wasmExecutor((req) =>
-    runTree(radau, req, (wat) => compileModelNode(wat, radau)),
-  );
+  wasmExecutor((req) => {
+    const mod = mods[runtimeForSolver(req.solverId)];
+    return runTree(mod, req, (wat) => compileModelNode(wat, mod));
+  });
 
 beforeAll(async () => {
-  radau = await loadRadauNode();
+  mods = { radau5: await loadRadauNode(), cvode: await loadCvodeNode() };
 });
 
 const cases = vectors.flatMap((v) =>
@@ -180,7 +132,7 @@ const cases = vectors.flatMap((v) =>
     v,
     solver,
     id: `${v.name}/${METHODS[solver]}`,
-    skip: skipReason(solver),
+    skip: SKIPPED[`${v.name}/${METHODS[solver]}`] as string | undefined,
   })),
 );
 
@@ -195,8 +147,10 @@ describe("op-tree conformance vectors", () => {
     expect(vectors.length).toBeGreaterThan(0);
   });
 
-  it("skip exactly the acknowledged CVODE runs", () => {
-    expect(skipped.map((c) => c.id).sort()).toEqual([...SKIPPED].sort());
+  it("skip only runs that exist", () => {
+    expect(skipped.map((c) => c.id).sort()).toEqual(
+      Object.keys(SKIPPED).sort(),
+    );
   });
 
   it.each(cases.filter((c) => !c.skip))("$id", async ({ v, solver }) => {

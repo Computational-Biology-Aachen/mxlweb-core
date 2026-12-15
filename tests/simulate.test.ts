@@ -281,13 +281,12 @@ describe.each(["radau5", "lsoda", "cvode_bdf"])(
 );
 
 describe("cvode runtime", () => {
-  it("refuses methods that live in the radau5 runtime", async () => {
-    const mod = runtimes.cvode;
-    await expect(
+  it("is a superset of radau5: runs its methods alike", async () => {
+    const run = (mod: (typeof runtimes)["radau5"]) =>
       simulate(mod, { ...baseReq, method: "lsoda" }, (wat) =>
         compileModelNode(wat, mod),
-      ),
-    ).rejects.toThrow(/needs the radau5 runtime/);
+      );
+    expect(await run(runtimes.cvode)).toEqual(await run(runtimes.radau5));
   });
 
   it("is only picked for cvode methods", () => {

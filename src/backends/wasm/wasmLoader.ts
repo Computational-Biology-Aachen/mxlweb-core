@@ -26,27 +26,10 @@ export interface SimulationModule {
   wasmMemory: WebAssembly.Memory;
 }
 
-/** static/wasm/cvode.{js,wasm}: SUNDIALS' CVODES, loaded only when a `cvode_*`
- * method runs (cvodes_wrapper.c). */
-export interface CvodeModule extends SimulationModule {
-  /** Same contract as `_run_lsoda`; `adams` = 1 for Adams-Moulton, 0 for BDF. */
-  _run_cvode(
-    n: number,
-    tStart: number,
-    tEnd: number,
-    yPtr: number,
-    rparPtr: number,
-    rtol: number,
-    atol: number,
-    hInit: number,
-    nmax: number,
-    adams: number,
-  ): number;
-}
-
 /** static/wasm/radau5.{js,wasm}: Hairer's solvers, LSODA, the fit drivers and
- * the op-tree executor (op_tree.h; CVODE solver ids fail there, CVODES is only
- * in cvode.wasm). */
+ * the op-tree executor (op_tree.h). CVODES is only in cvode.wasm
+ * ({@link CvodeModule}): CVODE solver ids fail here (-1000 from the
+ * no_cvodes.c stubs, OT_UNSUPPORTED -103 for taped runs). */
 export interface EmscriptenModule extends SimulationModule {
   _run_radau5(
     n: number,
@@ -422,6 +405,25 @@ export interface EmscriptenModule extends SimulationModule {
   HEAP32: Int32Array;
 }
 
+/** static/wasm/cvode.{js,wasm}: a superset of radau5.wasm with SUNDIALS'
+ * CVODES linked in (cvodes_wrapper.c), loaded only when a `cvode_*` method
+ * runs. The op tree, its fits and adjoints run CVODE solver ids (4, 5) here. */
+export interface CvodeModule extends EmscriptenModule {
+  /** Same contract as `_run_lsoda`; `adams` = 1 for Adams-Moulton, 0 for BDF. */
+  _run_cvode(
+    n: number,
+    tStart: number,
+    tEnd: number,
+    yPtr: number,
+    rparPtr: number,
+    rtol: number,
+    atol: number,
+    hInit: number,
+    nmax: number,
+    adams: number,
+  ): number;
+}
+
 /** The Emscripten runtimes under static/wasm/, by file name and the factory
  * name their glue defines (EXPORT_NAME in scripts/build-wasm.sh). */
 export const RUNTIMES = {
@@ -446,7 +448,7 @@ export function loadRadau(base: string): Promise<EmscriptenModule> {
   return loadRuntime(base, "radau5");
 }
 
-/** Fetches cvode.wasm (~150 kB) on first use only, so sites that never pick
+/** Fetches cvode.wasm (~150 kB gzip) on first use only, so sites that never pick
  * a CVODE method never download it. */
 export function loadCvode(base: string): Promise<CvodeModule> {
   return loadRuntime(base, "cvode");
@@ -464,6 +466,7 @@ export function isWasmTrap(e: unknown): e is WebAssembly.RuntimeError {
  * slot) may be half updated: the instance is dropped and the next call
  * instantiates a fresh one (MxlPy's rule for its wasm solver, since #278).
  * Pointers, table indices and sessions of the old instance are gone with it.
+ * A failed load isn't kept either: the next call loads again.
  */
 export class RuntimeSlot<T> {
   private promise: Promise<T> | null = null;
@@ -472,7 +475,13 @@ export class RuntimeSlot<T> {
 
   /** The current instance, instantiating one on first use or after `drop`. */
   get(): Promise<T> {
-    return (this.promise ??= this.load());
+    if (this.promise) return this.promise;
+    const promise = this.load();
+    this.promise = promise;
+    promise.catch(() => {
+      if (this.promise === promise) this.promise = null;
+    });
+    return promise;
   }
 
   /** Forget the instance (or a failed load): the next `get` loads a new one. */
@@ -491,6 +500,27 @@ export class RuntimeSlot<T> {
       if (isWasmTrap(e) && this.promise === promise) this.promise = null;
       throw e;
     }
+  }
+}
+
+/**
+ * A worker's two runtimes, each a {@link RuntimeSlot} loaded on first use.
+ * Requests pick theirs by method or solver id (`runtimeFor`,
+ * `runtimeForSolver`), never by what is already loaded, so a result doesn't
+ * depend on the worker's history; once loaded, both stay resident. A trap
+ * drops only the runtime that ran the request.
+ */
+export class RuntimeSlots<R> {
+  readonly radau5: RuntimeSlot<R>;
+  readonly cvode: RuntimeSlot<R>;
+
+  constructor(load: { radau5: () => Promise<R>; cvode: () => Promise<R> }) {
+    this.radau5 = new RuntimeSlot(load.radau5);
+    this.cvode = new RuntimeSlot(load.cvode);
+  }
+
+  slot(runtime: Runtime): RuntimeSlot<R> {
+    return runtime === "cvode" ? this.cvode : this.radau5;
   }
 }
 

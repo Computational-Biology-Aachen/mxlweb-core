@@ -1,6 +1,6 @@
 /**
  * opTree.ts — one call of mxl-solvers' op-tree executor (op_tree.h,
- * `ot_run_tree`) on radau5.wasm, independent of how the runtime was loaded:
+ * `ot_run_tree`) on radau5.wasm or cvode.wasm, independent of how the runtime was loaded:
  * wasmWorker.ts runs it for `{type: "opTree"}` messages, nodeLoader.ts makes it
  * usable headless. The request is the flat wire format, built by
  * `analysis/wasmExecutor.ts`; values only (n_wrt = 0), `addTreeModels` also
@@ -9,7 +9,7 @@
  * the tree uses is compiled and registered before the call; a node starts in
  * `nodeModel[k]` and an `OT.SWITCH` moves it to another one.
  */
-import type { EmscriptenModule } from "./wasmLoader.js";
+import type { EmscriptenModule, Runtime } from "./wasmLoader.js";
 
 /** op_tree.h's op codes. */
 export const OT = {
@@ -52,13 +52,23 @@ export function opTreeStatus(code: number): string {
   return known[code] ?? `the solver failed (code ${code})`;
 }
 
-/** The radau5.wasm solver ids of the methods it runs (op_tree.h / fit_experiments.h). */
+/** The solver ids of the methods the op-tree executor runs (fit_experiments.h
+ * SOLVER_*). CVODE's run in cvode.wasm, the rest in radau5.wasm
+ * ({@link runtimeForSolver}). */
 export const OT_SOLVERS: Record<string, number> = {
   radau5: 0,
   dop853: 1,
   dopri5: 2,
   lsoda: 3,
+  cvode_bdf: 4,
+  cvode_adams: 5,
 };
+
+/** The module an executor call with this solver id runs in: CVODE's need
+ * cvode.wasm (a superset of radau5.wasm), every other one runs in radau5.wasm. */
+export function runtimeForSolver(solverId: number): Runtime {
+  return solverId >= OT_SOLVERS.cvode_bdf ? "cvode" : "radau5";
+}
 
 /** One model structure of a tree: its RHS (`buildWat`) and SET value functions (`buildWatValues`). */
 export interface TreeModel {
@@ -254,7 +264,7 @@ export function modelsOf(req: TreeRequest): {
 }
 
 /**
- * Runs `req` on `mod` (radau5.wasm). `compile` turns WAT into an instance
+ * Runs `req` on `mod` (radau5.wasm, or cvode.wasm for a CVODE solver id). `compile` turns WAT into an instance
  * sharing `mod`'s memory. Throws if the executor refuses the tree; node
  * failures come back per node in `status`.
  */

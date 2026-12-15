@@ -1,7 +1,13 @@
 // RuntimeSlot rebuilds the solver instance after a WebAssembly trap, since a
 // trap mid-call can leave the C globals inconsistent (MxlPy's rule, #278).
 import { describe, expect, it } from "vitest";
-import { isWasmTrap, RuntimeSlot } from "../src/backends/wasm/wasmLoader.js";
+import { OT_SOLVERS, runtimeForSolver } from "../src/backends/wasm/opTree.js";
+import { fitRoute } from "../src/backends/wasm/treeFit.js";
+import {
+  isWasmTrap,
+  RuntimeSlot,
+  RuntimeSlots,
+} from "../src/backends/wasm/wasmLoader.js";
 
 /** A slot whose factory hands out numbered fake instances. */
 function countingSlot() {
@@ -95,5 +101,107 @@ describe("RuntimeSlot", () => {
     }
     expect(isWasmTrap(caught)).toBe(true);
     expect(isWasmTrap(new Error("x"))).toBe(false);
+  });
+});
+
+describe("RuntimeSlots (the workers' radau5 / cvode routing)", () => {
+  /** Fake runtimes that count their loads per kind. */
+  function slots(failCvode = 0) {
+    const loads = { radau5: 0, cvode: 0 };
+    let cvodeFailures = failCvode;
+    const s = new RuntimeSlots<{ kind: string; id: number }>({
+      radau5: async () => ({ kind: "radau5", id: ++loads.radau5 }),
+      cvode: async () => {
+        if (cvodeFailures-- > 0) throw new Error("fetch failed");
+        return { kind: "cvode", id: ++loads.cvode };
+      },
+    });
+    return { s, loads };
+  }
+
+  it("routes op-tree and fit solver ids: CVODE to cvode.wasm", async () => {
+    expect([0, 1, 2, 3].map(runtimeForSolver)).toEqual(Array(4).fill("radau5"));
+    expect([4, 5].map(runtimeForSolver)).toEqual(["cvode", "cvode"]);
+    expect(OT_SOLVERS.cvode_bdf).toBe(4);
+    expect(OT_SOLVERS.cvode_adams).toBe(5);
+    const { s } = slots();
+    for (const [id, kind] of [
+      [0, "radau5"],
+      [4, "cvode"],
+      [5, "cvode"],
+      [3, "radau5"],
+    ] as const) {
+      expect((await s.slot(runtimeForSolver(id)).run((m) => m)).kind).toBe(
+        kind,
+      );
+    }
+  });
+
+  it("loads cvode lazily and keeps both resident", async () => {
+    const { s, loads } = slots();
+    await s.slot("radau5").run((m) => m);
+    expect(loads).toEqual({ radau5: 1, cvode: 0 });
+    const c = await s.slot("cvode").run((m) => m);
+    const r = await s.slot("radau5").run((m) => m);
+    expect(await s.slot("cvode").run((m) => m)).toBe(c);
+    expect(r.id).toBe(1);
+    expect(loads).toEqual({ radau5: 1, cvode: 1 });
+  });
+
+  it("drops only the runtime that trapped", async () => {
+    const { s, loads } = slots();
+    const r = await s.slot("radau5").get();
+    await s.slot("cvode").get();
+    await expect(
+      s.slot("cvode").run(() => {
+        throw new WebAssembly.RuntimeError("unreachable");
+      }),
+    ).rejects.toBeInstanceOf(WebAssembly.RuntimeError);
+    expect(await s.slot("radau5").get()).toBe(r);
+    expect((await s.slot("cvode").get()).id).toBe(2);
+    expect(loads).toEqual({ radau5: 1, cvode: 2 });
+  });
+
+  it("loads again after a failed load", async () => {
+    const { s } = slots(1);
+    await expect(s.slot("cvode").get()).rejects.toThrow("fetch failed");
+    expect((await s.slot("cvode").get()).kind).toBe("cvode");
+  });
+
+  it("keeps a fit session in the module it started in", () => {
+    const none = { runtime: "radau5" as const, session: false };
+    const cvodeInit = {
+      type: "FIT_INIT" as const,
+      layout: "tree" as const,
+      solverId: 4,
+    };
+    expect(fitRoute(cvodeInit, none)).toEqual({
+      runtime: "cvode",
+      freeIn: null,
+    });
+    expect(
+      fitRoute(
+        { type: "FIT_INIT", layout: "tree", solverId: 3 },
+        { runtime: "cvode", session: false },
+      ),
+    ).toEqual({ runtime: "radau5", freeIn: null });
+    expect(fitRoute({ type: "FIT_INIT" }, none).runtime).toBe("radau5");
+    // chunks and free follow the session's module
+    const onCvode = { runtime: "cvode" as const, session: true };
+    expect(fitRoute({ type: "FIT_CHUNK" }, onCvode)).toEqual({
+      runtime: "cvode",
+      freeIn: null,
+    });
+    expect(fitRoute({ type: "FIT_FREE" }, onCvode).runtime).toBe("cvode");
+    // a session left without FIT_FREE (flat or tree) is freed where it lives
+    expect(fitRoute(cvodeInit, { runtime: "radau5", session: true })).toEqual({
+      runtime: "cvode",
+      freeIn: "radau5",
+    });
+    expect(fitRoute({ type: "FIT_INIT" }, onCvode)).toEqual({
+      runtime: "radau5",
+      freeIn: "cvode",
+    });
+    expect(fitRoute(cvodeInit, onCvode).freeIn).toBeNull();
   });
 });

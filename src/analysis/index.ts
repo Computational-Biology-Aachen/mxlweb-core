@@ -1,7 +1,7 @@
 /**
  * `@computational-biology-aachen/mxlweb-core/analysis`: analyses (mxl-schemas
  * ADR 0012) with `from` continuations (ADR 0016), lowered to op trees and run
- * by the C op-tree executor (radau5.wasm) or op by op over any simulation
+ * by the C op-tree executor (radau5.wasm, cvode.wasm for CVODE) or op by op over any simulation
  * backend (MxlPy #296).
  */
 export * from "./types.js";

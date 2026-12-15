@@ -1,6 +1,6 @@
 /**
  * treeFit.ts — the op-tree fit (mxl-solvers fit_tree.h through
- * jacobian_wrapper.c's `jacobian_init_tree`) on radau5.wasm, independent of
+ * jacobian_wrapper.c's `jacobian_init_tree`) on radau5.wasm or cvode.wasm, independent of
  * how the runtime was loaded: fitWorker.ts runs it for a
  * `FitInitRequest` with `layout: "tree"`, tests call it headless.
  *
@@ -13,10 +13,33 @@
  */
 import {
   addTreeModels,
+  runtimeForSolver,
   type TreeModel,
   type TreeModelHandles,
 } from "./opTree.js";
-import type { EmscriptenModule } from "./wasmLoader.js";
+import type { EmscriptenModule, Runtime } from "./wasmLoader.js";
+
+/**
+ * Where a fit worker message runs (fitWorker.ts). A FIT_INIT picks its module
+ * by solver id: a tree fit's by `runtimeForSolver`, the flat layout's is
+ * radau5.wasm. FIT_CHUNK / FIT_FREE go to the module the session started in
+ * (`current`). A session left without FIT_FREE in the other module is freed
+ * there first (`freeIn`), so no handle or table index crosses modules.
+ */
+export function fitRoute(
+  msg:
+    | { type: "FIT_INIT"; layout: "tree"; solverId: number }
+    | { type: "FIT_INIT"; layout?: "flat" }
+    | { type: "FIT_CHUNK" | "FIT_FREE" },
+  current: { runtime: Runtime; session: boolean },
+): { runtime: Runtime; freeIn: Runtime | null } {
+  if (msg.type !== "FIT_INIT")
+    return { runtime: current.runtime, freeIn: null };
+  const runtime =
+    msg.layout === "tree" ? runtimeForSolver(msg.solverId) : "radau5";
+  const leftover = current.session && current.runtime !== runtime;
+  return { runtime, freeIn: leftover ? current.runtime : null };
+}
 
 /** A prior row (jacobian_wrapper.c's `jacobian_set_priors`) on fitted parameter `theta`. */
 export interface TreeFitPrior {

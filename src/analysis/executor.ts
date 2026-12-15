@@ -7,7 +7,7 @@
  * by name, op_tree.h's OT_SWITCH), so a segment spans every structure its
  * nodes use. The ops mean what mxl-solvers' op_tree.h says; the only
  * {@link Executor} is {@link wasmExecutor} (wasmExecutor.ts), one
- * `ot_run_tree` call of mxl-solvers' C executor in radau5.wasm per segment.
+ * `ot_run_tree` call of mxl-solvers' C executor (radau5.wasm, cvode.wasm for CVODE) per segment.
  * mxlweb-core runs analyses on the C solvers only (ADR 0010).
  */
 import type { ModelBuilderBase } from "../modelBuilderBase.js";

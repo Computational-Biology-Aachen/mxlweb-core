@@ -1,19 +1,20 @@
 /**
  * treeAdjoint.ts — adjoint sensitivities of an op tree (op_tree.h
- * "Adjoints": `ot_run_tree_taped`, `ot_backward_flat`) on radau5.wasm,
- * independent of how the runtime was loaded.
+ * "Adjoints": `ot_run_tree_taped`, `ot_backward_flat`) on radau5.wasm or
+ * cvode.wasm, independent of how the runtime was loaded.
  *
  * The taped forward runs the tree values only, as `runTree`, and keeps a
  * tape; `backward` then pulls cotangents of the emitted rows back to dθ (the
  * `nWrt` directions: the roots' dp/dθ seeds and the switches' default rows)
  * and λ at every root. One tape serves any number of backward calls; the
  * caller frees it (and the model handles it borrows) with `free`, in a
- * `finally`. radau5.wasm holds one tape at a time, so a second
+ * `finally`. A module holds one tape at a time, so a second
  * `runTreeAdjoint` on the same module needs the first freed.
  *
  * Every INTEGRATE / STEADY is taped (all or none, op_tree.h OT_FLAG_TAPE).
- * Solvers: RADAU5 and LSODA; DOP853 / DOPRI5 have no discrete adjoint and
- * CVODE isn't in radau5.wasm ({@link AdjointUnsupportedError}).
+ * Solvers: RADAU5, LSODA and (in cvode.wasm, {@link runtimeForSolver}) CVODE
+ * BDF / Adams; DOP853 / DOPRI5 have no discrete adjoint, and a CVODE id in
+ * radau5.wasm is refused ({@link AdjointUnsupportedError}).
  */
 import {
   addTreeModels,
@@ -122,7 +123,8 @@ export interface TreeAdjoint {
 const taped = new WeakSet<EmscriptenModule>();
 
 /**
- * The taped forward of `req` on `mod` (radau5.wasm). `compile` turns WAT
+ * The taped forward of `req` on `mod` (radau5.wasm, or cvode.wasm for a
+ * CVODE solver id). `compile` turns WAT
  * into an instance sharing `mod`'s memory. Throws an
  * {@link OpTreeAdjointError} if the executor refuses the tree; node
  * failures come back in `result.status` and make `backward` throw.

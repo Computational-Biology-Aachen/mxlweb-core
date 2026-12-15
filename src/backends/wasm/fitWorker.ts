@@ -44,6 +44,7 @@ import {
   flattenExperiments,
 } from "./fitExperiments.js";
 import {
+  fitRoute,
   freeTreeFit,
   initTreeFit,
   treeFitRows,
@@ -52,16 +53,21 @@ import {
 import {
   compileModel,
   isWasmTrap,
+  loadCvode,
   loadRadau,
-  RuntimeSlot,
+  RuntimeSlots,
   type EmscriptenModule,
+  type Runtime,
 } from "./wasmLoader.js";
 export {}; // make it a module
 
 let basePath = "";
-// Created on __INIT__; rebuilt after a trap (RuntimeSlot), which also ends the
-// fit session, see the catch in onmessage.
-let radau: RuntimeSlot<EmscriptenModule> | null = null;
+// Created on __INIT__; each rebuilt after a trap (RuntimeSlot), which also ends
+// the fit session, see the catch in onmessage. A tree fit with a CVODE solver
+// id runs in cvode.wasm (a superset of radau5.wasm), everything else in
+// radau5.wasm; the session's chunks and free go to the module it started in.
+let slots: RuntimeSlots<EmscriptenModule> | null = null;
+let sessionRuntime: Runtime = "radau5";
 
 // Every outgoing message carries an explicit `type` — fitStore.ts (mxlweb)
 // dispatches on it rather than guessing from field presence. A previous
@@ -88,11 +94,12 @@ function postProgress(progress: FitProgress) {
 // exported WASM functions (`_fit_get_params` etc.) from here is safe, the
 // same reentrant JS<->WASM pattern `previewTrajectory` already relies on
 // one layer up, just one layer deeper here.
-let progressFnIdx: number | null = null;
+// One progress callback per instance (radau5.wasm, cvode.wasm, or a rebuilt one)
+const progressFns = new WeakSet<EmscriptenModule>();
 let currentChunkRequestId: string | null = null;
 
 function registerProgressFn(mod: EmscriptenModule) {
-  if (progressFnIdx !== null) return;
+  if (progressFns.has(mod)) return;
   const onIntermediateProgress = (...args: unknown[]) => {
     const n = args[0] as number;
     const residualNorm = args[1] as number;
@@ -120,7 +127,8 @@ function registerProgressFn(mod: EmscriptenModule) {
       intermediate: true,
     });
   };
-  progressFnIdx = mod.addFunction(onIntermediateProgress, "vid");
+  const progressFnIdx = mod.addFunction(onIntermediateProgress, "vid");
+  progressFns.add(mod);
   mod._fit_set_progress_fn(progressFnIdx);
   mod._jacobian_set_progress_fn(progressFnIdx);
   mod._adjoint_set_progress_fn(progressFnIdx);
@@ -747,6 +755,12 @@ function handleAdjointChunk(
 }
 
 function handleFitFree(req: FitFreeRequest, mod: EmscriptenModule) {
+  freeSession(mod);
+  postMessage({ type: "FIT_FREE_RESULT", requestId: req.requestId });
+}
+
+/** Frees the session's C state and table slots in `mod`, the module it started in. */
+function freeSession(mod: EmscriptenModule) {
   if (session?.tree) {
     freeTreeFit(mod, session.tree);
   } else if (session?.backend === "adjoint") {
@@ -760,14 +774,16 @@ function handleFitFree(req: FitFreeRequest, mod: EmscriptenModule) {
     session.fnIdxs.forEach((idx) => mod.removeFunction(idx));
     session = null;
   }
-  postMessage({ type: "FIT_FREE_RESULT", requestId: req.requestId });
 }
 
 onmessage = async function (event: MessageEvent) {
   if (event.data.type === "__INIT__") {
     basePath = event.data.basePath || "";
-    radau = new RuntimeSlot(() => loadRadau(basePath));
-    void radau.get();
+    slots = new RuntimeSlots({
+      radau5: () => loadRadau(basePath),
+      cvode: () => loadCvode(basePath),
+    });
+    void slots.radau5.get().catch(() => {}); // reported by the first request
     return;
   }
 
@@ -796,15 +812,30 @@ onmessage = async function (event: MessageEvent) {
     }
   }
 
-  if (!radau) {
+  if (!slots) {
     reportFatal(
       "RADAU5 WASM module not loaded — static/wasm/radau5.js and radau5.wasm must be present (run npm run build:wasm). Check the browser console for fetch errors.",
     );
     return;
   }
 
+  const { runtime, freeIn } = fitRoute(event.data, {
+    runtime: sessionRuntime,
+    session: session !== null,
+  });
   try {
-    await radau.run(async (mod) => {
+    if (freeIn) {
+      // a session left without FIT_FREE in the other module: free it there
+      try {
+        await slots.slot(freeIn).run(freeSession);
+      } catch {
+        // a trap dropped that module, and the session with it
+      } finally {
+        session = null;
+      }
+    }
+    if (event.data.type === "FIT_INIT") sessionRuntime = runtime;
+    await slots.slot(runtime).run(async (mod) => {
       registerProgressFn(mod);
       switch (event.data.type) {
         case "FIT_INIT":
@@ -822,10 +853,9 @@ onmessage = async function (event: MessageEvent) {
     });
   } catch (e) {
     if (isWasmTrap(e)) {
-      // radau.run dropped the instance; its session, table slots and progress
+      // run dropped the instance; its session, table slots and progress
       // callback went with it, so the next FIT_INIT starts from scratch.
       session = null;
-      progressFnIdx = null;
       currentChunkRequestId = null;
     }
     reportFatal(e instanceof Error ? e.message : String(e));
