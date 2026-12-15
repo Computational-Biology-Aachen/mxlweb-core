@@ -400,16 +400,18 @@ export interface EmscriptenModule extends SimulationModule {
     nmax: number,
     nWrt: number,
     maxTapeBytes: number,
+    outTapePtr: number,
   ): number;
   _ot_backward_flat(
+    tape: number,
     rowCotPtr: number,
     gradPtr: number,
     rootLamPtr: number,
   ): number;
-  _ot_tape_failed_node_flat(): number;
-  _ot_tape_bytes_flat(): number;
-  _ot_tape_cot_len_flat(): number;
-  _ot_tape_free_flat(): void;
+  _ot_tape_failed_node_flat(tape: number): number;
+  _ot_tape_bytes_flat(tape: number): number;
+  _ot_tape_cot_len_flat(tape: number): number;
+  _ot_tape_free_flat(tape: number): void;
   HEAP32: Int32Array;
 }
 

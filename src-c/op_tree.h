@@ -219,7 +219,7 @@ typedef struct {
   int n_wrt; /* 0: values only */
   /* ot_run_taped: the bytes its INTEGRATE tapes may hold together (<= 0: no limit). Above
    * it the backward re-records one op's tape at a time; one op over it alone fails its node
-   * with OT_TAPE_TOO_LARGE. */
+   * with OT_TAPE_TOO_LARGE. ot_run_tree_taped: the budget of all live flat tapes. */
   double max_tape_bytes;
 } OtOptions;
 
@@ -273,6 +273,12 @@ typedef struct OtTape OtTape;
  */
 int ot_run_taped(const OtModel *models, int n_models, const OtTree *tree, const OtStart *start,
                  const OtOptions *opt, const OtSink *sink, OtTape **out);
+/* ot_run_taped whose INTEGRATE tapes may hold max_held_bytes together (< 0: no limit; 0:
+ * the recompute mode from the first op with a tape) instead of opt->max_tape_bytes, which
+ * still bounds each op's own tape (OT_TAPE_TOO_LARGE). ot_run_tree_taped's budget share. */
+int ot_run_taped_held(const OtModel *models, int n_models, const OtTree *tree,
+                      const OtStart *start, const OtOptions *opt, const OtSink *sink,
+                      double max_held_bytes, OtTape **out);
 /*
  * Gradient of sum(row_cot * rows) over the rows the taped run emitted, in their order:
  * per row n_y + n_derived values of its op's model (states, then derived values; NULL: no
@@ -351,9 +357,19 @@ void ot_result_free(void);
 
 /*
  * ot_run_tree_taped — ot_run_taped through the flat arrays of ot_run_tree (op_flags is
- * required; root_S is ignored). The rows land in the ot_result_* buffer (S / P zero), the
- * tape is kept until ot_tape_free_flat, the next ot_run_tree_taped, or the removal of one
- * of its handles (ot_model_remove / ot_model_clear: the tape borrows their arrays).
+ * required; root_S is ignored). The rows land in the ot_result_* buffer (S / P zero). The
+ * tape gets an id in *out_tape (-1 if no tape was made; a run whose nodes failed still has
+ * one, for ot_tape_failed_node_flat): ids are increasing and never reused within the
+ * process. Any number of tapes stay live, each until ot_tape_free_flat(id) or the removal
+ * of one of its handles (ot_model_remove / ot_model_clear: a tape borrows their arrays);
+ * a new run frees none. Like the model slots, the tape table is the caller's to lock.
+ *
+ * max_tape_bytes (> 0; <= 0: no limit) is a library-wide budget: the INTEGRATE tapes held
+ * by all live tapes together (ot_tape_bytes_flat summed) stay within the value each run
+ * passes. A new tape may hold max(0, max_tape_bytes - live bytes); above that share it
+ * takes the recompute mode (keeps each op's start, the backward re-records one op at a
+ * time: ot_run_taped_held). Each op's own tape is still bounded by max_tape_bytes alone
+ * (OT_TAPE_TOO_LARGE), and a backward's re-recorded op tape is transient, not counted.
  * Returns ot_run_taped's code.
  */
 int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int *parent,
@@ -363,12 +379,13 @@ int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int 
                       const int *iargs, int n_dargs, const double *dargs, const double *root_x,
                       const double *root_p, const double *root_P, const double *root_offset,
                       int solver_id, double rtol, double atol, int nmax, int n_wrt,
-                      double max_tape_bytes);
-/* ot_backward / ot_tape_* of the flat entry point's tape (no tape: OT_BAD_TREE / -1 / 0). */
-int ot_backward_flat(const double *row_cot, double *out_grad, double *out_root_lam);
-int ot_tape_failed_node_flat(void);
-double ot_tape_bytes_flat(void);
-int ot_tape_cot_len_flat(void);
-void ot_tape_free_flat(void);
+                      double max_tape_bytes, int *out_tape);
+/* ot_backward / ot_tape_* of the flat tape with that id (unknown or freed: OT_BAD_TREE / -1
+ * / 0; freeing it is a no-op). */
+int ot_backward_flat(int tape, const double *row_cot, double *out_grad, double *out_root_lam);
+int ot_tape_failed_node_flat(int tape);
+double ot_tape_bytes_flat(int tape);
+int ot_tape_cot_len_flat(int tape);
+void ot_tape_free_flat(int tape);
 
 #endif

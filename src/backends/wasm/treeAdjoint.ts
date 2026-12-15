@@ -8,8 +8,8 @@
  * `nWrt` directions: the roots' dp/dθ seeds and the switches' default rows)
  * and λ at every root. One tape serves any number of backward calls; the
  * caller frees it (and the model handles it borrows) with `free`, in a
- * `finally`. A module holds one tape at a time, so a second
- * `runTreeAdjoint` on the same module needs the first freed.
+ * `finally`. A module holds several tapes at once, each addressed by the id
+ * the library picked; `maxTapeBytes` is the budget of all of them together.
  *
  * Every INTEGRATE / STEADY is taped (all or none, op_tree.h OT_FLAG_TAPE).
  * Solvers: RADAU5, LSODA and (in cvode.wasm, {@link runtimeForSolver}) CVODE
@@ -45,7 +45,12 @@ export interface TreeAdjointRequest extends TreeRequest {
   nWrt: number;
   /** Each root's dp/dθ (nWrt rows of its start model's nPars, P[r nPars + q]), concatenated in root order. */
   rootPSens: number[];
-  /** Bytes the integration tapes may hold together (default `DEFAULT_MAX_TAPE_BYTES`, as MxlPy's `Native`; <= 0: no limit); above it the backward re-records them one at a time. */
+  /**
+   * The module's budget for the integration tapes of all its live taped runs
+   * together (default `DEFAULT_MAX_TAPE_BYTES`, as MxlPy's `Native`; <= 0: no
+   * limit). This run's tapes may hold what the other live tapes leave of it;
+   * above that its backward re-records them one at a time.
+   */
   maxTapeBytes?: number;
 }
 
@@ -61,7 +66,7 @@ export class OpTreeAdjointError extends Error {
   }
 }
 
-/** The default tape limit (1 GiB), as MxlPy's `Native.max_tape_bytes`. */
+/** The default tape budget (1 GiB) of a module's live tapes together, as MxlPy's `Native.max_tape_bytes`. */
 export const DEFAULT_MAX_TAPE_BYTES = 2 ** 30;
 
 /** One integration's tape alone exceeds `maxTapeBytes` (OT_TAPE_TOO_LARGE). */
@@ -114,9 +119,6 @@ export interface TreeAdjoint {
   free(): void;
 }
 
-/** Modules holding a tape (or recording one). */
-const taped = new WeakSet<EmscriptenModule>();
-
 /**
  * The taped forward of `req` on `mod` (radau5.wasm, or cvode.wasm for a
  * CVODE solver id). `compile` turns WAT
@@ -129,9 +131,6 @@ export async function runTreeAdjoint(
   req: TreeAdjointRequest,
   compile: (wat: string) => Promise<WebAssembly.Instance>,
 ): Promise<TreeAdjoint> {
-  if (taped.has(mod)) {
-    throw new Error("free the previous op-tree adjoint on this module first");
-  }
   const missing = req.models.findIndex((m) => !m.adjoint);
   if (missing >= 0) {
     throw new Error(`model ${missing} has no adjoint functions`);
@@ -139,16 +138,16 @@ export async function runTreeAdjoint(
   const { opModel } = modelsOf(req);
   const roots = req.parent.flatMap((p, k) => (p < 0 ? [k] : []));
   const rootNY = roots.map((k) => req.models[req.nodeModel[k]].nY);
-  taped.add(mod);
-  let handles: TreeModelHandles;
-  try {
-    handles = await addTreeModels(mod, req.models, compile);
-  } catch (e) {
-    taped.delete(mod);
-    throw e;
-  }
+  const handles: TreeModelHandles = await addTreeModels(
+    mod,
+    req.models,
+    compile,
+  );
   const { release } = handles;
-  const { i32, f64, free } = heapArgs(mod);
+  const { i32, f64, out, free } = heapArgs(mod);
+  const tapePtr = out(1, 4);
+  mod.HEAP32[tapePtr / 4] = -1;
+  let tape = -1;
   let result: TreeResult;
   try {
     const rc = mod._ot_run_tree_taped(
@@ -184,13 +183,14 @@ export async function runTreeAdjoint(
       req.nmax,
       req.nWrt,
       req.maxTapeBytes ?? DEFAULT_MAX_TAPE_BYTES,
+      tapePtr,
     );
+    tape = mod.HEAP32[tapePtr / 4];
     if (rc !== 0) throw adjointError("the taped op-tree run failed", rc, -1);
     result = readTreeResult(mod, req);
   } catch (e) {
-    mod._ot_tape_free_flat();
+    mod._ot_tape_free_flat(tape);
     release();
-    taped.delete(mod);
     throw e;
   } finally {
     mod._ot_result_free();
@@ -200,8 +200,8 @@ export async function runTreeAdjoint(
     const m = req.models[opModel[o]];
     return m.nY + (m.derived?.n ?? 0);
   });
-  const cotLength = mod._ot_tape_cot_len_flat();
-  const tapeBytes = mod._ot_tape_bytes_flat();
+  const cotLength = mod._ot_tape_cot_len_flat(tape);
+  const tapeBytes = mod._ot_tape_bytes_flat(tape);
   let freed = false;
   const adjoint: TreeAdjoint = {
     result,
@@ -209,12 +209,13 @@ export async function runTreeAdjoint(
     tapeBytes,
     backward(rowCotangents) {
       if (freed) throw new Error("the op-tree adjoint was freed");
-      const failed = mod._ot_tape_failed_node_flat();
+      const failed = mod._ot_tape_failed_node_flat(tape);
       if (failed >= 0) {
         // no gradient: the failed node's code, whatever the cotangents
         const heap = heapArgs(mod);
         try {
           const rc = mod._ot_backward_flat(
+            tape,
             0,
             heap.out(req.nWrt, 8),
             heap.out(
@@ -251,12 +252,12 @@ export async function runTreeAdjoint(
         const gradPtr = heap.out(req.nWrt, 8);
         const lamLength = rootNY.reduce((a, b) => a + b, 0);
         const lamPtr = heap.out(lamLength, 8);
-        const rc = mod._ot_backward_flat(heap.f64(flat), gradPtr, lamPtr);
+        const rc = mod._ot_backward_flat(tape, heap.f64(flat), gradPtr, lamPtr);
         if (rc !== 0) {
           throw adjointError(
             "the op-tree backward failed",
             rc,
-            mod._ot_tape_failed_node_flat(),
+            mod._ot_tape_failed_node_flat(tape),
           );
         }
         const lam = heap.doubles(lamPtr, lamLength);
@@ -272,9 +273,8 @@ export async function runTreeAdjoint(
     free() {
       if (freed) return;
       freed = true;
-      mod._ot_tape_free_flat();
+      mod._ot_tape_free_flat(tape);
       release();
-      taped.delete(mod);
     },
   };
   return adjoint;

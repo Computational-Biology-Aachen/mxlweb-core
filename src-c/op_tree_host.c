@@ -1,8 +1,10 @@
 /*
  * op_tree_host.c — what hosts call: model handles and ot_run_tree's flat entry point with
- * its result buffer (op_tree.h). The handle table and the last result are the only globals.
+ * its result buffer (op_tree.h). The handle table, the last result and the flat adjoint
+ * tapes are the only globals.
  */
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -87,19 +89,19 @@ int ot_model_set_vjp(int handle, intptr_t vjp) {
   return 0;
 }
 
-static int tape_uses(int handle);
+static void tapes_free_using(int handle);
 
-/* Removing a handle the flat tape was run with frees that tape (it borrows the
- * handle's fns / link / dir_par). */
+/* Removing a handle frees every flat tape run with it (they borrow the handle's fns / link
+ * / dir_par). */
 int ot_model_remove(int handle) {
   if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
-  if (tape_uses(handle)) ot_tape_free_flat();
+  tapes_free_using(handle);
   slot_free(&g_slots[handle]);
   return 0;
 }
 
 void ot_model_clear(void) {
-  ot_tape_free_flat();
+  tapes_free_using(-1);
   for (int h = 0; h < g_n_slots; h++) slot_free(&g_slots[h]);
   free(g_slots);
   g_slots = NULL;
@@ -230,18 +232,50 @@ static int res_node(void *ctx, int node, int status, const OtState *st) {
   return 0;
 }
 
-static OtTape *g_tape = NULL;
-/* the handles g_tape was run with */
-static int *g_tape_handles = NULL;
-static int g_tape_n = 0;
+/* The live flat tapes, in creation order (ids increasing). */
+typedef struct {
+  int id;
+  OtTape *tape;
+  int *handles; /* the handles it was run with */
+  int n_handles;
+  double bytes; /* its ot_tape_bytes when stored */
+} TapeSlot;
 
-static int tape_uses(int handle) {
-  for (int i = 0; i < g_tape_n; i++)
-    if (g_tape_handles[i] == handle) return 1;
-  return 0;
+static TapeSlot *g_tapes = NULL;
+static int g_n_tapes = 0, g_cap_tapes = 0;
+static int g_next_tape = 0;
+static double g_live_tape_bytes = 0.0; /* sum of the live tapes' bytes */
+
+static TapeSlot *tape_find(int id) {
+  for (int i = 0; i < g_n_tapes; i++)
+    if (g_tapes[i].id == id) return &g_tapes[i];
+  return NULL;
 }
 
-/* ot_run_tree, or (taped) ot_run_taped into g_tape. */
+static void tape_drop(int i) {
+  TapeSlot *t = &g_tapes[i];
+  ot_tape_free(t->tape);
+  free(t->handles);
+  g_live_tape_bytes -= t->bytes;
+  memmove(t, t + 1, (size_t)(g_n_tapes - i - 1) * sizeof(TapeSlot));
+  if (--g_n_tapes == 0) g_live_tape_bytes = 0.0;
+}
+
+/* Frees every tape that uses handle (-1: all, and the table). */
+static void tapes_free_using(int handle) {
+  for (int i = g_n_tapes - 1; i >= 0; i--) {
+    int uses = handle < 0;
+    for (int k = 0; !uses && k < g_tapes[i].n_handles; k++) uses = g_tapes[i].handles[k] == handle;
+    if (uses) tape_drop(i);
+  }
+  if (handle < 0) {
+    free(g_tapes);
+    g_tapes = NULL;
+    g_cap_tapes = 0;
+  }
+}
+
+/* ot_run_tree, or (tape != NULL) ot_run_taped_held into *tape. */
 static int run_flat(int n_handles, const int *handles, int n_nodes, const int *parent,
                     const int *node_model, const int *flags, const int *op_start,
                     const int *op_count, int n_ops, const int *op_code, const int *op_flags,
@@ -249,7 +283,8 @@ static int run_flat(int n_handles, const int *handles, int n_nodes, const int *p
                     const int *iargs, int n_dargs, const double *dargs, const double *root_x,
                     const double *root_p, const double *root_S, const double *root_P,
                     const double *root_offset, int solver_id, double rtol, double atol,
-                    int nmax, int n_wrt, int taped, double max_tape_bytes) {
+                    int nmax, int n_wrt, OtTape **tape, double max_tape_bytes,
+                    double max_held_bytes) {
   ot_result_free();
   if (n_handles < 1 || n_nodes < 0 || n_wrt < 0) return OT_BAD_TREE;
   OtModel *models = (OtModel *)malloc((size_t)n_handles * sizeof(OtModel));
@@ -356,8 +391,9 @@ static int run_flat(int n_handles, const int *handles, int n_nodes, const int *p
   OtStart start = {n_roots, roots};
   OtOptions opt = {solver_id, rtol, atol, nmax, n_wrt, max_tape_bytes};
   OtSink sink = {r, res_row, res_node, NULL};
-  const int rc = taped ? ot_run_taped(models, n_handles, &T, &start, &opt, &sink, &g_tape)
-                       : ot_run(models, n_handles, &T, &start, &opt, &sink);
+  const int rc = tape ? ot_run_taped_held(models, n_handles, &T, &start, &opt, &sink,
+                                          max_held_bytes, tape)
+                      : ot_run(models, n_handles, &T, &start, &opt, &sink);
   free(roots);
   free(models);
   r->models = NULL; /* only valid during the run */
@@ -377,7 +413,7 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   return run_flat(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count,
                   n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs,
                   dargs, root_x, root_p, root_S, root_P, root_offset, solver_id, rtol, atol, nmax,
-                  n_wrt, 0, 0.0);
+                  n_wrt, NULL, 0.0, 0.0);
 }
 
 int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int *parent,
@@ -387,36 +423,64 @@ int ot_run_tree_taped(int n_handles, const int *handles, int n_nodes, const int 
                       const int *iargs, int n_dargs, const double *dargs, const double *root_x,
                       const double *root_p, const double *root_P, const double *root_offset,
                       int solver_id, double rtol, double atol, int nmax, int n_wrt,
-                      double max_tape_bytes) {
-  ot_tape_free_flat();
+                      double max_tape_bytes, int *out_tape) {
+  if (!out_tape) return OT_BAD_TREE;
+  *out_tape = -1;
+  /* this tape's share of the budget (none: no limit) */
+  const double held = max_tape_bytes > 0 ? fmax(0.0, max_tape_bytes - g_live_tape_bytes) : -1.0;
+  OtTape *tape = NULL;
   const int rc = run_flat(n_handles, handles, n_nodes, parent, node_model, flags, op_start,
                           op_count, n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs,
                           iargs, n_dargs, dargs, root_x, root_p, NULL, root_P, root_offset,
-                          solver_id, rtol, atol, nmax, n_wrt, 1, max_tape_bytes);
-  if (g_tape) {
-    g_tape_handles = (int *)malloc((size_t)n_handles * sizeof(int));
-    if (!g_tape_handles) {
-      ot_tape_free_flat();
+                          solver_id, rtol, atol, nmax, n_wrt, &tape, max_tape_bytes, held);
+  if (!tape) return rc;
+  if (g_n_tapes == g_cap_tapes) {
+    const int cap = g_cap_tapes ? 2 * g_cap_tapes : 4;
+    TapeSlot *t = (TapeSlot *)realloc(g_tapes, (size_t)cap * sizeof(TapeSlot));
+    if (!t) {
+      ot_tape_free(tape);
       return OT_NO_MEMORY;
     }
-    memcpy(g_tape_handles, handles, (size_t)n_handles * sizeof(int));
-    g_tape_n = n_handles;
+    g_tapes = t;
+    g_cap_tapes = cap;
   }
+  int *hs = (int *)malloc((size_t)n_handles * sizeof(int));
+  if (!hs || g_next_tape == INT32_MAX) {
+    free(hs);
+    ot_tape_free(tape);
+    return OT_NO_MEMORY;
+  }
+  memcpy(hs, handles, (size_t)n_handles * sizeof(int));
+  TapeSlot *t = &g_tapes[g_n_tapes++];
+  t->id = g_next_tape++;
+  t->tape = tape;
+  t->handles = hs;
+  t->n_handles = n_handles;
+  t->bytes = ot_tape_bytes(tape);
+  g_live_tape_bytes += t->bytes;
+  *out_tape = t->id;
   return rc;
 }
 
-int ot_backward_flat(const double *row_cot, double *out_grad, double *out_root_lam) {
-  return g_tape ? ot_backward(g_tape, row_cot, out_grad, out_root_lam) : OT_BAD_TREE;
+int ot_backward_flat(int tape, const double *row_cot, double *out_grad, double *out_root_lam) {
+  const TapeSlot *t = tape_find(tape);
+  return t ? ot_backward(t->tape, row_cot, out_grad, out_root_lam) : OT_BAD_TREE;
 }
-int ot_tape_failed_node_flat(void) { return ot_tape_failed_node(g_tape); }
-double ot_tape_bytes_flat(void) { return ot_tape_bytes(g_tape); }
-int ot_tape_cot_len_flat(void) { return ot_tape_cot_len(g_tape); }
-void ot_tape_free_flat(void) {
-  ot_tape_free(g_tape);
-  g_tape = NULL;
-  free(g_tape_handles);
-  g_tape_handles = NULL;
-  g_tape_n = 0;
+int ot_tape_failed_node_flat(int tape) {
+  const TapeSlot *t = tape_find(tape);
+  return t ? ot_tape_failed_node(t->tape) : -1;
+}
+double ot_tape_bytes_flat(int tape) {
+  const TapeSlot *t = tape_find(tape);
+  return t ? ot_tape_bytes(t->tape) : 0.0;
+}
+int ot_tape_cot_len_flat(int tape) {
+  const TapeSlot *t = tape_find(tape);
+  return t ? ot_tape_cot_len(t->tape) : 0;
+}
+void ot_tape_free_flat(int tape) {
+  const TapeSlot *t = tape_find(tape);
+  if (t) tape_drop((int)(t - g_tapes));
 }
 
 int ot_result_rows(void) { return g_res.n; }

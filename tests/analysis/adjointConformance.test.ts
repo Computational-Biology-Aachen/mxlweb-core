@@ -281,6 +281,48 @@ describe("op-tree adjoint conformance vectors", () => {
     ok.free();
   });
 
+  it("keeps two live tapes on one module, each as if alone", async () => {
+    const pair = vectors
+      .filter(
+        (v) =>
+          !v.expected.backward &&
+          v.solvers.includes(0) &&
+          !SKIPPED[`${v.name}/${METHODS[0]}`] &&
+          v.nodes.some((n) => n.ops.some((o) => o.op === "integrate")),
+      )
+      .slice(0, 2);
+    expect(pair).toHaveLength(2);
+    const { mod, compile } = moduleFor(0);
+    const runs = pair.map((v) => adjointWire(v, 0));
+    const cotOf = (
+      i: number,
+      a: Awaited<ReturnType<typeof runTreeAdjoint>>,
+    ): number[][] =>
+      pair[i].cotangents.map((c, r) => runs[i].cotangent(a.result.op[r], c));
+    const alone = [];
+    for (const [i, { wire }] of runs.entries()) {
+      const a = await runTreeAdjoint(mod, wire, compile);
+      try {
+        alone.push(a.backward(cotOf(i, a)));
+      } finally {
+        a.free();
+      }
+    }
+    // both forwards first, then both backwards: no forward is re-run
+    const a = await runTreeAdjoint(mod, runs[0].wire, compile);
+    const b = await runTreeAdjoint(mod, runs[1].wire, compile);
+    try {
+      expect(a.backward(cotOf(0, a))).toEqual(alone[0]);
+      expect(b.backward(cotOf(1, b))).toEqual(alone[1]);
+      a.free();
+      // freeing one leaves the other usable
+      expect(b.backward(cotOf(1, b))).toEqual(alone[1]);
+    } finally {
+      a.free();
+      b.free();
+    }
+  });
+
   it("refuses CVODE in radau5.wasm, which compiles CVODES out", async () => {
     const v = vectors.find((x) => x.name === "adjoint_decay_rows")!;
     const { wire } = adjointWire(v, 4);

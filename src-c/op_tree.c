@@ -747,7 +747,8 @@ struct OtTape {
   size_t *root_P_off, *root_x_off;
   int failed_node, failed_rc;
   int recompute;
-  double held; /* bytes of the INTEGRATE tapes held */
+  double held;     /* bytes of the INTEGRATE tapes held */
+  double held_cap; /* above it: the recompute mode (INFINITY: no limit) */
   /* the emitted rows, in order */
   int n_rows, cap_rows;
   int *row_op, *row_pt;
@@ -1150,7 +1151,7 @@ static int integrate_taped(Exec *E, const OtModel *M, State *s, int o, int recor
       R->da = NULL;
     } else {
       tp->held += da_tape_bytes(R->da);
-      if (tp->opt.max_tape_bytes > 0 && tp->held > tp->opt.max_tape_bytes) {
+      if (tp->held > tp->held_cap) {
         /* together too large: keep only the start states, re-record per op backwards */
         tape_drop_all(tp);
         tp->recompute = 1;
@@ -1680,6 +1681,13 @@ static OtTape *tape_new(const OtModel *models, int n_models, const OtTree *T,
 
 int ot_run_taped(const OtModel *models, int n_models, const OtTree *T, const OtStart *start,
                  const OtOptions *opt, const OtSink *sink, OtTape **out) {
+  const double cap = opt && opt->max_tape_bytes > 0 ? opt->max_tape_bytes : INFINITY;
+  return ot_run_taped_held(models, n_models, T, start, opt, sink, cap, out);
+}
+
+int ot_run_taped_held(const OtModel *models, int n_models, const OtTree *T,
+                      const OtStart *start, const OtOptions *opt, const OtSink *sink,
+                      double max_held_bytes, OtTape **out) {
   if (!out) return OT_BAD_TREE;
   *out = NULL;
   int rc = check_tree(models, n_models, T, opt, 1);
@@ -1689,6 +1697,7 @@ int ot_run_taped(const OtModel *models, int n_models, const OtTree *T, const OtS
   if (!start || start->n_roots != n_roots || (n_roots > 0 && !start->states)) return OT_BAD_TREE;
   OtTape *tp = tape_new(models, n_models, T, start, opt);
   if (!tp) return OT_NO_MEMORY;
+  tp->held_cap = max_held_bytes >= 0 ? max_held_bytes : INFINITY;
   rc = run_tree(models, n_models, T, start, opt, sink, tp);
   if (rc != 0) {
     ot_tape_free(tp);
