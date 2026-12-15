@@ -67,8 +67,94 @@ const METHODS = [
   "cvode_adams",
 ];
 
+/**
+ * The vector with each model's θ-fed parameters renamed to θ's names: a TS
+ * tree fit feeds the parameter of θ's own name (MxlPy's vectors may map θ
+ * onto another name per model).
+ */
+function byThetaNames(v: FitVector): FitVector {
+  const renames = new Map(
+    Object.entries(v.models).map(([k, m]) => {
+      const map = new Map<string, string>();
+      m.theta.forEach((q, r) => {
+        if (q === null || q === v.theta[r]) return;
+        if (v.theta[r] in m.definition.parameters) {
+          throw new Error(`${k}: "${v.theta[r]}" names another parameter`);
+        }
+        map.set(q, v.theta[r]);
+      });
+      return [k, map];
+    }),
+  );
+  const name = (map: Map<string, string>, k: string) => map.get(k) ?? k;
+  const expr = (map: Map<string, string>, e: string) =>
+    e.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (w) => name(map, w));
+  const keys = <T>(map: Map<string, string>, o: Record<string, T>) =>
+    Object.fromEntries(Object.entries(o).map(([k, x]) => [name(map, k), x]));
+  const values = (map: Map<string, string>, o: Record<string, string>) =>
+    Object.fromEntries(Object.entries(o).map(([k, e]) => [k, expr(map, e)]));
+  const models = Object.fromEntries(
+    Object.entries(v.models).map(([k, m]) => {
+      const map = renames.get(k)!;
+      const d = m.definition;
+      return [
+        k,
+        {
+          ...m,
+          definition: {
+            ...d,
+            variables: Object.fromEntries(
+              Object.entries(d.variables).map(([x, e]) => [
+                x,
+                { ...e, rhs: expr(map, e.rhs) },
+              ]),
+            ),
+            parameters: keys(map, d.parameters),
+            fns: Object.fromEntries(
+              Object.entries(d.fns).map(([f, t]) => [
+                f,
+                keys(map, values(map, t)),
+              ]),
+            ),
+          },
+          directions: m.directions.map((q) => name(map, q)),
+          theta: m.theta.map((q) => (q === null ? null : name(map, q))),
+          derived: values(map, m.derived),
+        },
+      ];
+    }),
+  );
+  const first = Object.keys(v.models)[0];
+  const ends: string[] = [];
+  const nodes = v.nodes.map((n) => {
+    let at = n.model ?? (n.parent < 0 ? first : ends[n.parent]);
+    const ops = n.ops.map((o) => {
+      const map = renames.get(at)!;
+      if (o.op === "switch") at = o.model as string;
+      if (o.op !== "set") return o;
+      return {
+        ...o,
+        params: keys(map, o.params as Record<string, number>),
+        pre_params: (o.pre_params as string[]).map((q) => name(map, q)),
+        post_params: (o.post_params as string[]).map((q) => name(map, q)),
+      };
+    });
+    ends.push(at);
+    return { ...n, ops };
+  });
+  const rootModels = v.nodes.flatMap((n) =>
+    n.parent < 0 ? [n.model ?? first] : [],
+  );
+  const roots = v.roots.map((r, i) => ({
+    ...r,
+    p: keys(renames.get(rootModels[i])!, r.p),
+  }));
+  return { ...v, models, nodes, roots };
+}
+
 /** The vector as a tree-fit wire, through lowerSegment. */
-export function fitWire(v: FitVector, solver: number): TreeFitWire {
+export function fitWire(raw: FitVector, solver: number): TreeFitWire {
+  const v = byThetaNames(raw);
   const names = Object.keys(v.models);
   const { segment, structures } = toSegment(
     { ...v, model: names[0], expected: undefined as never } as Vector,
@@ -77,7 +163,6 @@ export function fitWire(v: FitVector, solver: number): TreeFitWire {
     v.solver_atol,
   );
   segment.wrt = v.theta;
-  segment.wrtParameters = names.map((k) => v.models[k].theta);
   const req = lowerSegment(segment);
   const feeds = wrtFeeds(segment);
   names.forEach((k, m) => {

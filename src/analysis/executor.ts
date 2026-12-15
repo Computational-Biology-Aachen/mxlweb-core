@@ -118,6 +118,7 @@ export interface Segment {
   /**
    * Forward sensitivities with respect to θ = these names (the op-tree fit
    * and forward analyses, `lowerSegment`; `wasmExecutor` runs values only).
+   * θ feeds each model's parameter of its name, if it has one.
    */
   wrt?: string[];
   /**
@@ -126,12 +127,6 @@ export interface Segment {
    * default θ's). Models a switch reaches get MxlPy's `switched_wrt`.
    */
   directions?: string[];
-  /**
-   * Per model, the parameter each θ feeds (null: none), as C's theta_idx.
-   * Default: the parameter of θ's name, if the model has it (`buildTreeFit`
-   * always uses the default; the conformance vectors name their map).
-   */
-  wrtParameters?: Array<Array<string | null>>;
 }
 
 /** Node status, as op_tree.h: OK, SKIPPED (an ancestor failed), or < 0 failed. */

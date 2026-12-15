@@ -269,7 +269,7 @@ export function buildTreeFit(
   const prefixes = new Map<string, number>();
   // per prefix node, the conditions running it (its name in a -9 message)
   const users = new Map<number, string[]>();
-  // θ feeds the parameter of its name (wrtFeeds' default map)
+  // θ feeds the parameter of its name (wrtFeeds)
   const fitted = new Set(theta);
   const solverFor = () => ({ ...solver });
 

@@ -77,30 +77,14 @@ export function checkAddedBack(
 }
 
 /**
- * Per model of `segment`, the parameter each θ (`segment.wrt`) feeds, null
- * where it feeds none (`Segment.wrtParameters`, else θ's own name).
+ * Per model of `segment`, the parameter each θ (`segment.wrt`) feeds: its
+ * own name, null where the model has none.
  */
 export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
   const wrt = segment.wrt ?? [];
-  return segment.models.map((model, m) => {
+  return segment.models.map((model) => {
     const pars = new Set(model.getParameterNames());
-    const feeds =
-      segment.wrtParameters?.[m] ?? wrt.map((k) => (pars.has(k) ? k : null));
-    if (feeds.length !== wrt.length) {
-      throw new Error(
-        `Model ${m}: ${feeds.length} θ parameters, not ${wrt.length}`,
-      );
-    }
-    const seen = new Set<string>();
-    for (const k of feeds) {
-      if (k === null) continue;
-      if (!pars.has(k)) throw new Error(`Model ${m} has no parameter "${k}"`);
-      if (seen.has(k)) {
-        throw new Error(`Model ${m}: two fitted names feed parameter "${k}"`);
-      }
-      seen.add(k);
-    }
-    return feeds;
+    return wrt.map((k) => (pars.has(k) ? k : null));
   });
 }
 
