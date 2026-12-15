@@ -224,6 +224,19 @@ export interface TreeRequest {
   atol: number;
   /** Steps per integration; <= 0: 500000. */
   nmax: number;
+  /** Forward sensitivities and adjoints: the number of directions θ (default 0). */
+  nWrt?: number;
+  /** What each θ is (`lowerSegment`: θ's names, or "root:parameter" of an adjoint). */
+  theta?: string[];
+  /** Forward: each root's dx/dθ (nWrt rows of its start model's nY, S[r nY + i]), concatenated in root order. */
+  rootS?: number[];
+  /** Each root's dp/dθ (nWrt rows of its start model's nPars, P[r nPars + q]), concatenated in root order. */
+  rootPSens?: number[];
+  /**
+   * Per op, -1 or (an INTEGRATE) an offset into dargs of 2 nWrt values:
+   * dτ_start/dθ, then dτ_end/dθ of a moving step boundary. Default: all -1.
+   */
+  opTau?: number[];
 }
 
 export interface TreeResult {
@@ -236,8 +249,22 @@ export interface TreeResult {
   p: number[];
   /** OT_OK, OT_SKIPPED or a negative failure code, per node. */
   status: number[];
-  /** Final states of the OT_NODE_CHECKPOINT nodes that succeeded (in each node's end model). */
-  checkpoints: Record<number, { x: number[]; p: number[] }>;
+  /**
+   * Final states of the OT_NODE_CHECKPOINT nodes that succeeded (in each
+   * node's end model); with `nWrt > 0` (`runTree`) also S and P (as
+   * `rootS` / `rootPSens`), the output offset and the run's clock.
+   */
+  checkpoints: Record<
+    number,
+    {
+      x: number[];
+      p: number[];
+      s?: number[];
+      pSens?: number[];
+      offset?: number;
+      clock?: number;
+    }
+  >;
   err?: { message: string };
 }
 
@@ -289,7 +316,7 @@ export async function runTree(
       req.opCode.length,
       i32(req.opCode),
       0,
-      0,
+      req.opTau ? i32(req.opTau) : 0,
       i32(req.opIarg),
       i32(req.opDarg),
       req.iargs.length,
@@ -298,21 +325,21 @@ export async function runTree(
       f64(req.dargs),
       f64(req.rootX),
       f64(req.rootP),
-      0,
-      0,
+      req.rootS ? f64(req.rootS) : 0,
+      req.rootPSens ? f64(req.rootPSens) : 0,
       f64(req.rootOffset),
       req.solverId,
       req.rtol,
       req.atol,
       req.nmax,
-      0,
+      req.nWrt ?? 0,
     );
     if (rc !== 0) {
       throw new Error(
         `the op-tree executor refused the tree (${opTreeStatus(rc)})`,
       );
     }
-    return readTreeResult(mod, req);
+    return readTreeResult(mod, req, { sens: true });
   } finally {
     mod._ot_result_free();
     release();
@@ -327,6 +354,7 @@ export async function runTree(
 export function readTreeResult(
   mod: EmscriptenModule,
   req: TreeRequest,
+  { sens = false }: { sens?: boolean } = {},
 ): TreeResult {
   const { out, ints, doubles, free } = heapArgs(mod);
   try {
@@ -344,14 +372,31 @@ export function readTreeResult(
     mod._ot_result_get_status(statusPtr);
     const checkpoints: TreeResult["checkpoints"] = {};
     const { endModel } = modelsOf(req);
-    const cx = out(Math.max(...req.models.map((m) => m.nY)), 8);
-    const cp = out(Math.max(...req.models.map((m) => m.nPars)), 8);
+    const nWrt = sens ? (req.nWrt ?? 0) : 0;
+    const maxY = Math.max(...req.models.map((m) => m.nY));
+    const maxP = Math.max(...req.models.map((m) => m.nPars));
+    const cx = out(maxY, 8);
+    const cp = out(maxP, 8);
+    const cs = nWrt > 0 ? out(nWrt * maxY, 8) : 0;
+    const cP = nWrt > 0 ? out(nWrt * maxP, 8) : 0;
     const oc = out(2, 8);
     for (let k = 0; k < nNodes; k++) {
       if (!(req.flags[k] & OT_NODE_CHECKPOINT)) continue;
       const { nY, nPars } = req.models[endModel[k]];
-      if (mod._ot_result_get_checkpoint(k, cx, cp, 0, 0, oc) === 0) {
-        checkpoints[k] = { x: doubles(cx, nY), p: doubles(cp, nPars) };
+      if (mod._ot_result_get_checkpoint(k, cx, cp, cs, cP, oc) === 0) {
+        const [offset, clock] = doubles(oc, 2);
+        checkpoints[k] = {
+          x: doubles(cx, nY),
+          p: doubles(cp, nPars),
+          ...(nWrt > 0
+            ? {
+                s: doubles(cs, nWrt * nY),
+                pSens: doubles(cP, nWrt * nPars),
+                offset,
+                clock,
+              }
+            : {}),
+        };
       }
     }
     return {

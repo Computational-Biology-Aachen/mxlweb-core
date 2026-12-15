@@ -19,8 +19,12 @@ import type { SetOp } from "./tree.js";
 export type SegmentOp =
   | Omit<SetOp, "initialise">
   | { op: "restart" }
-  /** Integrate to `tEnd`, recording exactly `grid` (local times in [clock, tEnd]). */
-  | { op: "integrate"; tEnd: number; grid: number[] }
+  /**
+   * Integrate to `tEnd`, recording exactly `grid` (local times in [clock,
+   * tEnd]). `moving`: its boundaries as they move with θ (forward and
+   * adjoint lowerings write their rows, op_tree.h's `op_tau`).
+   */
+  | { op: "integrate"; tEnd: number; grid: number[]; moving?: Moving }
   /**
    * A steady state: windows of `tMax` (0: 100) until the state moves by less
    * than `tol` over one (at most 1000), or (`rhs`) windows ending at 1, 10,
@@ -36,11 +40,33 @@ export type SegmentOp =
   | SwitchOp;
 
 /**
+ * An expression step duration's term of a moving boundary (MxlPy
+ * `_Tau`): an expression over `param.<id>`, read in `Segment.models[model]`.
+ */
+export interface DurationTerm {
+  expr: Base;
+  model: number;
+}
+
+/**
+ * An integration's moving boundaries on the output clock: dτ/dθ is the sum
+ * of the terms' gradients (the node's output-offset terms first, then the
+ * op's own start / end). `seeded`: outside `pre` runs, so a root's
+ * `offsetSens` adds too.
+ */
+export interface Moving {
+  start: DurationTerm[];
+  end: DurationTerm[];
+  seeded: boolean;
+}
+
+/**
  * Switch to `Segment.models[model]` (an `Edit`): target variable i / parameter
  * q takes the incoming x[srcX[i]] / p[srcP[q]], or for -1 (a name the target
  * adds) the next of `defaults` (x slots, then p slots). With sensitivities
- * an added name's dp/dθ row is 0 (`lowerSegment` refuses one θ feeds). Needs
- * no rows pending and no open `push`.
+ * `lowerSegment` appends the added names' dp/dθ rows (a fit's 0, refusing
+ * one θ feeds; forward and adjoint wires as MxlPy's). Needs no rows pending
+ * and no open `push`.
  */
 export interface SwitchOp {
   op: "switch";
@@ -58,6 +84,21 @@ export interface SegmentNode {
   ops: SegmentOp[];
   /** Hand on the final state (the host continues the tree from it in another segment). */
   checkpoint: boolean;
+  /** Record its rows (default true; a forward run's `from` prefix doesn't). */
+  record?: boolean;
+}
+
+/** A root's start (in its start model). */
+export interface SegmentRoot {
+  x: number[];
+  p: number[];
+  offset: number;
+  /** Forward: dx/dθ, one row per θ (default 0). */
+  xSens?: number[][];
+  /** Forward: dp/dθ, one row per θ (default: θ's own parameter 1). */
+  pSens?: number[][];
+  /** Forward: d offset / dθ, as moved by earlier calls' expression durations. */
+  offsetSens?: number[];
 }
 
 export interface SolverSettings {
@@ -71,14 +112,20 @@ export interface Segment {
   /** The structures: in each, x is `model.getNames()`, p `model.getParameterNames()`. */
   models: ModelBuilderBase[];
   nodes: SegmentNode[];
-  /** Each root's start (in its start model), in root order. */
-  roots: Array<{ x: number[]; p: number[]; offset: number }>;
+  /** Each root's start, in root order. */
+  roots: SegmentRoot[];
   solver: SolverSettings;
   /**
-   * Forward sensitivities with respect to θ = these names (the op-tree fit,
-   * `lowerSegment`; `wasmExecutor` runs values only).
+   * Forward sensitivities with respect to θ = these names (the op-tree fit
+   * and forward analyses, `lowerSegment`; `wasmExecutor` runs values only).
    */
   wrt?: string[];
+  /**
+   * Forward analyses: the parameter directions of the root's model (MxlPy's
+   * `compiled_wrt`: θ's parameters, then those the scenario chain sets;
+   * default θ's). Models a switch reaches get MxlPy's `switched_wrt`.
+   */
+  directions?: string[];
   /**
    * Per model, the parameter each θ feeds (null: none), as C's theta_idx.
    * Default: the parameter of θ's name, if the model has it (`buildTreeFit`

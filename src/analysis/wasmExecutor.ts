@@ -7,7 +7,8 @@
  * structure of the segment is its own model handle; a `switch` op is
  * OT_SWITCH. The executor runs values only; `lowerSegment` with
  * `Segment.wrt` also lowers the sensitivity functions, for the op-tree fit
- * (fit.ts).
+ * (fit.ts) and forward analyses, and with `adjoint` a taped run's wire
+ * (sensitivities.ts).
  */
 import {
   OT,
@@ -23,13 +24,18 @@ import {
   type TreeRequest,
   type TreeResult,
 } from "../backends/wasm/opTree.js";
-import { type Base, nameRenamer } from "../mathml/index.js";
+import type { TreeAdjointRequest } from "../backends/wasm/treeAdjoint.js";
+import { Base, nameRenamer } from "../mathml/index.js";
+import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import type {
+  DurationTerm,
   Executor,
+  Moving,
   Segment,
   SegmentResult,
   SegmentRow,
 } from "./executor.js";
+import { durationGradient } from "./durations.js";
 
 /** One op-tree call, e.g. through a worker (pool.ts) or headless (opTree.ts `runTree`). */
 export type RunTree = (req: TreeRequest) => Promise<TreeResult>;
@@ -52,10 +58,6 @@ function plainIds(exprs: Base[]): Base[] {
 }
 
 /**
- * Per model of `segment`, the parameter each θ (`segment.wrt`) feeds, null
- * where it feeds none (`Segment.wrtParameters`, else θ's own name).
- */
-/**
  * Throws if a switch to a structure with parameters `parNames` (sources
  * `srcP`, -1: added at its default) adds back a parameter θ feeds (`fed`):
  * its default would be θ's start, as C writes θ into the roots only (MxlPy
@@ -74,6 +76,10 @@ export function checkAddedBack(
   }
 }
 
+/**
+ * Per model of `segment`, the parameter each θ (`segment.wrt`) feeds, null
+ * where it feeds none (`Segment.wrtParameters`, else θ's own name).
+ */
 export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
   const wrt = segment.wrt ?? [];
   return segment.models.map((model, m) => {
@@ -98,20 +104,53 @@ export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
   });
 }
 
+/** What {@link lowerSegment} lowers besides values. */
+export interface LowerOptions {
+  /**
+   * A taped run's wire (treeAdjoint.ts), as MxlPy's adjoint `Lowering`: θ is
+   * every parameter name of the segment's models per root ("root:name",
+   * `theta`), each root's dp/dθ its identity block, a switch's added
+   * parameter a unit row of its root's block, and moving step boundaries
+   * `opTau` rows; the roots' host-side starts are pulled back by the caller.
+   */
+  adjoint?: boolean;
+  /**
+   * A forward analysis' wire (`Segment.wrt`), as MxlPy's `run_forward`:
+   * directions per model (`Segment.directions`, then `switched_wrt`), a
+   * switch's added names their default rows (`forward_switch_rows`), the
+   * roots' S / dp/dθ seeds and `opTau` rows. Without it, `Segment.wrt`
+   * lowers a tree fit.
+   */
+  forward?: boolean;
+  /** Per model, derived values its rows carry (fit targets, cotangents). */
+  derived?: string[][];
+}
+
 /**
  * The flat wire format of `segment` (op_tree.h `OtTree` + roots). With
  * `segment.wrt` every model carries its sensitivity functions (op_tree.h's
- * `OtModel`): its parameter directions are the parameters θ feeds, in θ's
- * order, so `aug_direct` applies where θ feeds one of its parameters each;
- * SET value functions get their gradients, steady states the model's
- * conserved totals, and a switch's added names dp/dθ rows of 0. With
- * `adjoint` every model also carries what taped runs need (treeAdjoint.ts):
- * df/dx, its VJP over every parameter and the SET value functions' gradients.
+ * `OtModel`): in a fit its parameter directions are the parameters θ feeds,
+ * in θ's order, so `aug_direct` applies where θ feeds one of its parameters
+ * each, and a switch's added names get dp/dθ rows of 0; SET value functions
+ * get their gradients, steady states the model's conserved totals. With
+ * `forward` / `adjoint` see {@link LowerOptions}; an adjoint's models carry
+ * what taped runs need: df/dx, its VJP over every parameter and the SET
+ * value functions' gradients.
  */
 export function lowerSegment(
   segment: Segment,
+  requestId?: string,
+  options?: LowerOptions & { adjoint: true },
+): TreeAdjointRequest;
+export function lowerSegment(
+  segment: Segment,
+  requestId?: string,
+  options?: LowerOptions,
+): TreeRequest;
+export function lowerSegment(
+  segment: Segment,
   requestId = "",
-  { adjoint = false }: { adjoint?: boolean } = {},
+  { adjoint = false, forward = false, derived = [] }: LowerOptions = {},
 ): TreeRequest {
   const { nodes, solver } = segment;
   const solverId = OT_SOLVERS[solver.method];
@@ -120,25 +159,73 @@ export function lowerSegment(
       `"${solver.method}" doesn't run in the op-tree executor (methods: ${Object.keys(OT_SOLVERS).join(", ")})`,
     );
   }
-  const nWrt = segment.wrt?.length ?? 0;
-  const feeds = nWrt > 0 ? wrtFeeds(segment) : [];
+  const wrt = segment.wrt ?? [];
+  if (adjoint && forward) {
+    throw new Error("A wire is either forward or adjoint");
+  }
+  if (adjoint && wrt.length > 0) {
+    throw new Error(
+      "An adjoint differentiates every parameter (θ = root × parameter); Segment.wrt is for forward runs",
+    );
+  }
+  if (forward && wrt.length === 0) {
+    throw new Error("A forward wire needs Segment.wrt");
+  }
+  const fit = !adjoint && !forward && wrt.length > 0;
+  const varNames = segment.models.map((m) => m.getNames());
+  const parNames = segment.models.map((m) => m.getParameterNames());
+
+  // each node's root, each root's node
+  const rootOf: number[] = [];
+  const rootNode: number[] = [];
+  nodes.forEach((n, k) => {
+    if (n.parent < 0) rootNode.push(k);
+    rootOf.push(n.parent < 0 ? rootNode.length - 1 : rootOf[n.parent]);
+  });
+  if (rootNode.length !== segment.roots.length) {
+    throw new Error(
+      `${rootNode.length} root nodes, ${segment.roots.length} root starts`,
+    );
+  }
+
+  // θ: the adjoint's (root, name) blocks, or wrt
+  const names = adjoint
+    ? [...new Set(parNames.flat())].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    : [];
+  const nameIdx = new Map(names.map((k, i) => [k, i]));
+  const theta = adjoint
+    ? rootNode.flatMap((_, b) => names.map((k) => `${b}:${k}`))
+    : wrt;
+  const nWrt = theta.length;
+  const unit = (j: number) => {
+    const row = new Array<number>(nWrt).fill(0);
+    row[j] = 1;
+    return row;
+  };
+
+  // parameter directions per model
+  const feeds = fit ? wrtFeeds(segment) : [];
+  const dirs: string[][] = fit
+    ? feeds.map((f) => f.filter((k): k is string => k !== null))
+    : forward
+      ? forwardDirections(segment, parNames, varNames)
+      : [];
+
   const models = segment.models.map((model, m) => {
-    const varNames = model.getNames();
-    const parNames = model.getParameterNames();
     const wire: TreeModel = {
       rhsWat: model.buildWat(),
       fnWats: [],
-      nY: varNames.length,
-      nPars: parNames.length,
+      nY: varNames[m].length,
+      nPars: parNames[m].length,
     };
-    if (nWrt > 0) {
-      const dirs = feeds[m].filter((k): k is string => k !== null);
+    if (fit || forward) {
+      const d = dirs[m];
       wire.sens = {
-        dirPar: dirs.map((k) => parNames.indexOf(k)),
-        ...(dirs.length === nWrt
-          ? { augDirectWat: model.buildJacobianWat(dirs) }
+        dirPar: d.map((k) => parNames[m].indexOf(k)),
+        ...(d.length === nWrt
+          ? { augDirectWat: model.buildJacobianWat(d) }
           : {}),
-        augGeneralWat: model.buildJacobianWat(dirs, nWrt),
+        augGeneralWat: model.buildJacobianWat(d, nWrt),
         link: model.conservationLaws(),
         fnGradWats: [],
       };
@@ -146,15 +233,23 @@ export function lowerSegment(
     if (adjoint) {
       wire.adjoint = {
         jacWat: model.buildStateJacobianWat(),
-        vjpWat: model.buildAdjointWat(parNames),
+        vjpWat: model.buildAdjointWat(parNames[m]),
         fnGradWats: [],
         link: model.conservationLaws(),
       };
     }
+    const out = derived[m] ?? [];
+    if (out.length > 0) {
+      wire.derived = {
+        n: out.length,
+        wat: model.buildWatDerived(out),
+        gradWat: model.buildWatDerivedGrad(out, parNames[m]),
+      };
+    }
     return {
       model,
-      varIdx: new Map(varNames.map((k, i) => [k, i])),
-      parIdx: new Map(parNames.map((k, i) => [k, i])),
+      varIdx: new Map(varNames[m].map((k, i) => [k, i])),
+      parIdx: new Map(parNames[m].map((k, i) => [k, i])),
       fed: new Set(feeds[m] ?? []),
       wire,
     };
@@ -164,6 +259,36 @@ export function lowerSegment(
     if (i === undefined) throw new Error(`Unknown ${kind} "${k}"`);
     return i;
   };
+
+  // the roots' seeds: forward S and dp/dθ, the adjoint's identity blocks
+  const rootPSens: number[][][] = segment.roots.map((r, b) => {
+    const m = nodes[rootNode[b]].model;
+    const pars = parNames[m] ?? [];
+    if (adjoint) {
+      return theta.map((_, j) =>
+        pars.map((q) => (b * names.length + nameIdx.get(q)! === j ? 1 : 0)),
+      );
+    }
+    if (!forward) return [];
+    const p =
+      r.pSens ??
+      wrt.map((k) => pars.map((q) => (q === k && dirs[m].includes(k) ? 1 : 0)));
+    if (p.length !== nWrt || p.some((row) => row.length !== pars.length)) {
+      throw new Error(`Root ${b}: dp/dθ isn't ${nWrt} rows of ${pars.length}`);
+    }
+    return p;
+  });
+  const rootS: number[][][] = forward
+    ? segment.roots.map((r, b) => {
+        const nY = varNames[nodes[rootNode[b]].model].length;
+        const s = r.xSens ?? wrt.map(() => new Array<number>(nY).fill(0));
+        if (s.length !== nWrt || s.some((row) => row.length !== nY)) {
+          throw new Error(`Root ${b}: dx/dθ isn't ${nWrt} rows of ${nY}`);
+        }
+        return s;
+      })
+    : [];
+
   const req: TreeRequest = {
     type: "opTree",
     requestId,
@@ -194,9 +319,14 @@ export function lowerSegment(
     req.dargs.push(...dargs);
   };
   const endModel: number[] = [];
-  for (const node of nodes) {
+  // parameters set on the path to each node, its own ops included
+  const setOnPath: Array<Set<string>> = [];
+  const taus: Array<{ o: number; k: number; moving: Moving }> = [];
+  nodes.forEach((node, k) => {
     let current = models[node.model];
     if (!current) throw new Error(`Unknown model ${node.model}`);
+    const sets = new Set(node.parent >= 0 ? setOnPath[node.parent] : []);
+    setOnPath.push(sets);
     const fn = (exprs: Base[]) => {
       if (exprs.length === 0) return -1;
       const { wire } = current;
@@ -211,7 +341,10 @@ export function lowerSegment(
     };
     req.parent.push(node.parent);
     req.nodeModel.push(node.model);
-    req.flags.push(OT_NODE_RECORD | (node.checkpoint ? OT_NODE_CHECKPOINT : 0));
+    req.flags.push(
+      (node.record === false ? 0 : OT_NODE_RECORD) |
+        (node.checkpoint ? OT_NODE_CHECKPOINT : 0),
+    );
     req.opStart.push(req.opCode.length);
     for (const o of node.ops) {
       switch (o.op) {
@@ -221,8 +354,9 @@ export function lowerSegment(
           const pre: Base[] = [];
           const cp: Array<[number, number]> = [];
           const cx: Array<[number, number]> = [];
-          for (const [k, v] of Object.entries(o.parameters)) {
-            const i = index(current.parIdx, "parameter", k);
+          for (const [key, v] of Object.entries(o.parameters)) {
+            const i = index(current.parIdx, "parameter", key);
+            sets.add(key);
             if (typeof v === "number") {
               cp.push([i, v]);
             } else {
@@ -231,8 +365,8 @@ export function lowerSegment(
             }
           }
           const preX: Base[] = [];
-          for (const [k, v] of Object.entries(o.variables)) {
-            const i = index(current.varIdx, "variable", k);
+          for (const [key, v] of Object.entries(o.variables)) {
+            const i = index(current.varIdx, "variable", key);
             if (typeof v === "number") {
               cx.push([i, v]);
             } else {
@@ -242,6 +376,7 @@ export function lowerSegment(
           }
           const qp = Object.entries(o.post?.parameters ?? {});
           const qx = Object.entries(o.post?.variables ?? {});
+          for (const [key] of qp) sets.add(key);
           const preFn = fn([...pre, ...preX]);
           const postFn = fn([...qp, ...qx].map(([, v]) => v));
           op(
@@ -258,9 +393,9 @@ export function lowerSegment(
               cx.length,
               ...cx.map(([i]) => i),
               qp.length,
-              ...qp.map(([k]) => index(current.parIdx, "parameter", k)),
+              ...qp.map(([key]) => index(current.parIdx, "parameter", key)),
               qx.length,
-              ...qx.map(([k]) => index(current.varIdx, "variable", k)),
+              ...qx.map(([key]) => index(current.varIdx, "variable", key)),
             ],
             [...cp.map(([, v]) => v), ...cx.map(([, v]) => v)],
           );
@@ -270,6 +405,9 @@ export function lowerSegment(
           op(OT.RESTART);
           break;
         case "integrate":
+          if ((forward || adjoint) && o.moving) {
+            taus.push({ o: req.opCode.length, k, moving: o.moving });
+          }
           op(OT.INTEGRATE, [o.grid.length], [o.tEnd, ...o.grid]);
           break;
         case "steady":
@@ -295,7 +433,8 @@ export function lowerSegment(
           op(OT.EMIT, [], [o.shift]);
           break;
         case "emitState":
-          op(OT.EMIT_STATE);
+          // a forward run hands on no state rows (MxlPy `Lowering.node`)
+          if (!forward) op(OT.EMIT_STATE);
           break;
         case "discard":
           op(OT.DISCARD);
@@ -303,24 +442,47 @@ export function lowerSegment(
         case "switch": {
           const target = models[o.model];
           if (!target) throw new Error(`Unknown model ${o.model}`);
-          const added = [...o.srcX, ...o.srcP].filter((i) => i < 0).length;
+          const tx = varNames[o.model];
+          const tp = parNames[o.model];
+          const addedX = tx.filter((_, i) => o.srcX[i] < 0);
+          const addedP = tp.filter((_, q) => o.srcP[q] < 0);
           if (
-            o.srcX.length !== target.wire.nY ||
-            o.srcP.length !== target.wire.nPars ||
-            o.defaults.length !== added
+            o.srcX.length !== tx.length ||
+            o.srcP.length !== tp.length ||
+            o.defaults.length !== addedX.length + addedP.length
           ) {
             throw new Error(
               "A switch must give every target variable and parameter a source or a default",
             );
           }
-          // with sensitivities: a dp/dθ row per added name, 0 (a constant
-          // default). One θ feeds would take θ's start value, as C writes θ
-          // into the roots only (MxlPy refuses it too).
-          checkAddedBack(target.model.getParameterNames(), o.srcP, target.fed);
+          let rows: number[][] = [];
+          if (fit) {
+            // a constant default; one θ feeds would take θ's start value, as
+            // C writes θ into the roots only (MxlPy refuses it too)
+            checkAddedBack(tp, o.srcP, target.fed);
+            rows = [...addedX, ...addedP].map(() =>
+              new Array<number>(nWrt).fill(0),
+            );
+          } else if (forward) {
+            rows = [
+              ...addedX.map((x) => initialRow(target.model, x, wrt)),
+              ...addedP.map((q) =>
+                dirs[o.model].includes(q) && wrt.includes(q)
+                  ? unit(wrt.indexOf(q))
+                  : new Array<number>(nWrt).fill(0),
+              ),
+            ];
+          } else if (adjoint) {
+            const block = rootOf[k] * names.length;
+            rows = [
+              ...addedX.map(() => new Array<number>(nWrt).fill(0)),
+              ...addedP.map((q) => unit(block + nameIdx.get(q)!)),
+            ];
+          }
           op(
             OT.SWITCH,
             [o.model, ...o.srcX, ...o.srcP],
-            [...o.defaults, ...new Array<number>(added * nWrt).fill(0)],
+            [...o.defaults, ...rows.flat()],
           );
           current = target;
           break;
@@ -329,7 +491,7 @@ export function lowerSegment(
     }
     endModel.push(models.indexOf(current));
     req.opCount.push(req.opCode.length - req.opStart[req.opStart.length - 1]);
-  }
+  });
   nodes.forEach((node, k) => {
     if (node.parent >= 0 && node.model !== endModel[node.parent]) {
       throw new Error(
@@ -337,7 +499,135 @@ export function lowerSegment(
       );
     }
   });
-  return req;
+  if (!forward && !adjoint) return req;
+
+  // moving step boundaries: their rows after every op's dargs (MxlPy `fill_tau`)
+  const opTau = req.opCode.map(() => -1);
+  const row = (terms: DurationTerm[], k: number): number[] | undefined => {
+    if (terms.length === 0) return undefined;
+    const b = rootOf[k];
+    const out = new Array<number>(nWrt).fill(0);
+    for (const term of terms) {
+      const g = durationGradient(term, {
+        model: nodes[rootNode[b]].model,
+        parNames: parNames[nodes[rootNode[b]].model],
+        p: segment.roots[b].p,
+        fixed: setOnPath[k],
+      });
+      for (const [name, d] of g) {
+        if (adjoint) {
+          out[b * names.length + nameIdx.get(name)!] += d;
+        } else {
+          const q = parNames[nodes[rootNode[b]].model].indexOf(name);
+          rootPSens[b].forEach((pRow, r) => (out[r] += d * pRow[q]));
+        }
+      }
+    }
+    return out;
+  };
+  for (const { o, k, moving } of taus) {
+    let start = row(moving.start, k);
+    let end = row(moving.end, k);
+    const seed = forward ? segment.roots[rootOf[k]].offsetSens : undefined;
+    if (moving.seeded && seed) {
+      start = start ? start.map((v, r) => v + seed[r]) : [...seed];
+      end = end ? end.map((v, r) => v + seed[r]) : [...seed];
+    }
+    if (!start && !end) continue;
+    opTau[o] = req.dargs.length;
+    const zero = new Array<number>(nWrt).fill(0);
+    req.dargs.push(...(start ?? zero), ...(end ?? zero));
+  }
+  return {
+    ...req,
+    nWrt,
+    theta,
+    ...(forward ? { rootS: rootS.flatMap((s) => s.flat()) } : {}),
+    rootPSens: rootPSens.flatMap((p) => p.flat()),
+    opTau,
+  };
+}
+
+/**
+ * Forward analyses: the parameter directions of each model (MxlPy's
+ * `ForwardCarrier.switched_wrt`): the root models' `Segment.directions`;
+ * a switch's target its fitted parameters, the source's directions it
+ * still has, then the parameters it adds.
+ */
+function forwardDirections(
+  segment: Segment,
+  parNames: string[][],
+  varNames: string[][],
+): string[][] {
+  const wrt = segment.wrt ?? [];
+  const dirs: Array<string[] | undefined> = segment.models.map(() => undefined);
+  const reach = (m: number, d: string[]) => {
+    const had = dirs[m];
+    if (had && had.join("\0") !== d.join("\0")) {
+      throw new Error(
+        `A structure reached with other sensitivity directions ([${had.join(", ")}], [${d.join(", ")}]): MxlPy runs this scenario`,
+      );
+    }
+    dirs[m] = d;
+  };
+  const first = segment.nodes.find((n) => n.parent < 0);
+  // fitted initial values, by the root's structure (a clamp may make one a parameter)
+  const wrtVariables = new Set(
+    first ? wrt.filter((k) => varNames[first.model].includes(k)) : [],
+  );
+  const end: number[] = [];
+  segment.nodes.forEach((node) => {
+    let current = node.model;
+    if (node.parent < 0) {
+      const own = parNames[current];
+      for (const k of segment.directions ?? []) {
+        if (!own.includes(k)) {
+          throw new Error(`A direction "${k}" the root's model doesn't have`);
+        }
+      }
+      reach(
+        current,
+        segment.directions ??
+          wrt.filter((k) => own.includes(k) && !wrtVariables.has(k)),
+      );
+    } else {
+      current = end[node.parent];
+    }
+    for (const o of node.ops) {
+      if (o.op !== "switch") continue;
+      const free = parNames[o.model];
+      const before = new Set(parNames[current]);
+      reach(o.model, [
+        ...new Set([
+          ...wrt.filter((k) => free.includes(k) && !wrtVariables.has(k)),
+          ...dirs[current]!.filter((k) => free.includes(k)),
+          ...free.filter((k) => !before.has(k)),
+        ]),
+      ]);
+      current = o.model;
+    }
+    end.push(current);
+  });
+  return dirs.map((d) => d ?? []);
+}
+
+/**
+ * D (a variable's default initial value) / dθ, of a variable a switch adds
+ * (MxlPy `ForwardCarrier._default_rows`): a fitted initial value 1, a
+ * constant 0. MxlPy runs initial assignments (finite differences).
+ */
+function initialRow(
+  model: ModelBuilderBase,
+  name: string,
+  wrt: string[],
+): number[] {
+  const value = model.variables.get(name)?.value;
+  if (value instanceof Base) {
+    throw new Error(
+      `An edit adds the variable "${name}" with an initial assignment: its sensitivities need MxlPy`,
+    );
+  }
+  return wrt.map((k) => (k === name ? 1 : 0));
 }
 
 /** The executor running each segment as one {@link RunTree} call. */

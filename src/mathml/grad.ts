@@ -26,8 +26,10 @@ import { Add, Minus, Mul } from "./nary.js";
  * top-level circular references (e.g. a class field initializer referencing
  * the other module) would be unsafe here; nothing in either module does that.
  *
- * `gradient()` is a single-expression-tree utility for testing `pushGradient`
- * against finite differences in isolation — *not* the full multi-equation,
+ * `gradient()` is the single-expression-tree form: for testing `pushGradient`
+ * against finite differences in isolation, and for host-side gradients of
+ * single expressions (analysis/durations.ts: dτ/dθ of expression step
+ * durations; forward SET rows) — *not* the full multi-equation,
  * intermediate-sharing graph orchestration a real model's adjoint WAT needs
  * (topological walk across a whole system of reactions/derived quantities,
  * shared via named intermediates like `wat-codegen.ts` already does for the
@@ -66,7 +68,7 @@ export function negAdjoint(adjoint: Base): Base {
  * reached that name, or a literal `Num(0)` if none did). Seeds the backward
  * pass with `d(expr)/d(expr) = 1`.
  *
- * Testing utility only — see this module's doc comment.
+ * A single expression only — see this module's doc comment.
  */
 export function gradient(expr: Base, wrt: string[]): Map<string, Base> {
   const grads: GradMap = new Map();

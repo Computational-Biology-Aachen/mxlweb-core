@@ -45,11 +45,6 @@ export interface TreeAdjointRequest extends TreeRequest {
   nWrt: number;
   /** Each root's dp/dθ (nWrt rows of its start model's nPars, P[r nPars + q]), concatenated in root order. */
   rootPSens: number[];
-  /**
-   * Per op, -1 or (an INTEGRATE) an offset into dargs of 2 nWrt values:
-   * dτ_start/dθ, then dτ_end/dθ of a moving step boundary. Default: all -1.
-   */
-  opTau?: number[];
   /** Bytes the integration tapes may hold together (default `DEFAULT_MAX_TAPE_BYTES`, as MxlPy's `Native`; <= 0: no limit); above it the backward re-records them one at a time. */
   maxTapeBytes?: number;
 }

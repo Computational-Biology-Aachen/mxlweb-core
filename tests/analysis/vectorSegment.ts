@@ -1,13 +1,24 @@
 /**
  * The op-tree conformance vectors (tests/vendor/conformance) on the TS side:
  * their test models built from each vector's `definition` (OdeModelBuilder +
- * the model codegen) and a vector's tree as a {@link Segment}, its switches'
- * gathers mapped onto the TS models by name.
+ * the model codegen, with the definition's conserved totals) and a vector's
+ * tree as a {@link Segment}, its switches' gathers mapped onto the TS models
+ * by name and its moving boundaries' rows dτ/dθ as linear durations
+ * Σ row_k · param.k.
  */
-import type { Segment, SegmentOp, SwitchOp } from "../../src/analysis/index.js";
+import type {
+  DurationTerm,
+  Segment,
+  SegmentOp,
+  SwitchOp,
+} from "../../src/analysis/index.js";
 import {
+  Add,
   type Base,
+  Mul,
+  Name,
   nameRenamer,
+  Num,
   parseExpression,
 } from "../../src/mathml/index.js";
 import { OdeModelBuilder } from "../../src/odeModelBuilder.js";
@@ -69,6 +80,9 @@ export function buildModel(
   for (const [k, e] of Object.entries(derived)) {
     m.addAssignment(k, { fn: parseExpression(e) });
   }
+  // conserved totals an ODE model can't derive (a kinetic model would)
+  const link = def.link;
+  if (link) m.conservationLaws = () => link;
   return m;
 }
 
@@ -203,13 +217,32 @@ export function toSegment(
         case "restart":
           clock = 0;
           return { op: "restart" };
-        case "integrate":
+        case "integrate": {
           clock = o.t_end as number;
+          const tau = o.tau as { start: Values; end: Values } | undefined;
+          const linear = (row: Values): DurationTerm[] => {
+            const terms = Object.entries(row).map(
+              ([k, v]) => new Mul([new Num(v), new Name(`param.${k}`)]),
+            );
+            return terms.length > 0
+              ? [{ expr: new Add(terms), model: structures.indexOf(s) }]
+              : [];
+          };
           return {
             op: "integrate",
             tEnd: clock,
             grid: (o.grid as number[] | undefined) ?? [],
+            ...(tau
+              ? {
+                  moving: {
+                    start: linear(tau.start),
+                    end: linear(tau.end),
+                    seeded: true,
+                  },
+                }
+              : {}),
           };
+        }
         case "steady":
           return {
             op: "steady",
