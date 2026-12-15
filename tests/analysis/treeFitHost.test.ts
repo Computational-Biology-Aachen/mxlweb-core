@@ -9,7 +9,10 @@
  *   the true values (a plain tree condition, no host), from θ0 with the
  *   boundary on either side of observations and exactly on one;
  * - a duration invalid at the start: rejected by `buildTreeFit`, and -9
- *   naming the condition from `jacobian_init_tree`.
+ *   naming the condition from `jacobian_init_tree`;
+ * - a host evaluation throwing mid-fit is a rejected step (the fit still
+ *   converges), a trap in its nested run fails the fit;
+ * - a steady pre-run solved with the fit's ssTol / ssTMax, as a tree node.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -27,6 +30,7 @@ import { runTree } from "../../src/backends/wasm/opTree.js";
 import {
   freeTreeFit,
   initTreeFit,
+  treeFitChunk,
   treeFitRows,
   type TreeFitWire,
 } from "../../src/backends/wasm/treeFit.js";
@@ -121,16 +125,20 @@ function build(c: FitCondition[], options: TreeFitOptions): TreeFitWire {
   return b.wire;
 }
 
-/** Fits `wire` from its θ0; θ̂ and the stop code. */
-async function fit(wire: TreeFitWire) {
+/** Fits `wire` from its θ0 (`patch`: the started session's host conditions); θ̂ and the stop code. */
+async function fit(
+  wire: TreeFitWire,
+  patch?: (hosts: HostCondition[]) => void,
+) {
   const started = await initTreeFit(radau, wire, compile);
   if (!started.ok) throw new Error(started.message);
+  patch?.(started.session.hosts!.conditions);
   const n = wire.thetaNames.length;
   const out = radau._malloc(n * 8);
   let info = 5;
   try {
     for (let c = 0; c < 100 && info === 5; c++)
-      info = radau._jacobian_chunk(20);
+      info = treeFitChunk(radau, started.session, 20);
     radau._jacobian_get_params(out);
     return { info, theta: read(out, n) };
   } finally {
@@ -141,6 +149,17 @@ async function fit(wire: TreeFitWire) {
 
 const maxRelative = (got: number[], want: number[]) =>
   Math.max(...got.map((g, r) => Math.abs(g - want[r]) / Math.abs(want[r])));
+
+/** Makes the `n`-th evaluation of `c` (counted from the patch) throw `error`. */
+function failOnce(c: HostCondition, n: number, error: Error): () => number {
+  const evaluate = c.evaluate.bind(c);
+  let calls = 0;
+  c.evaluate = function* (theta: number[]) {
+    if (++calls === n) throw error;
+    return yield* evaluate(theta);
+  };
+  return () => calls;
+}
 
 /** A host condition's residual rows and Jacobian at θ, its calls run headless. */
 async function hostRowsAt(c: HostCondition, theta: number[]) {
@@ -270,5 +289,114 @@ describe("moving conditions as host experiments", () => {
       expect(started.rc).toBe(-9);
       expect(started.message).toMatch(why);
     }
+  });
+  it("rejects a step whose host evaluation throws mid-fit, and converges", async () => {
+    const data = await truthData();
+    const wire = build([moving("param.tau", data)], {
+      theta: ["k", "tau"],
+      theta0: [0.6, 1.2],
+    });
+    let calls = () => 0;
+    const { info, theta } = await fit(wire, ([c]) => {
+      calls = failOnce(c, 3, new Error("injected"));
+    });
+    expect(calls()).toBeGreaterThan(3);
+    expect(info).toBeGreaterThanOrEqual(1);
+    expect(info).toBeLessThanOrEqual(4);
+    expect(maxRelative(theta, [TRUTH.k, TRUTH.tau])).toBeLessThan(1e-6);
+  });
+
+  it("fails the fit with a trap in a host's nested run", async () => {
+    const wire = build(
+      [
+        moving(
+          "param.tau",
+          TIMES.map(() => 1),
+        ),
+      ],
+      {
+        theta: ["k", "tau"],
+        theta0: [0.6, 1.2],
+      },
+    );
+    const started = await initTreeFit(radau, wire, compile);
+    if (!started.ok) throw new Error(started.message);
+    failOnce(
+      started.session.hosts!.conditions[0],
+      2,
+      new WebAssembly.RuntimeError("unreachable"),
+    );
+    try {
+      let error: unknown;
+      try {
+        for (let c = 0; c < 10; c++) treeFitChunk(radau, started.session, 20);
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(WebAssembly.RuntimeError);
+      expect((error as Error).message).toMatch(
+        /condition "moving": unreachable/,
+      );
+    } finally {
+      freeTreeFit(radau, started.session);
+    }
+  });
+
+  it("solves a host's steady states with the fit's ssTol / ssTMax, as tree nodes", async () => {
+    // a steady pre-run (u = 1: x = 1 / k), loose enough to stop early
+    const pre = (first: number | string): Scenario => ({
+      ...protocol(first),
+      pre: [{ kind: "steadyState", set: { u: 1 } }],
+    });
+    const loose = { ssTol: 0.1, ssTMax: 0.5 };
+    const rows = async (ss: { ssTol?: number; ssTMax?: number }) => {
+      // the host (data 0: its residuals are x)
+      const wire = build(
+        [
+          {
+            ...moving(
+              "param.tau",
+              TIMES.map(() => 0),
+            ),
+            scenarios: { pulse: pre("param.tau") },
+          },
+        ],
+        { theta: ["k", "tau"], ...ss },
+      );
+      const host = new HostCondition(wire.hosts![0], wire.thetaNames);
+      const { res } = await hostRowsAt(host, [TRUTH.k, TRUTH.tau]);
+      // the same run as a tree node
+      const tree = build(
+        [
+          {
+            name: "fixed",
+            model: pulse(),
+            scenario: "fixed",
+            scenarios: { fixed: pre(TRUTH.tau) },
+            data: { time: TIMES, values: { x: TIMES.map(() => 0) } },
+          },
+        ],
+        { theta: ["k"], ...ss },
+      );
+      const started = await initTreeFit(radau, tree, compile);
+      if (!started.ok) throw new Error(started.message);
+      const out = radau._malloc(TIMES.length * 8);
+      try {
+        radau._jacobian_get_predictions(out);
+        return { host: res, tree: read(out, TIMES.length) };
+      } finally {
+        radau._free(out);
+        freeTreeFit(radau, started.session);
+      }
+    };
+    const a = await rows(loose);
+    const b = await rows({});
+    const moved = maxRelative(a.host, b.host);
+    console.log(
+      `steady pre-run, ssTol 0.1 / ssTMax 0.5 vs the defaults: rows move by ${moved.toExponential(2)} (max relative); host vs tree ${maxRelative(a.host, a.tree).toExponential(2)}`,
+    );
+    expect(moved).toBeGreaterThan(1e-3);
+    expect(maxRelative(a.host, a.tree)).toBeLessThan(1e-8);
+    expect(maxRelative(b.host, b.tree)).toBeLessThan(1e-8);
   });
 });

@@ -26,7 +26,11 @@ import {
   type TreeRequest,
   type TreeResult,
 } from "./opTree.js";
-import type { EmscriptenModule, Runtime } from "./wasmLoader.js";
+import {
+  isWasmTrap,
+  type EmscriptenModule,
+  type Runtime,
+} from "./wasmLoader.js";
 
 /**
  * Where a fit worker message runs (fitWorker.ts). A FIT_INIT picks its module
@@ -160,6 +164,8 @@ export interface TreeFitSession {
 interface TreeFitHosts {
   conditions: HostCondition[];
   fnIdx: number;
+  /** A trap in a nested run: the instance is unusable, the fit must fail with it. */
+  trap(): WebAssembly.RuntimeError | undefined;
   release(): void;
 }
 
@@ -178,7 +184,10 @@ function drive<T>(
  * at θ0 to compile the models its forward calls use (the callback can't
  * await), then one callback evaluates any of them at the fit's trial θ. It
  * never throws into C: a failure returns 1 (a rejected step, -9 at the
- * start) and keeps its reason in `lastError`.
+ * start) and keeps its reason in `lastError`. A trap (or Emscripten abort)
+ * in a nested run is kept instead (`trap`), every later call returns 1 at
+ * once, and the caller rethrows it when C returns ({@link throwHostTrap}):
+ * the instance is dropped, as after a trap in the fit itself.
  */
 async function startHosts(
   mod: EmscriptenModule,
@@ -219,7 +228,8 @@ async function startHosts(
         }
         try {
           step = calls.next(run(step.value));
-        } catch {
+        } catch (e) {
+          if (isWasmTrap(e)) throw e;
           break;
         }
       }
@@ -228,6 +238,7 @@ async function startHosts(
     release();
     throw e;
   }
+  let trap: WebAssembly.RuntimeError | undefined;
   const fn = (
     exp: number,
     nTheta: number,
@@ -237,6 +248,7 @@ async function startHosts(
     jacPtr: number,
   ): number => {
     const c = conditions[exp];
+    if (trap) return 1;
     try {
       const theta = Array.from(
         mod.HEAPF64.subarray(thetaPtr / 8, thetaPtr / 8 + nTheta),
@@ -250,6 +262,11 @@ async function startHosts(
       return 0;
     } catch (e) {
       c.lastError = e instanceof Error ? e.message : String(e);
+      if (isWasmTrap(e)) {
+        trap = new WebAssembly.RuntimeError(
+          `condition "${c.name}": ${c.lastError}`,
+        );
+      }
       return 1;
     }
   };
@@ -260,6 +277,7 @@ async function startHosts(
   return {
     conditions,
     fnIdx,
+    trap: () => trap,
     release() {
       mod.removeFunction(fnIdx);
       release();
@@ -387,6 +405,8 @@ export async function initTreeFit(
   } finally {
     for (const ptr of ptrs) mod._free(ptr);
   }
+  const trap = hosts?.trap();
+  if (trap) throw trap;
   if (rc !== 0) {
     const failed = mod._jacobian_failed_experiment();
     const host = hosts?.conditions[failed - wire.nodeNames.length];
@@ -398,6 +418,27 @@ export async function initTreeFit(
     };
   }
   return { ok: true, session: { handles, ...(hosts ? { hosts } : {}) } };
+}
+
+/**
+ * Throws the trap a host experiment's nested run hit during the last call
+ * into the session (`jacobian_init_tree`, `jacobian_chunk`, the getters
+ * that evaluate): the instance is unusable, so the fit fails with it.
+ */
+export function throwHostTrap(session: TreeFitSession): void {
+  const trap = session.hosts?.trap();
+  if (trap) throw trap;
+}
+
+/** `jacobian_chunk(maxfev)` of a tree fit, failing with a host experiment's trap. */
+export function treeFitChunk(
+  mod: EmscriptenModule,
+  session: TreeFitSession,
+  maxfev: number,
+): number {
+  const info = mod._jacobian_chunk(maxfev);
+  throwHostTrap(session);
+  return info;
 }
 
 /** Frees the fit session and every model handle and table slot it registered. */

@@ -47,6 +47,8 @@ import {
   fitRoute,
   freeTreeFit,
   initTreeFit,
+  throwHostTrap,
+  treeFitChunk,
   treeFitRows,
   type TreeFitSession,
 } from "./treeFit.js";
@@ -292,6 +294,8 @@ function readPredictions(
         : s.backend === "lm-jacobian"
           ? mod._jacobian_get_predictions(outPtr)
           : mod._fit_get_predictions(outPtr);
+    // a tree fit's host experiments run while predicting
+    if (s.tree) throwHostTrap(s.tree);
     if (rc !== 0) return undefined;
     return Array.from(
       mod.HEAPF64.subarray(outPtr / 8, outPtr / 8 + s.nPredictions),
@@ -690,7 +694,9 @@ function handleJacobianChunk(
   mod: EmscriptenModule,
   s: FitSession,
 ) {
-  const info = mod._jacobian_chunk(req.maxIterations);
+  const info = s.tree
+    ? treeFitChunk(mod, s.tree, req.maxIterations)
+    : mod._jacobian_chunk(req.maxIterations);
   const outPtr = mod._malloc(s.nPars * 8);
   let params: number[];
   try {

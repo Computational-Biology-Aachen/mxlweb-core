@@ -61,6 +61,11 @@ export interface SensitivityOptions {
    * durations read them, and they are every structure's defaults.
    */
   bind?: ReadonlyMap<string, number>;
+  /**
+   * Every steady state's tolerance and maximum integration time, winning
+   * over the scenarios' (a tree fit's `ssTol` / `ssTMax`, as its nodes).
+   */
+  steady?: { tol: number; tMax: number };
 }
 
 /** The scenarios lowered with sensitivity grids and moving boundaries. */
@@ -471,8 +476,12 @@ export function* forwardCalls(
     // the parent's output-offset terms are the root's offsetSens here
     const inherited = p.parent ? p.parent.endTerms.length : 0;
     const own = (terms: DurationTerm[]) => terms.slice(inherited);
-    ops = ops.map((o): SegmentOp =>
-      o.op === "integrate" && o.moving?.seeded
+    const steady = opts.steady;
+    ops = ops.map((o): SegmentOp => {
+      if (o.op === "steady" && steady) {
+        return { op: "steady", tol: steady.tol, tMax: steady.tMax };
+      }
+      return o.op === "integrate" && o.moving?.seeded
         ? {
             ...o,
             moving: {
@@ -481,8 +490,8 @@ export function* forwardCalls(
               end: own(o.moving.end),
             },
           }
-        : o,
-    );
+        : o;
+    });
     const pSens = wrt.map((_, r) =>
       s0.parNames.map((q) => carried.chain.get(q)?.[r] ?? 0),
     );

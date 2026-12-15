@@ -49,6 +49,9 @@ export interface TreeFitHost {
   /** The default simulation of scenarios without one. */
   simulate?: Simulation;
   solver: SolverSettings;
+  /** The fit's steady-state tolerance and maximum integration time, as its tree nodes'. */
+  ssTol: number;
+  ssTMax: number;
   /** Its residual rows: per data column (in `data.values` order), one per data row in time order. */
   rows: number;
 }
@@ -266,6 +269,7 @@ export class HostCondition {
       ...(spec.simulate ? { simulate: spec.simulate } : {}),
       table: this.table,
       bind,
+      steady: { tol: spec.ssTol, tMax: spec.ssTMax },
     });
     return this.residuals(calls[calls.length - 1]);
   }

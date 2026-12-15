@@ -286,6 +286,8 @@ export function buildTreeFit(
           ...(c.modelData ? { modelData: c.modelData } : {}),
           ...(options.simulate ? { simulate: options.simulate } : {}),
           solver: { ...solver },
+          ssTol,
+          ssTMax,
           rows: hostRows(c.data),
         });
         return;
