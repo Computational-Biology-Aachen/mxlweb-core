@@ -1,7 +1,7 @@
 import type { WatContext } from "../backends/wasm/wat-context.js";
 import { Base, type GradMap, Num, Unary } from "./base.js";
 import { mulAdjoint, negAdjoint } from "./grad.js";
-import { Add, Divide, Minus, Mul } from "./nary.js";
+import { Add, Divide, GreaterEqual, Minus, Mul, Piecewise } from "./nary.js";
 import { Sqrt } from "./unary-special.js";
 
 /**
@@ -39,10 +39,14 @@ export class Abs extends Unary {
   toWat(ctx: WatContext): string {
     return `(f64.abs ${this.child.toWat(ctx)})`;
   }
-  /** d/dchild[|child|] = child/|child| (undefined exactly at 0 — measure zero, same accepted convention as the other non-smooth nodes, ADR 0005 §2.2.1). */
+  /** d/dchild[|child|] = 1 for child ≥ 0, else -1 (at 0 the one-sided derivative, as MxlPy: models do start at 0). */
   pushGradient(adjoint: Base, grads: GradMap): void {
-    const factor = new Divide([this.child, new Abs(this.child)]);
-    this.child.pushGradient(mulAdjoint(adjoint, factor), grads);
+    const sign = new Piecewise([
+      new Num(1),
+      new GreaterEqual([this.child, new Num(0)]),
+      new Num(-1),
+    ]);
+    this.child.pushGradient(mulAdjoint(adjoint, sign), grads);
   }
 }
 

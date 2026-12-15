@@ -308,6 +308,42 @@ describe("Piecewise — gradient follows the taken branch only", () => {
   });
 });
 
+describe("gradients at 0, where models often start", () => {
+  const [a, b] = [new Name("a"), new Name("b")];
+  /** d expr / d name at `env`. */
+  const at = (expr: Base, name: string, env: Record<string, number>) =>
+    evalExpr(gradient(expr, [name]).get(name)!, env);
+
+  it("a guarded division isn't evaluated where its guard fails", () => {
+    const sum = new Add([a, b]);
+    const guarded = new Piecewise([
+      new Divide([a, sum]),
+      new GreaterThan([sum, new Num(0)]),
+      new Num(0),
+    ]);
+    expect(at(guarded, "a", { a: 0, b: 0 })).toBe(0);
+    expect(at(guarded, "a", { a: 1, b: 3 })).toBeCloseTo(3 / 16, 12);
+    const otherwise = new Piecewise([
+      new Num(0),
+      new LessEqual([sum, new Num(0)]),
+      new Divide([a, sum]),
+    ]);
+    expect(at(otherwise, "b", { a: 0, b: 0 })).toBe(0);
+    const max = new Max([new Num(1), new Divide([new Num(-1), a])]);
+    expect(at(max, "a", { a: 0 })).toBe(0);
+  });
+
+  it("a power has no dependence on its exponent at base 0", () => {
+    expect(at(new Pow(a, b), "b", { a: 0, b: 5 })).toBe(0);
+    expect(at(new Pow(a, b), "a", { a: 0, b: 5 })).toBe(0);
+  });
+
+  it("|a| has slope 1 at 0", () => {
+    expect(at(new Abs(a), "a", { a: 0 })).toBe(1);
+    expect(at(new Abs(a), "a", { a: -2 })).toBe(-1);
+  });
+});
+
 describe("comparison/boolean node types — all documented zero", () => {
   const cases: [name: string, expr: Base][] = [
     ["And", new And([new Name("a"), new Name("b")])],

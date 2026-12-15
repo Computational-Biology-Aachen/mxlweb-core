@@ -9,14 +9,19 @@ import {
   Binary,
   type GradMap,
   Log,
+  Max,
+  Min,
   Mul,
   Name,
   Nary,
+  NotEqual,
   Nullary,
   Num,
+  Piecewise,
   Sqrt,
   Unary,
   nameRenamer,
+  pushGated,
 } from "./mathml/index.js";
 import { RESERVED, uniqueName } from "./identifiers.js";
 import {
@@ -431,6 +436,7 @@ export function buildDerivedGradGraph(
 } {
   const ir = liftSubexpressions(gradientForm(modelIr));
   const lengths = irArrayLengths(ir);
+  const guarded = guardedNames(ir);
   const allIntermediates = [...ir.intermediates, ...ir.readouts];
   const known = new Set(allIntermediates.map((m) => m.name));
   for (const key of selectedDerived) {
@@ -453,7 +459,7 @@ export function buildDerivedGradGraph(
       const accumName = `__dgrad_${k}_accum_${name}`;
       const sum = sumContributions(contributions);
       accum.push({ name: accumName, expr: sum });
-      pushFrom(ir, lengths, name, accumName, sum, expr, grads);
+      pushFrom(ir, lengths, guarded, name, accumName, sum, expr, grads);
     }
     ir.varNames.forEach((name, m) =>
       outputs.push({
@@ -509,6 +515,32 @@ function sumContributions(contributions: Base[] | undefined): Base {
   return contributions.length === 1 ? contributions[0] : new Add(contributions);
 }
 
+/** Intermediates a `Piecewise`, `Max` or `Min` branch reads, directly or through others. */
+function guardedNames(ir: ModelIR): Set<string> {
+  const defs = new Map(
+    [...ir.intermediates, ...ir.readouts].map((m) => [m.name, m.expr]),
+  );
+  const guarded = new Set<string>();
+  const add = (name: string) => {
+    const def = defs.get(name);
+    if (def === undefined || guarded.has(name)) return;
+    guarded.add(name);
+    for (const s of def.getSymbols(new Set())) add(s);
+  };
+  const walk = (e: Base): Base => {
+    if (e instanceof Piecewise || e instanceof Max || e instanceof Min) {
+      for (const c of e.children) {
+        if (!BOOLEAN_NODES.has(c.nodeType)) {
+          for (const s of c.getSymbols(new Set())) add(s);
+        }
+      }
+    }
+    return mapChildren(e, walk);
+  };
+  for (const e of [...defs.values(), ...ir.dxdt.values()]) walk(e);
+  return guarded;
+}
+
 /**
  * The reverse-pass step for the intermediate `name = expr`, whose adjoint is
  * the accumulator `accumName = accum`: push it into `expr`'s operands.
@@ -517,18 +549,33 @@ function sumContributions(contributions: Base[] | undefined): Base {
  * gets the sum of its per-element adjoints: an array contribution is reduced
  * with `Sum`, a number one (an adjoint broadcast over the array) multiplied by
  * the length. `lengths` learns the accumulator's own shape.
+ *
+ * An intermediate (of numbers) used in branches (`guarded`) may be singular
+ * where none is taken (`s > 0 ? a / s : 0` at s = 0). Its adjoint is 0 there
+ * and contributes 0, not 0 · Infinity = NaN.
  */
 function pushFrom(
   ir: ModelIR,
   lengths: Map<string, number>,
+  guarded: Set<string>,
   name: string,
   accumName: string,
   accum: Base,
   expr: Base,
   grads: GradMap,
 ): void {
+  const push = (into: GradMap) => {
+    const adjoint = new Name(accumName);
+    const numbers = [name, ...expr.getSymbols(new Set())].every(
+      (s) => !lengths.has(s),
+    );
+    if (guarded.has(name) && numbers) {
+      const reached = new NotEqual([adjoint, new Num(0)]);
+      pushGated(expr, adjoint, reached, into);
+    } else expr.pushGradient(adjoint, into);
+  };
   if (!hasArrays(ir)) {
-    expr.pushGradient(new Name(accumName), grads);
+    push(grads);
     return;
   }
   const length = (e: Base) => exprLength(e, lengths, ir.data, `"${name}"`);
@@ -536,7 +583,7 @@ function pushFrom(
   if (accumLength !== undefined) lengths.set(accumName, accumLength);
   const source = lengths.get(name);
   if (source === undefined) {
-    expr.pushGradient(new Name(accumName), grads);
+    push(grads);
     return;
   }
   const local: GradMap = new Map();
@@ -650,8 +697,9 @@ const BOOLEAN_NODES = new Set([
  * linear in the model's size. Lifted temporaries of `intermediates`/`dxdt`
  * join `intermediates` and those of `readouts` join `readouts`, each right
  * before its first user, preserving topological order. Evaluating a lifted
- * `Piecewise` branch eagerly is harmless: f64 arithmetic never traps, and
- * an untaken branch's value is never selected.
+ * `Piecewise` branch eagerly is harmless: f64 arithmetic never traps, an
+ * untaken branch's value is never selected, and its adjoint is gated
+ * (`pushFrom`).
  */
 function liftSubexpressions(ir: ModelIR): ModelIR {
   let counter = 0;
@@ -721,6 +769,7 @@ export function buildAdjointGraph(
 ): AdjointGraph {
   const ir = liftSubexpressions(gradientForm(modelIr));
   const lengths = irArrayLengths(ir);
+  const guarded = guardedNames(ir);
   const lambdaNames = ir.varNames.map((_, i) => adjointLambdaName(i));
   const lTerms = ir.varNames.map(
     (name, i) => new Mul([new Name(lambdaNames[i]), rhsOf(ir, name)]),
@@ -742,7 +791,7 @@ export function buildAdjointGraph(
     // Push the *local reference*, not `contributions` again, so anything
     // further upstream shares this one computed value instead of
     // re-expanding it at every use.
-    pushFrom(ir, lengths, name, accumName, sum, expr, grads);
+    pushFrom(ir, lengths, guarded, name, accumName, sum, expr, grads);
   }
 
   return {
@@ -841,6 +890,7 @@ export function buildJacobianGraph(
 ): JacobianGraph {
   const ir = liftSubexpressions(gradientForm(modelIr));
   const lengths = irArrayLengths(ir);
+  const guarded = guardedNames(ir);
   const nY = ir.varNames.length;
   const nTheta = thetaNames.length;
 
@@ -864,7 +914,7 @@ export function buildJacobianGraph(
       const accumName = `__jac_${k}_accum_${name}`;
       const sum = sumContributions(contributions);
       accum.push({ name: accumName, expr: sum });
-      pushFrom(ir, lengths, name, accumName, sum, expr, grads);
+      pushFrom(ir, lengths, guarded, name, accumName, sum, expr, grads);
     }
 
     // dfDy[k][m] gets embedded in *every* j's sensitivity equation for this

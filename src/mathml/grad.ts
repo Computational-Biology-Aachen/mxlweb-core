@@ -1,5 +1,5 @@
-import { Base, type GradMap, Num } from "./base.js";
-import { Add, Minus, Mul } from "./nary.js";
+import { Base, type GradMap, Num, pushGradientTo } from "./base.js";
+import { Add, Minus, Mul, Piecewise } from "./nary.js";
 
 /**
  * Reverse-mode sensitivity (ADR 0005, mxlweb repo, §2.2/§2.2.1). Every concrete
@@ -60,6 +60,27 @@ export function negAdjoint(adjoint: Base): Base {
   }
   if (adjoint instanceof Num) return new Num(-adjoint.value);
   return new Minus([adjoint]);
+}
+
+/**
+ * Pushes `adjoint` into `child` where `taken` holds, and 0 elsewhere. Each
+ * contribution is a branch of a {@link Piecewise}, which evaluates only the
+ * one it takes: multiplying by a 0/1 indicator would give 0 · NaN for a
+ * child that is singular where it isn't taken (`s > 0 ? a / s : 0` at s = 0).
+ */
+export function pushGated(
+  child: Base,
+  adjoint: Base,
+  taken: Base,
+  grads: GradMap,
+): void {
+  const own: GradMap = new Map();
+  child.pushGradient(adjoint, own);
+  for (const [name, contributions] of own) {
+    for (const c of contributions) {
+      pushGradientTo(grads, name, new Piecewise([c, taken, new Num(0)]));
+    }
+  }
 }
 
 /**

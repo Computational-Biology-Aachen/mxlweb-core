@@ -1,6 +1,6 @@
 import type { WatContext } from "../backends/wasm/wat-context.js";
 import { Base, type GradMap, Nary, Num } from "./base.js";
-import { mulAdjoint, negAdjoint } from "./grad.js";
+import { mulAdjoint, negAdjoint, pushGated } from "./grad.js";
 
 /**
  * Variadic operator nodes: arithmetic (`+`, `-`, `*`, `/`, integer division,
@@ -44,7 +44,7 @@ export class Max extends Nary {
   pushGradient(adjoint: Base, grads: GradMap): void {
     // Route the adjoint only to whichever child(ren) actually achieved the
     // max — the standard lax.cond/jnp.where-style subgradient rule. Built as
-    // a runtime-evaluated indicator (Piecewise), since which child wins
+    // a runtime-evaluated gate (`pushGated`), since which child wins
     // depends on values only known when the model is actually solved, not
     // at codegen time. Ties get credit on every side that's tied, not just
     // the first — a defensible, simpler convention than picking one.
@@ -53,8 +53,7 @@ export class Max extends Nary {
       const isMax = new And(
         others.map((o) => new GreaterEqual([this.children[i], o])),
       );
-      const indicator = new Piecewise([new Num(1), isMax, new Num(0)]);
-      this.children[i].pushGradient(mulAdjoint(adjoint, indicator), grads);
+      pushGated(this.children[i], adjoint, isMax, grads);
     }
   }
 }
@@ -90,8 +89,7 @@ export class Min extends Nary {
       const isMin = new And(
         others.map((o) => new LessEqual([this.children[i], o])),
       );
-      const indicator = new Piecewise([new Num(1), isMin, new Num(0)]);
-      this.children[i].pushGradient(mulAdjoint(adjoint, indicator), grads);
+      pushGated(this.children[i], adjoint, isMin, grads);
     }
   }
 }
@@ -197,23 +195,13 @@ export class Piecewise extends Nary {
       const cond = this.children[2 * i + 1];
       const taken =
         notEarlier.length === 0 ? cond : new And([cond, ...notEarlier]);
-      const gated = mulAdjoint(
-        adjoint,
-        new Piecewise([new Num(1), taken, new Num(0)]),
-      );
-      value.pushGradient(gated, grads);
+      pushGated(value, adjoint, taken, grads);
       notEarlier.push(new Not([cond]));
     }
     if (this.children.length % 2 === 1) {
       const otherwise = this.children[this.children.length - 1];
-      const gated =
-        notEarlier.length === 0
-          ? adjoint
-          : mulAdjoint(
-              adjoint,
-              new Piecewise([new Num(1), new And(notEarlier), new Num(0)]),
-            );
-      otherwise.pushGradient(gated, grads);
+      if (notEarlier.length === 0) otherwise.pushGradient(adjoint, grads);
+      else pushGated(otherwise, adjoint, new And(notEarlier), grads);
     }
   }
 }

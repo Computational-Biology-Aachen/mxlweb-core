@@ -1,7 +1,7 @@
 import type { WatContext } from "../backends/wasm/wat-context.js";
 import { Base, Binary, E, type GradMap, Name, Num } from "./base.js";
 import { mulAdjoint } from "./grad.js";
-import { Minus, Mul } from "./nary.js";
+import { And, Eq, GreaterThan, Minus, Mul, Piecewise } from "./nary.js";
 import { Log } from "./unary-special.js";
 
 /**
@@ -50,7 +50,8 @@ export class Pow extends Binary {
    * d/dleft[left^right] = right · left^(right-1) (ordinary power rule,
    * `right` doesn't need to be constant — each child gets its own
    * independent local-partial contribution regardless). d/dright =
-   * left^right · ln(left) (exponential rule) — `ln(left)` is `Log(left,
+   * left^right · ln(left) (exponential rule), 0 at left = 0 for right > 0
+   * (its limit; 0 · -∞ otherwise) as in MxlPy — `ln(left)` is `Log(left,
    * E())` rather than `unary.ts`'s `Ln`, to keep this module out of that
    * one's dependency chain (matching `unary-special.ts`'s own choice, for
    * the same reason).
@@ -62,9 +63,11 @@ export class Pow extends Binary {
     ]);
     this.left.pushGradient(mulAdjoint(adjoint, leftFactor), grads);
 
-    const rightFactor = new Mul([
-      new Pow(this.left, this.right),
-      new Log(this.left, new E()),
+    const zero = new Num(0);
+    const rightFactor = new Piecewise([
+      zero,
+      new And([new Eq([this.left, zero]), new GreaterThan([this.right, zero])]),
+      new Mul([new Pow(this.left, this.right), new Log(this.left, new E())]),
     ]);
     this.right.pushGradient(mulAdjoint(adjoint, rightFactor), grads);
   }
