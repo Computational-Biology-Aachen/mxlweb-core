@@ -245,8 +245,12 @@ export interface TreeResult {
   node: number[];
   op: number[];
   tLocal: number[];
+  /** Output time (the emitting op's output offset + local time); `readTreeResult` fills it. */
+  tOut?: number[];
   x: number[];
   p: number[];
+  /** With sensitivities (`runTree`): each row's dx/dθ, nWrt rows of its nY (S[r nY + i]), concatenated. */
+  rowS?: number[];
   /** OT_OK, OT_SKIPPED or a negative failure code, per node. */
   status: number[];
   /**
@@ -300,8 +304,25 @@ export async function runTree(
   req: TreeRequest,
   compile: (wat: string) => Promise<WebAssembly.Instance>,
 ): Promise<TreeResult> {
-  const { i32, f64, free } = heapArgs(mod);
   const { handles, release } = await addTreeModels(mod, req.models, compile);
+  try {
+    return runTreeOn(mod, req, handles);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * {@link runTree} on registered model handles (`handles[i]`: `req.models[i]`),
+ * synchronously: a fit's host experiment runs it inside a C callback. The
+ * result also carries each row's S (`rowS`) with `req.nWrt > 0`.
+ */
+export function runTreeOn(
+  mod: EmscriptenModule,
+  req: TreeRequest,
+  handles: number[],
+): TreeResult {
+  const { i32, f64, free } = heapArgs(mod);
   try {
     const nNodes = req.parent.length;
     const rc = mod._ot_run_tree(
@@ -342,7 +363,6 @@ export async function runTree(
     return readTreeResult(mod, req, { sens: true });
   } finally {
     mod._ot_result_free();
-    release();
     free();
   }
 }
@@ -365,14 +385,16 @@ export function readTreeResult(
     const nodePtr = out(n, 4);
     const opPtr = out(n, 4);
     const tPtr = out(n, 8);
+    const tOutPtr = out(n, 8);
     const xPtr = out(nx, 8);
     const pPtr = out(np, 8);
-    mod._ot_result_get_rows(nodePtr, opPtr, 0, tPtr, xPtr, pPtr, 0, 0);
+    const nWrt = sens ? (req.nWrt ?? 0) : 0;
+    const sPtr = nWrt > 0 ? out(nWrt * nx, 8) : 0;
+    mod._ot_result_get_rows(nodePtr, opPtr, tOutPtr, tPtr, xPtr, pPtr, sPtr, 0);
     const statusPtr = out(nNodes, 4);
     mod._ot_result_get_status(statusPtr);
     const checkpoints: TreeResult["checkpoints"] = {};
     const { endModel } = modelsOf(req);
-    const nWrt = sens ? (req.nWrt ?? 0) : 0;
     const maxY = Math.max(...req.models.map((m) => m.nY));
     const maxP = Math.max(...req.models.map((m) => m.nPars));
     const cx = out(maxY, 8);
@@ -403,8 +425,10 @@ export function readTreeResult(
       node: ints(nodePtr, n),
       op: ints(opPtr, n),
       tLocal: doubles(tPtr, n),
+      tOut: doubles(tOutPtr, n),
       x: doubles(xPtr, nx),
       p: doubles(pPtr, np),
+      ...(nWrt > 0 ? { rowS: doubles(sPtr, nWrt * nx) } : {}),
       status: ints(statusPtr, nNodes),
       checkpoints,
     };

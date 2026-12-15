@@ -353,43 +353,72 @@ function setNames(
 export interface BindOptions {
   /** The default simulation of the analysis. */
   simulate?: Simulation;
-  /** Parameters being fitted: a duration can't read them (a TS fit runs fixed grids). */
-  fitted?: Iterable<string>;
+}
+
+/** A step's duration expression: its own, or the one it was bound from. */
+const durationSource = (step: BoundStep | ExpressionStep) =>
+  typeof step.duration === "string"
+    ? step.duration
+    : (step as BoundStep).durationExpr;
+
+/**
+ * The parameters the expression step durations of `scenarios` read (with
+ * `simulate`, the analysis' default simulation, where a scenario runs it):
+ * a fit moves the step boundaries of the conditions whose durations read a
+ * fitted one.
+ */
+export function durationReads(
+  scenarios: Record<string, Scenario>,
+  simulate?: Simulation,
+): Set<string> {
+  const out = new Set<string>();
+  for (const s of Object.values(scenarios)) {
+    const runs = [
+      ...(s.pre ?? []),
+      ...(s.stages?.map((st) => st.simulate) ?? []),
+      ...(s.stages ? [] : [s.simulate ?? simulate]),
+    ];
+    for (const run of runs) {
+      if (run?.kind !== "protocol") continue;
+      for (const step of run.steps) {
+        const text = durationSource(step);
+        if (text === undefined) continue;
+        for (const path of refs(parse(text))) {
+          if (path[0] === "param") out.add(path.slice(1).join("."));
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**
  * `scenarios` (and `simulate`) with every expression step duration evaluated
- * at `parameter`'s values (the model's defaults), as MxlPy's
+ * at `parameter`'s values (the model's defaults, a fit's trial θ), as MxlPy's
  * `_switch_times.bind_durations`; each bound step keeps its expression
  * (`durationExpr`), so forward and adjoint analyses move its boundaries
  * (`lowerSegment`'s `opTau`). A duration reading a parameter its scenario
- * chain sets raises (MxlPy too), as one reading a fitted parameter: a TS
- * fit runs fixed step boundaries.
+ * chain sets raises (MxlPy too).
  */
 export function bindDurations(
   scenarios: Record<string, Scenario>,
   parameter: (id: string) => number | undefined,
-  { simulate, fitted }: BindOptions = {},
+  { simulate }: BindOptions = {},
 ): { scenarios: Record<string, Scenario>; simulate?: Simulation } {
-  const fit = new Set(fitted);
   const bindSim = <S extends Simulation>(
     sim: S,
     forbidden: Set<string>,
     id: string,
   ): S => {
     // a bound step binds again from its expression, as MxlPy's
-    const source = (step: BoundStep | ExpressionStep) =>
-      typeof step.duration === "string"
-        ? step.duration
-        : (step as BoundStep).durationExpr;
     if (
       sim.kind !== "protocol" ||
-      sim.steps.every((s) => source(s) === undefined)
+      sim.steps.every((s) => durationSource(s) === undefined)
     ) {
       return sim;
     }
     const steps = sim.steps.map((step) => {
-      const text = source(step);
+      const text = durationSource(step);
       if (text === undefined) return step;
       const expr = parse(text);
       for (const path of refs(expr)) {
@@ -397,11 +426,6 @@ export function bindDurations(
         if (path[0] !== "param") {
           throw new Error(
             `${id}: a step duration reads "${path.join(".")}", not a parameter`,
-          );
-        }
-        if (fit.has(name)) {
-          throw new Error(
-            `${id}: the step duration "${text}" reads the fitted parameter "${name}": its boundaries would move, and TS fits run fixed ones (MxlPy fits them)`,
           );
         }
         if (forbidden.has(name)) {

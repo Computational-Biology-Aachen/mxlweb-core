@@ -571,9 +571,12 @@ async function handleFitInit(req: FitInitRequest, mod: EmscriptenModule) {
 
 /**
  * FIT_INIT with `layout: "tree"` (treeFit.ts): registers every structure
- * with its sensitivity functions and starts `jacobian_init_tree`. A failed
- * start releases every model handle and table slot (the next FIT_INIT starts
- * from scratch); chunks and progress are the "lm-jacobian" session's.
+ * with its sensitivity functions, the moving conditions' `iiiiiii` host
+ * callback (`jacobian_tree_host`, its forward runs nested on this instance)
+ * and starts `jacobian_init_tree`. A failed start releases every model
+ * handle and table slot, the callback's too (the next FIT_INIT starts from
+ * scratch), as FIT_FREE, a later FIT_INIT or a trap do; chunks and progress
+ * are the "lm-jacobian" session's.
  */
 async function handleTreeFitInit(
   req: TreeFitInitRequest,

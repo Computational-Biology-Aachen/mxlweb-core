@@ -13,16 +13,22 @@
  * feeds the parameter of the same name). Levenberg–Marquardt with forward
  * sensitivities only.
  *
+ * A condition whose step durations read a fitted parameter (moving switch
+ * times) is a host experiment instead (fitHost.ts): the C fit calls it back
+ * at every trial θ, and it is lowered again there and run as a forward
+ * analysis. Its rows follow the tree's data rows.
+ *
  * Conditions the C tree can't run are rejected here, each with its reason:
- * NN blocks, initial assignments, fitted initial values, step durations
- * reading a fitted parameter (moving switch times), an edit that adds back a
- * fitted parameter, data that doesn't map onto the run's rows. There is no
- * other backend to hand them to.
+ * NN blocks, initial assignments, fitted initial values, an edit that adds
+ * back a fitted parameter, data that doesn't map onto the run's rows, a
+ * moving condition whose lowering fails at θ0 (a duration reading the state,
+ * a derived target, ...). There is no other backend to hand them to.
  */
 import { DEFAULT_SS_T_MAX } from "../backends/wasm/fitExperiments.js";
 import { OT_SOLVERS } from "../backends/wasm/opTree.js";
 import type { TreeFitPrior, TreeFitWire } from "../backends/wasm/treeFit.js";
 import { Base } from "../mathml/index.js";
+import type { MxlDataDocument } from "../data.js";
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import type { Segment, SegmentNode, SegmentOp } from "./executor.js";
 import {
@@ -34,7 +40,15 @@ import {
   stableKey,
   type Structure,
 } from "./pieces.js";
-import { bindDurations, lower, type TreeNode } from "./tree.js";
+import {
+  HostCondition,
+  hostRows,
+  retimed,
+  sameTime as same,
+  timeOrder,
+  type TreeFitHost,
+} from "./fitHost.js";
+import { bindDurations, durationReads, lower, type TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario, Simulation } from "./types.js";
 import { editedModel } from "./run.js";
 import { checkAddedBack, lowerSegment, wrtFeeds } from "./wasmExecutor.js";
@@ -113,23 +127,6 @@ function reason(c: FitCondition, theta: string[]): string | undefined {
   }
   return undefined;
 }
-
-/** `s` recording at the local times `local` (MxlPy `_conditions._retimed`). */
-function retimed(
-  s: Scenario,
-  local: number[],
-  simulate: Simulation | undefined,
-): Scenario {
-  if (s.stages) return s;
-  const sim = s.simulate ?? simulate;
-  if (!sim || sim.kind === "steadyState") return s;
-  if (sim.kind === "protocol")
-    return { ...s, simulate: { ...sim, tEval: local } };
-  return { ...s, simulate: { kind: "timeCourse", tEval: local } };
-}
-
-const same = (a: number, b: number) =>
-  Math.abs(a - b) <= 1e-12 * Math.max(Math.abs(a), Math.abs(b), 1);
 
 /**
  * The recorded piece's ops with grids cut to the rows the scenario's frame
@@ -258,6 +255,8 @@ export function buildTreeFit(
   // θ feeds the parameter of its name (wrtFeeds)
   const fitted = new Set(theta);
   const solverFor = () => ({ ...solver });
+  // moving conditions: host experiments, after the tree's
+  const hosts: TreeFitHost[] = [];
 
   conditions.forEach((c, ci) => {
     const name = c.name ?? c.scenario;
@@ -268,15 +267,33 @@ export function buildTreeFit(
     }
     try {
       const chain = fromChain(c.scenarios, c.scenario);
-      const parameter = (k: string) => c.model.parameters.get(k)?.value;
-      const bound = bindDurations(
-        Object.fromEntries(chain.map((k) => [k, c.scenarios[k]])),
-        parameter,
-        {
-          ...(options.simulate ? { simulate: options.simulate } : {}),
-          fitted: theta,
-        },
+      const chainScenarios = Object.fromEntries(
+        chain.map((k) => [k, c.scenarios[k]]),
       );
+      const reads = durationReads(chainScenarios, options.simulate);
+      if ([...reads].some((k) => fitted.has(k))) {
+        // its base structure joins the tree's models: jacobian_init_tree
+        // needs a model handle, also for a fit of moving conditions alone
+        structureFor(c)([]);
+        const file = c.model.buildDataFile();
+        hosts.push({
+          name,
+          model: c.model.buildMxlJson(name),
+          ...(file ? { modelFile: JSON.parse(file) as MxlDataDocument } : {}),
+          scenario: c.scenario,
+          scenarios: chainScenarios,
+          data: c.data,
+          ...(c.modelData ? { modelData: c.modelData } : {}),
+          ...(options.simulate ? { simulate: options.simulate } : {}),
+          solver: { ...solver },
+          rows: hostRows(c.data),
+        });
+        return;
+      }
+      const parameter = (k: string) => c.model.parameters.get(k)?.value;
+      const bound = bindDurations(chainScenarios, parameter, {
+        ...(options.simulate ? { simulate: options.simulate } : {}),
+      });
       const lowerChain = (scenarios: Record<string, Scenario>) => {
         const trees = lower(scenarios, bound.simulate);
         const sf = structureFor(c);
@@ -289,13 +306,8 @@ export function buildTreeFit(
         return path;
       };
       // the data rows in time order, then the scenario retimed to them
-      const order = c.data.time
-        .map((_, i) => i)
-        .sort((a, b) => c.data.time[a] - c.data.time[b]);
+      const order = timeOrder(c.data);
       const times = order.map((i) => c.data.time[i]);
-      if (times.some((t, i) => i > 0 && t === times[i - 1])) {
-        throw new Error("the data has two rows at one time");
-      }
       const target = chain[chain.length - 1];
       const start = lowerChain(bound.scenarios).at(-1)!.startOffset;
       if (times.length > 0 && times[0] < start && !same(times[0], start)) {
@@ -414,8 +426,33 @@ export function buildTreeFit(
       });
     }
   });
+  const theta0 =
+    options.theta0 ??
+    theta.map((k) => {
+      const c = conditions.find((x) => x.model.parameters.has(k));
+      if (!c) {
+        // only an edit adds it: that structure's default
+        const s = structures.find((x) => x.defaults.parameters.has(k));
+        return s?.defaults.parameters.get(k) ?? NaN;
+      }
+      const names = c.model.getParameterNames();
+      return c.model.resolveParameters()[names.indexOf(k)];
+    });
+  // each host's lowering at θ0, before its forward runs
+  for (const h of hosts) {
+    try {
+      new HostCondition(h, theta).evaluate(theta0).next();
+    } catch (e) {
+      rejected.push({
+        condition: h.name,
+        reason: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
   if (rejected.length > 0) return { ok: false, rejected };
-  if (nodes.length === 0) throw new Error("No conditions to fit");
+  if (nodes.length === 0 && hosts.length === 0) {
+    throw new Error("No conditions to fit");
+  }
   for (const [node, names] of users) {
     nodeNames[node] = `${names.join(", ")} (its "${nodeNames[node]}" prefix)`;
   }
@@ -479,18 +516,6 @@ export function buildTreeFit(
   if (unfed.length > 0) {
     throw new Error(`Fitted names no model has: ${unfed.join(", ")}`);
   }
-  const theta0 =
-    options.theta0 ??
-    theta.map((k) => {
-      const c = conditions.find((x) => x.model.parameters.has(k));
-      if (!c) {
-        // only an edit adds it: that structure's default
-        const s = structures.find((x) => x.defaults.parameters.has(k))!;
-        return s.defaults.parameters.get(k)!;
-      }
-      const names = c.model.getParameterNames();
-      return c.model.resolveParameters()[names.indexOf(k)];
-    });
   const req = lowerSegment(segment, "", { mode: "fit" });
   structures.forEach((s, m) => {
     const names = derivedNames[m];
@@ -537,6 +562,7 @@ export function buildTreeFit(
       rtol: solver.rtol,
       atol: solver.atol,
       nodeNames,
+      hosts,
     },
   };
 }

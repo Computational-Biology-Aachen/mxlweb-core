@@ -137,10 +137,16 @@ export function makeStructure(model: ModelBuilderBase, id: number): Structure {
   };
 }
 
+/** Structures by edit list, ids in first-use order. */
+export interface StructureTable {
+  byId: Structure[];
+  structureFor: (edits: ModelEdit[]) => Structure;
+}
+
 /** Structures by edit list (`modelFor`), ids in first-use order. */
 export function structureTable(
   modelFor: (edits: ModelEdit[]) => ModelBuilderBase,
-): { byId: Structure[]; structureFor: (edits: ModelEdit[]) => Structure } {
+): StructureTable {
   const byKey = new Map<string, Structure>();
   const byId: Structure[] = [];
   const structureFor = (edits: ModelEdit[]): Structure => {

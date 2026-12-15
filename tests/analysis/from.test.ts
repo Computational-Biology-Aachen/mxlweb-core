@@ -5,6 +5,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   bindDurations,
+  durationReads,
   type Executor,
   lower,
   runValidation,
@@ -129,7 +130,7 @@ describe("expression step durations", () => {
     });
   });
 
-  it("can't read a parameter the scenario chain sets, nor a fitted one", () => {
+  it("can't read a parameter the scenario chain sets", () => {
     const value = () => 2;
     expect(() =>
       bindDurations(
@@ -140,11 +141,19 @@ describe("expression step durations", () => {
         value,
       ),
     ).toThrow(/which its scenario sets/);
-    expect(() =>
-      bindDurations({ a: { simulate: sim("param.tau") } }, value, {
-        fitted: ["tau"],
-      }),
-    ).toThrow(/step duration "param.tau" reads the fitted parameter "tau"/);
+  });
+
+  it("names the parameters step durations read", () => {
+    expect([
+      ...durationReads(
+        {
+          a: { simulate: sim("2 * param.tau + param.k") },
+          b: { pre: [sim("init.x")!] },
+          c: {},
+        },
+        sim("param.d")!,
+      ),
+    ]).toEqual(["tau", "k", "d"]);
   });
 });
 

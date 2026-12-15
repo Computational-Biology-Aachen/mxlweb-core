@@ -39,6 +39,7 @@ import {
   segmentOf,
   type Structure,
   structureTable,
+  type StructureTable,
 } from "./pieces.js";
 import { bindDurations, lower, type SetOp } from "./tree.js";
 import type { ModelEdit, Scenario, Simulation } from "./types.js";
@@ -50,6 +51,16 @@ export interface SensitivityOptions {
   solver: SolverSettings;
   /** The analysis' default simulation. */
   simulate?: Simulation;
+  /**
+   * Structures kept across calls (a fit's host lowering one condition at
+   * many θ compiles each once); default a fresh `structureTable(modelFor)`.
+   */
+  table?: StructureTable;
+  /**
+   * Parameter values bound over the model's (a fit's trial θ): the step
+   * durations read them, and they are every structure's defaults.
+   */
+  bind?: ReadonlyMap<string, number>;
 }
 
 /** The scenarios lowered with sensitivity grids and moving boundaries. */
@@ -61,15 +72,24 @@ function sensitivityPieces(
   const defaults = new Map(
     base.getParameterNames().map((k, i) => [k, base.resolveParameters()[i]]),
   );
+  const bind = opts.bind ?? new Map<string, number>();
+  for (const [k, v] of bind) if (defaults.has(k)) defaults.set(k, v);
   // durations at the model's values: those reading θ move (`opTau`)
   const bound = bindDurations(scenarios, (id) => defaults.get(id), {
     ...(opts.simulate ? { simulate: opts.simulate } : {}),
   });
   const trees = lower(bound.scenarios, bound.simulate);
-  const table = structureTable(opts.modelFor);
+  const table = opts.table ?? structureTable(opts.modelFor);
+  const structureFor = (edits: ModelEdit[]) => {
+    const s = table.structureFor(edits);
+    for (const [k, v] of bind) {
+      if (s.defaults.parameters.has(k)) s.defaults.parameters.set(k, v);
+    }
+    return s;
+  };
   const { pieces, rootPieces } = lowerPieces(
     trees,
-    table.structureFor,
+    structureFor,
     () => ({ ...opts.solver }),
     { sensitivities: true },
   );
@@ -378,6 +398,23 @@ export async function forwardChain(
   wrt: string[],
   opts: SensitivityOptions & { runTree: RunTree },
 ): Promise<ForwardCall[]> {
+  const calls = forwardCalls(scenarios, run, wrt, opts);
+  let step = calls.next();
+  while (!step.done) step = calls.next(await opts.runTree(step.value));
+  return step.value;
+}
+
+/**
+ * {@link forwardChain} as a generator: it yields each call's wire and takes
+ * its result, so a caller can run the calls synchronously (a fit's host
+ * experiment runs them inside a C callback).
+ */
+export function* forwardCalls(
+  scenarios: Record<string, Scenario>,
+  run: string,
+  wrt: string[],
+  opts: SensitivityOptions,
+): Generator<TreeRequest, ForwardCall[], TreeResult> {
   const ids = fromChain(scenarios, run);
   const { rootPieces, structures } = sensitivityPieces(
     Object.fromEntries(ids.map((k) => [k, scenarios[k]])),
@@ -468,7 +505,7 @@ export async function forwardChain(
     const req = lowerSegment(segment, `forward-${p.node.id}`, {
       mode: "forward",
     });
-    const result = await opts.runTree(req);
+    const result = yield req;
     if (result.err) throw new Error(result.err.message);
     if (result.status[0] !== 0) {
       throw new Error(`${p.node.id}: ${opTreeStatus(result.status[0])}`);

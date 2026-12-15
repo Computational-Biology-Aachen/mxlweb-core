@@ -34,12 +34,18 @@ import {
 import { type CustomUnit, Unit, type UnitJson } from "./units/index.js";
 
 const ajv = new Ajv2020({ strict: false });
-const validators: Record<string, ValidateFunction> = {
-  kinetic: ajv.compile(kineticSchema),
-  ode: ajv.compile(odeSchema),
-  "steady-state": ajv.compile(steadyStateSchema),
+// compiled on first use: importing this module (analysis fits do) stays cheap
+const schemas: Record<string, object> = {
+  kinetic: kineticSchema,
+  ode: odeSchema,
+  "steady-state": steadyStateSchema,
 };
-const validateData = ajv.compile(modelDataSchema);
+const compiled = new Map<object, ValidateFunction>();
+function validator(schema: object): ValidateFunction {
+  let v = compiled.get(schema);
+  if (!v) compiled.set(schema, (v = ajv.compile(schema)));
+  return v;
+}
 
 /** Revive a slider config (string bounds preserve authored precision). */
 function sliderFromEntry(slider: NonNullable<MxlEntity["slider"]>): SliderArgs {
@@ -308,6 +314,7 @@ function addData(
   if (data === undefined) {
     throw new Error(`no data file supplied for data_ref "${doc.data_ref}"`);
   }
+  const validateData = validator(modelDataSchema);
   if (!validateData(data)) {
     throw new Error(
       `invalid data file "${doc.data_ref}": ${ajv.errorsText(validateData.errors)}`,
@@ -402,7 +409,8 @@ export function mxlJsonToModel(
     typeof doc === "string" ? JSON.parse(doc) : doc;
 
   const kind = parsed.kind;
-  const validate = validators[kind];
+  const schema = Object.hasOwn(schemas, kind) ? schemas[kind] : undefined;
+  const validate = schema && validator(schema);
   if (validate === undefined) {
     throw new Error(`unknown mxl model kind: ${String(kind)}`);
   }

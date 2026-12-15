@@ -24,6 +24,7 @@ export * from "./pyString.js";
 export * from "./odeModelBuilder.js";
 export * from "./steadyStateModelBuilder.js";
 export type { TreeFitPrior, TreeFitWire } from "./backends/wasm/treeFit.js";
+export type { TreeFitHost } from "./analysis/fitHost.js";
 
 /**
  * A request posted to a compute worker to run one simulation.

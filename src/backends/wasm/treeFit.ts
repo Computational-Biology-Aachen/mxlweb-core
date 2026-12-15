@@ -10,12 +10,21 @@
  * with its sensitivity functions. Levenberg–Marquardt with forward
  * sensitivities (the augmented RHS); chunks, progress and the getters are
  * the shared `jacobian_*` session's.
+ *
+ * Moving conditions (`TreeFitWire.hosts`) are the C fit's host experiments
+ * (`jacobian_tree_host`): one `iiiiiii` callback lowers a condition at the
+ * trial θ (analysis/fitHost.ts) and runs its forward calls on the same
+ * instance, with model handles compiled once at the start.
  */
+import { HostCondition, type TreeFitHost } from "../../analysis/fitHost.js";
 import {
   addTreeModels,
+  runTreeOn,
   runtimeForSolver,
   type TreeModel,
   type TreeModelHandles,
+  type TreeRequest,
+  type TreeResult,
 } from "./opTree.js";
 import type { EmscriptenModule, Runtime } from "./wasmLoader.js";
 
@@ -101,14 +110,25 @@ export interface TreeFitWire {
   atol: number;
   /** Each node's condition, for messages (a failed start names it). */
   nodeNames: string[];
+  /**
+   * Moving conditions, the fit's host experiments (`n_nodes + h` in
+   * jacobian_failed_experiment); their rows follow the data rows.
+   */
+  hosts?: TreeFitHost[];
 }
 
-/** A failed `jacobian_init_tree` as a message (`failedNode`: jacobian_failed_experiment). */
+/**
+ * A failed `jacobian_init_tree` as a message (`failedNode`:
+ * jacobian_failed_experiment, a host experiment after the nodes; `reason`:
+ * why a host experiment failed).
+ */
 export function treeFitInitError(
   rc: number,
   wire: TreeFitWire,
   failedNode: number,
+  reason?: string,
 ): string {
+  const names = [...wire.nodeNames, ...(wire.hosts ?? []).map((h) => h.name)];
   switch (rc) {
     case -1:
       return "Out of memory setting up the fit.";
@@ -123,7 +143,7 @@ export function treeFitInitError(
     case -8:
       return "An invalid prior table.";
     case -9:
-      return `The model fails at the start values in condition "${wire.nodeNames[failedNode] ?? failedNode}".`;
+      return `The model fails at the start values in condition "${names[failedNode] ?? failedNode}"${reason ? `: ${reason}` : ""}.`;
     default:
       return `jacobian_init_tree failed (code ${rc}).`;
   }
@@ -132,6 +152,119 @@ export function treeFitInitError(
 /** A started tree fit: free it with {@link freeTreeFit}. */
 export interface TreeFitSession {
   handles: TreeModelHandles;
+  /** Its host experiments' callback and models. */
+  hosts?: TreeFitHosts;
+}
+
+/** The host experiments of a fit: their callback's table index and model handles. */
+interface TreeFitHosts {
+  conditions: HostCondition[];
+  fnIdx: number;
+  release(): void;
+}
+
+/** Runs a host evaluation's forward calls with `run` (MxlPy's native host). */
+function drive<T>(
+  calls: Generator<TreeRequest, T, TreeResult>,
+  run: (req: TreeRequest) => TreeResult,
+): T {
+  let step = calls.next();
+  while (!step.done) step = calls.next(run(step.value));
+  return step.value;
+}
+
+/**
+ * The host experiments of `wire` on `mod`: each condition is evaluated once
+ * at θ0 to compile the models its forward calls use (the callback can't
+ * await), then one callback evaluates any of them at the fit's trial θ. It
+ * never throws into C: a failure returns 1 (a rejected step, -9 at the
+ * start) and keeps its reason in `lastError`.
+ */
+async function startHosts(
+  mod: EmscriptenModule,
+  wire: TreeFitWire,
+  compile: (wat: string) => Promise<WebAssembly.Instance>,
+): Promise<TreeFitHosts> {
+  const models = new Map<string, TreeModelHandles>();
+  const release = () => {
+    for (const h of models.values()) h.release();
+    models.clear();
+  };
+  const handlesOf = (req: TreeRequest) =>
+    req.models.map((m) => {
+      const h = models.get(JSON.stringify(m));
+      if (!h) throw new Error("a model its start didn't compile");
+      return h.handles[0];
+    });
+  const run = (req: TreeRequest) => runTreeOn(mod, req, handlesOf(req));
+  const conditions = (wire.hosts ?? []).map(
+    (h) => new HostCondition(h, wire.thetaNames),
+  );
+  try {
+    // a failed lowering or run fails again in the start's callback (-9, named)
+    for (const c of conditions) {
+      const calls = c.evaluate(wire.theta0);
+      let step: IteratorResult<TreeRequest, unknown>;
+      try {
+        step = calls.next();
+      } catch {
+        continue;
+      }
+      while (!step.done) {
+        for (const m of step.value.models) {
+          const key = JSON.stringify(m);
+          if (!models.has(key)) {
+            models.set(key, await addTreeModels(mod, [m], compile));
+          }
+        }
+        try {
+          step = calls.next(run(step.value));
+        } catch {
+          break;
+        }
+      }
+    }
+  } catch (e) {
+    release();
+    throw e;
+  }
+  const fn = (
+    exp: number,
+    nTheta: number,
+    thetaPtr: number,
+    wantJac: number,
+    resPtr: number,
+    jacPtr: number,
+  ): number => {
+    const c = conditions[exp];
+    try {
+      const theta = Array.from(
+        mod.HEAPF64.subarray(thetaPtr / 8, thetaPtr / 8 + nTheta),
+      );
+      const { res, jac } = drive(c.evaluate(theta), run);
+      // the nested runs may have grown the memory: a fresh view
+      const heap = mod.HEAPF64;
+      heap.set(res, resPtr / 8);
+      if (wantJac) heap.set(jac, jacPtr / 8);
+      delete c.lastError;
+      return 0;
+    } catch (e) {
+      c.lastError = e instanceof Error ? e.message : String(e);
+      return 1;
+    }
+  };
+  const fnIdx = mod.addFunction(
+    fn as unknown as (...args: unknown[]) => unknown,
+    "iiiiiii",
+  );
+  return {
+    conditions,
+    fnIdx,
+    release() {
+      mod.removeFunction(fnIdx);
+      release();
+    },
+  };
 }
 
 /**
@@ -153,6 +286,17 @@ export async function initTreeFit(
     throw new Error(`Unknown tree fit method "${String(wire.method)}"`);
   }
   const handles = await addTreeModels(mod, wire.models, compile);
+  let hosts: TreeFitHosts | undefined;
+  try {
+    if (wire.hosts?.length) hosts = await startHosts(mod, wire, compile);
+  } catch (e) {
+    handles.release();
+    throw e;
+  }
+  const releaseAll = () => {
+    hosts?.release();
+    handles.release();
+  };
   const ptrs: number[] = [];
   const f64 = (values: number[]) => {
     const ptr = mod._malloc(Math.max(values.length, 1) * 8);
@@ -179,6 +323,13 @@ export async function initTreeFit(
       f64(p.map((r) => r.scale)),
       f64(p.map((r) => r.mult ?? 1)),
     );
+    if (rc === 0 && hosts) {
+      rc = mod._jacobian_tree_host(
+        wire.hosts!.length,
+        i32(wire.hosts!.map((h) => h.rows)),
+        hosts.fnIdx,
+      );
+    }
     if (rc === 0) {
       const nTargets = wire.targets.length;
       const obsOff: number[] = [];
@@ -231,17 +382,22 @@ export async function initTreeFit(
       );
     }
   } catch (e) {
-    handles.release();
+    releaseAll();
     throw e;
   } finally {
     for (const ptr of ptrs) mod._free(ptr);
   }
   if (rc !== 0) {
     const failed = mod._jacobian_failed_experiment();
-    handles.release();
-    return { ok: false, rc, message: treeFitInitError(rc, wire, failed) };
+    const host = hosts?.conditions[failed - wire.nodeNames.length];
+    releaseAll();
+    return {
+      ok: false,
+      rc,
+      message: treeFitInitError(rc, wire, failed, host?.lastError),
+    };
   }
-  return { ok: true, session: { handles } };
+  return { ok: true, session: { handles, ...(hosts ? { hosts } : {}) } };
 }
 
 /** Frees the fit session and every model handle and table slot it registered. */
@@ -250,10 +406,15 @@ export function freeTreeFit(
   session: TreeFitSession,
 ): void {
   mod._jacobian_free();
+  session.hosts?.release();
   session.handles.release();
 }
 
-/** The number of observation rows (fit_tree.h's data rows; priors come after). */
+/**
+ * The number of residual rows before the priors: fit_tree.h's data rows,
+ * then the host experiments' (their predictions are NaN).
+ */
 export function treeFitRows(wire: TreeFitWire): number {
-  return wire.targets.length * wire.obsN.reduce((a, b) => a + b, 0);
+  const hosts = (wire.hosts ?? []).reduce((a, h) => a + h.rows, 0);
+  return wire.targets.length * wire.obsN.reduce((a, b) => a + b, 0) + hosts;
 }

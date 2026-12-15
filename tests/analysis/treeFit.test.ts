@@ -270,7 +270,7 @@ describe("buildTreeFit", () => {
       moving: {
         simulate: {
           kind: "protocol",
-          steps: [{ duration: "2 * param.kf", set: {} }],
+          steps: [{ duration: "2 * param.kf + init.A", set: {} }],
         },
       },
     };
@@ -344,9 +344,7 @@ describe("buildTreeFit", () => {
     );
     expect(why.assigned).toMatch(/initial assignments/);
     expect(why.initial).toMatch(/initial values are fitted \(kr\)/);
-    expect(why.moving).toMatch(
-      /step duration "2 \* param.kf" reads the fitted parameter "kf"/,
-    );
+    expect(why.moving).toMatch(/a step duration reads "init.A"/);
     expect(why.readd).toMatch(/adds back the fitted parameters "kr"/);
     expect(why.rows).toMatch(/2 rows don't map onto the run's 3 rows/);
     expect(why.missing).toMatch(/no "C"/);
