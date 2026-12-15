@@ -21,7 +21,7 @@ function generateRequestId(): string {
   return `fit-${nextRequestId}`;
 }
 
-/** Time the worker gets to answer FIT_FREE after `cancel()` before it is terminated. */
+/** Time the worker gets after `cancel()` to end its chunk and answer FIT_FREE before it is terminated. */
 const FREE_GRACE_MS = 1000;
 
 /**
@@ -34,10 +34,11 @@ const FREE_GRACE_MS = 1000;
  * stop themselves once it is spent; one overrunning it by 2× + 1 s (a stuck
  * solve: the budget is polled between evaluations) terminates the worker
  * and reports an error with `budgetSpent`; `init()` then starts a new worker.
- * `cancel()` sends no more chunks: between chunks or
- * during a budgeted one it frees the session (FIT_FREE) and then ends the
- * worker, otherwise (an init or an unbudgeted chunk running) it terminates
- * the worker outright.
+ *
+ * `cancel()` sends no more chunks: between chunks or during a budgeted one it
+ * frees the session (FIT_FREE) and ends the worker once freed, at the latest
+ * after {@link FREE_GRACE_MS}. With an init or an unbudgeted chunk running it
+ * terminates the worker outright.
  */
 export class FitSession {
   private worker: Worker | null = null;
@@ -77,8 +78,7 @@ export class FitSession {
           const progress = data as FitProgress;
           if (!progress.intermediate) {
             this.running = "idle";
-            this.disarm();
-            if (this.closing) this.arm(FREE_GRACE_MS, () => this.terminate());
+            if (!this.closing) this.disarm();
           }
           if (!this.closing) this.progressHandlers.forEach((h) => h(progress));
           break;
@@ -161,10 +161,9 @@ export class FitSession {
     }
   }
 
-  /** A budgeted chunk that never came back: terminate, and report it unless cancelled. */
+  /** A budgeted chunk that never came back: terminate and report it. */
   private overrun() {
     this.terminate();
-    if (this.closing) return;
     const progress: FitProgress = {
       requestId: this.requestId,
       backend: "lm",
@@ -192,7 +191,7 @@ export class FitSession {
 
   /**
    * Stops the fit: no more chunks and no more reports. A budgeted chunk
-   * finishes within its budget, then the session is freed and the worker
+   * gets a moment to finish, then the session is freed and the worker
    * ended; an init or unbudgeted chunk in flight is terminated at once.
    */
   cancel() {
@@ -203,9 +202,7 @@ export class FitSession {
       return;
     }
     this.free();
-    // a budgeted chunk keeps its watchdog; its progress arms the grace
-    if (this.running === "idle") {
-      this.arm(FREE_GRACE_MS, () => this.terminate());
-    }
+    // not the budgeted chunk's own watchdog: its result isn't wanted any more
+    this.arm(FREE_GRACE_MS, () => this.terminate());
   }
 }

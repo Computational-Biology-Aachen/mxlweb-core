@@ -91,6 +91,15 @@ describe("FitSession", () => {
     expect(FakeWorker.all).toHaveLength(1);
   });
 
+  it("cancel doesn't wait for a long budget", () => {
+    const { session, worker, progress } = started(true);
+    session.chunk(10, 32_000);
+    session.cancel();
+    vi.advanceTimersByTime(1000);
+    expect(worker.terminated).toBe(true);
+    expect(progress).toHaveLength(0);
+  });
+
   it("cancel during an unbudgeted chunk terminates at once", () => {
     const { session, worker } = started(true);
     session.chunk(10);
