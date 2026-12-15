@@ -244,6 +244,14 @@ export interface EmscriptenModule extends SimulationModule {
   ): number;
   /** A `int(void)` table index polled after every evaluation (nonzero stops); 0 clears it. */
   _jacobian_set_cancel_fn(tableIdx: number): void;
+  /**
+   * Host experiments for the next `_jacobian_init_tree` (consumed by it, also
+   * when it fails): `nHost` conditions with `hostM[h]` residual rows each,
+   * evaluated by the `iiiiiii` table index `fn`
+   * (`int fn(exp, n_theta, theta*, want_jac, res*, jac*)`). 0, -1 out of
+   * memory, -3 invalid arguments.
+   */
+  _jacobian_tree_host(nHost: number, hostMPtr: number, fn: number): number;
   /** `jacobian_init` for op-tree experiments (fit_tree.h); see treeFit.ts. */
   _jacobian_init_tree(
     nHandles: number,

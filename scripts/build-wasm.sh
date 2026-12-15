@@ -24,8 +24,8 @@ RADAU_FNS+='"_fit_init","_fit_chunk","_fit_get_nfev","_fit_get_residual_norm","_
 RADAU_FNS+='"_set_forward_model_fn","_set_adjoint_fn","_adjoint_init","_adjoint_chunk","_adjoint_get_steps","_adjoint_get_residual_norm","_adjoint_get_grad_norm","_adjoint_get_grad","_adjoint_get_params","_adjoint_free","_adjoint_get_predictions","_adjoint_set_progress_fn",'
 RADAU_FNS+='"_jacobian_set_plain_fn","_jacobian_set_augmented_fn","_jacobian_init","_jacobian_chunk","_jacobian_get_nfev","_jacobian_get_residual_norm","_jacobian_get_params","_jacobian_free","_jacobian_get_predictions","_jacobian_get_jacobian","_jacobian_set_progress_fn",'
 RADAU_FNS+='"_fit_failed_experiment","_jacobian_failed_experiment",'
-# The op-tree fit (fit_tree.h through jacobian_wrapper.c), its priors and cancel hook
-RADAU_FNS+='"_jacobian_init_tree","_jacobian_set_priors","_jacobian_set_cancel_fn",'
+# The op-tree fit (fit_tree.h through jacobian_wrapper.c), its host experiments, priors and cancel hook
+RADAU_FNS+='"_jacobian_init_tree","_jacobian_tree_host","_jacobian_set_priors","_jacobian_set_cancel_fn",'
 # The op-tree executor (op_tree.h): model handles, the flat run, its results
 RADAU_FNS+='"_ot_model_add","_ot_model_remove","_ot_model_clear","_ot_run_tree","_ot_result_rows","_ot_result_x_len","_ot_result_p_len","_ot_result_get_rows","_ot_result_get_status","_ot_result_get_checkpoint","_ot_result_free",'
 # Its adjoints (op_tree.h "Adjoints"): the taped forward, the backward, the model's VJP
