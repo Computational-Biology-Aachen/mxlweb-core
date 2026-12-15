@@ -23,7 +23,10 @@
  *      fit_init copies everything into its own session state.
  *   3. On FIT_CHUNK: call fit_chunk(maxIterations) and report progress. The
  *      caller drives the loop by sending another FIT_CHUNK while `done` is
- *      false; cancellation is just not sending one.
+ *      false; cancellation is just not sending one. An "lm-jacobian" chunk
+ *      (flat with jacobianWat, and every tree fit) also stops once its
+ *      `budgetMs` is spent (fitBudget.ts), `done: false`: the next chunk
+ *      resumes from the best parameters.
  *   4. On FIT_FREE: release the WASM-side session and function-table slots.
  */
 import type {
@@ -52,6 +55,7 @@ import {
   treeFitRows,
   type TreeFitSession,
 } from "./treeFit.js";
+import { ChunkBudget, FIT_CANCELLED } from "./fitBudget.js";
 import {
   compileModel,
   isWasmTrap,
@@ -135,6 +139,10 @@ function registerProgressFn(mod: EmscriptenModule) {
   mod._jacobian_set_progress_fn(progressFnIdx);
   mod._adjoint_set_progress_fn(progressFnIdx);
 }
+
+// The running chunk's wall-clock budget, polled by jacobian_wrapper.c's
+// cancel hook (registered per instance, as the progress callback).
+const chunkBudget = new ChunkBudget();
 
 const SOLVER_ID: Record<FitSolver, number> = {
   radau5: 0,
@@ -570,6 +578,7 @@ async function handleFitInit(req: FitInitRequest, mod: EmscriptenModule) {
           ? mod._jacobian_get_residual_norm()
           : mod._fit_get_residual_norm(),
     initialPredictions: readPredictions(mod, session),
+    cancellable: backend === "lm-jacobian",
   });
 }
 
@@ -617,6 +626,7 @@ async function handleTreeFitInit(
     ok: true,
     initialResidualNorm: mod._jacobian_get_residual_norm(),
     initialPredictions: readPredictions(mod, session),
+    cancellable: true,
   });
 }
 
@@ -688,15 +698,19 @@ function handleFitChunk(req: FitChunkRequest, mod: EmscriptenModule) {
  * "lm-jacobian", `handleJacobianInit`) — same lmdif-derived `info` code
  * semantics as the plain "lm" path (`infoToReason`/`FIT_TARGET_REACHED`
  * apply unchanged), reported to the caller as ordinary "lm" (this file's own
- * `FitSession.backend` doc comment). */
+ * `FitSession.backend` doc comment). `req.budgetMs` stops it after the
+ * evaluation that spends it (FIT_CANCELLED): not terminal either, the
+ * next chunk restarts from the last accepted parameters. */
 function handleJacobianChunk(
   req: FitChunkRequest,
   mod: EmscriptenModule,
   s: FitSession,
 ) {
-  const info = s.tree
-    ? treeFitChunk(mod, s.tree, req.maxIterations)
-    : mod._jacobian_chunk(req.maxIterations);
+  const info = chunkBudget.run(req.budgetMs, () =>
+    s.tree
+      ? treeFitChunk(mod, s.tree, req.maxIterations)
+      : mod._jacobian_chunk(req.maxIterations),
+  );
   const outPtr = mod._malloc(s.nPars * 8);
   let params: number[];
   try {
@@ -706,7 +720,7 @@ function handleJacobianChunk(
     mod._free(outPtr);
   }
 
-  const done = info !== 5;
+  const done = info !== 5 && info !== FIT_CANCELLED;
   postProgress({
     requestId: req.requestId,
     backend: "lm",
@@ -717,7 +731,7 @@ function handleJacobianChunk(
     done,
     reason: done ? infoToReason(info) : undefined,
     err:
-      info < 0 && info !== FIT_TARGET_REACHED
+      done && info < 0 && info !== FIT_TARGET_REACHED
         ? {
             message: lmChunkError(info),
             hints: ["Check the browser console."],
@@ -846,6 +860,7 @@ onmessage = async function (event: MessageEvent) {
     if (event.data.type === "FIT_INIT") sessionRuntime = runtime;
     await slots.slot(runtime).run(async (mod) => {
       registerProgressFn(mod);
+      chunkBudget.register(mod);
       switch (event.data.type) {
         case "FIT_INIT":
           await handleFitInit(event.data as FitInitRequest, mod);

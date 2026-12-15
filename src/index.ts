@@ -331,6 +331,12 @@ export interface FitInitResult {
   initialResidualNorm?: number;
   /** Like {@link FitProgress.predictions}, at the initial guess. */
   initialPredictions?: number[];
+  /**
+   * The session's chunks honour {@link FitChunkRequest.budgetMs} (the
+   * analytic-Jacobian "lm" driver: flat fits with `jacobianWat`, every tree
+   * fit); false when they don't, absent when `ok` is false.
+   */
+  cancellable?: boolean;
 }
 
 /**
@@ -345,6 +351,14 @@ export interface FitInitResult {
 export interface FitChunkRequest {
   requestId: string;
   maxIterations: number;
+  /**
+   * Wall-clock budget of this chunk in ms, from its start
+   * (`performance.now()`): the chunk stops after the evaluation that spends
+   * it, `done: false`, and the next chunk resumes from the best parameters
+   * so far. Only where {@link FitInitResult.cancellable}; absent: no budget.
+   * One evaluation (a solve) can still overrun it.
+   */
+  budgetMs?: number;
 }
 
 /**

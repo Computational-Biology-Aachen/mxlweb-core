@@ -230,6 +230,12 @@ export interface EmscriptenModule extends SimulationModule {
   _jacobian_get_predictions(outPtr: number): number;
   /** See `_fit_set_progress_fn`'s doc comment. */
   _jacobian_set_progress_fn(tableIdx: number): void;
+  /**
+   * An `i()` function polled after every evaluation: non-zero stops the
+   * chunk with FIT_CANCELLED (-3), the parameters at the last accepted
+   * point (jacobian_wrapper.c; 0 never cancels).
+   */
+  _jacobian_set_cancel_fn(tableIdx: number): void;
   /** The residual Jacobian at the current estimate (m x n_theta, column-major, in x's log space). */
   _jacobian_get_jacobian(outPtr: number): number;
   /** The prior rows of the next `_jacobian_init*` (jacobian_wrapper.c; n = 0 clears them). */
