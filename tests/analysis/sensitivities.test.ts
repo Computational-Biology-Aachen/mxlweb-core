@@ -7,7 +7,13 @@
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import type { ModelEdit, Scenario } from "../../src/analysis/index.js";
-import { rowCotangents } from "../../src/analysis/pullback.js";
+import { createAnalysisPool } from "../../src/analysis/pool.js";
+import {
+  rowCotangents,
+  runAdjoint,
+  type AdjointRunMessage,
+  type AdjointRunReply,
+} from "../../src/analysis/pullback.js";
 import { editedModel } from "../../src/analysis/run.js";
 import {
   adjointGradient,
@@ -20,6 +26,7 @@ import {
 } from "../../src/backends/wasm/nodeLoader.js";
 import { runTreeAdjoint } from "../../src/backends/wasm/treeAdjoint.js";
 import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
+import type { WorkerPool } from "../../src/workers/workerPool.js";
 import { parseExpression } from "../../src/mathml/index.js";
 import { buildModel } from "./vectorSegment.js";
 
@@ -209,6 +216,107 @@ describe("adjointGradient", () => {
     });
     const want = cases[1].mxlpy.map((g, i) => g + cases[2].mxlpy[i]);
     got.forEach((g, i) => expect(g).toBeCloseTo(want[i], 8));
+  });
+
+  /**
+   * A one-worker pool whose worker is wasmWorker.ts' `runAdjoint` branch on
+   * a module of its own, in-process: messages and replies structured-cloned
+   * as postMessage does.
+   */
+  function inProcessPool() {
+    const handlers: Array<(data: unknown) => void> = [];
+    let workerMod: Promise<EmscriptenModule> | undefined;
+    const fake = {
+      poolSize: 1,
+      onMessage(h: (data: unknown) => void) {
+        handlers.push(h);
+        return () => {};
+      },
+      onError: () => () => {},
+      terminate() {},
+      postMessage(data: unknown) {
+        const msg = structuredClone(data) as AdjointRunMessage;
+        void (async () => {
+          const { requestId, req, ...cot } = msg;
+          let reply: AdjointRunReply;
+          try {
+            const m = await (workerMod ??= loadRadauNode());
+            const run = await runAdjoint(m, req, cot, (wat) =>
+              compileModelNode(wat, m),
+            );
+            reply = { requestId, ...run };
+          } catch (e) {
+            const err = e as Error;
+            reply = {
+              requestId,
+              err: { message: err.message, name: err.name },
+            };
+          }
+          const cloned = structuredClone(reply);
+          handlers.forEach((h) => h(cloned));
+        })();
+      },
+    };
+    return createAnalysisPool(fake as unknown as WorkerPool);
+  }
+
+  it.each(cases)(
+    "$name: runAdjoint in a worker is bit-equal to runTreeAdjoint",
+    async (c) => {
+      const named = { s: c.scenario };
+      const tree = adjointTree(named, {
+        modelFor: (edits: ModelEdit[]) =>
+          editedModel(c.assigned ? assigned : base, edits, undefined),
+        solver: { method: "radau5", rtol: 1e-10, atol: 1e-10 },
+      });
+      const cot = {
+        observables: tree.observables,
+        scenarioOf: tree.order.map((p) => p.node.id),
+        cotangents: { s: cotangent },
+      };
+      const adjoint = await runTreeAdjoint(mod, tree.req, (wat) =>
+        compileModelNode(wat, mod),
+      );
+      let want;
+      try {
+        const rows = rowCotangents(
+          tree.req,
+          adjoint.result,
+          cot.observables,
+          cot.scenarioOf,
+          cot.cotangents,
+        );
+        want = { result: adjoint.result, gradient: adjoint.backward(rows) };
+      } finally {
+        adjoint.free();
+      }
+      const pool = inProcessPool();
+      const got = await pool.runAdjoint(tree.req, cot);
+      expect(got.gradient).toStrictEqual(want.gradient);
+      expect(got.result).toStrictEqual(want.result);
+      expect(adjointGradient(tree, got.gradient, wrt)).toStrictEqual(
+        adjointGradient(tree, want.gradient, wrt),
+      );
+    },
+  );
+
+  it("rejects with the worker's error, and the worker runs on", async () => {
+    const tree = adjointTree({ s: { simulate } }, opts);
+    const cot = {
+      observables: tree.observables,
+      scenarioOf: tree.order.map((p) => p.node.id),
+      cotangents: { nope: cotangent },
+    };
+    const pool = inProcessPool();
+    await expect(pool.runAdjoint(tree.req, cot)).rejects.toThrow(
+      /Cotangents of "nope", which no node outputs/,
+    );
+    // the tape and model handles were freed: the next run in the module works
+    const ok = await pool.runAdjoint(tree.req, {
+      ...cot,
+      cotangents: { s: cotangent },
+    });
+    expect(ok.gradient.grad.length).toBe(tree.req.nWrt);
   });
 
   it("refuses an unknown name", () => {

@@ -21,6 +21,11 @@
  * op-tree executor instead and posts a `TreeResult`: on cvode.wasm (a superset
  * of radau5.wasm) for a CVODE solver id, else on radau5.wasm
  * (`runtimeForSolver`).
+ *
+ * A `{type: "runAdjoint"}` message (analysis/pullback.ts `AdjointRunMessage`)
+ * runs a taped op tree, its rows' cotangents and the backward, and frees the
+ * tape, all here: the tape never crosses threads. It posts an
+ * `AdjointRunReply` (the rows and the wire's gradient, or the error).
  */
 
 import type {
@@ -42,6 +47,11 @@ import {
   type TreeResult,
 } from "./opTree.js";
 import { runtimeFor, simulate } from "./simulate.js";
+import {
+  runAdjoint,
+  type AdjointRunMessage,
+  type AdjointRunReply,
+} from "../../analysis/pullback.js";
 export {}; // make it a module
 
 let basePath = "";
@@ -78,6 +88,29 @@ onmessage = async function (event: MessageEvent) {
         err: { message: e instanceof Error ? e.message : String(e) },
       });
     }
+    return;
+  }
+
+  if (event.data.type === "runAdjoint") {
+    const msg = event.data as AdjointRunMessage;
+    const { requestId, req, ...cot } = msg;
+    let reply: AdjointRunReply;
+    try {
+      const slot = slots.slot(runtimeForSolver(req.solverId));
+      const run = await slot.run((m) =>
+        runAdjoint(m, req, cot, (wat) => compileModel(wat, m, basePath)),
+      );
+      reply = { requestId, ...run };
+    } catch (e) {
+      reply = {
+        requestId,
+        err:
+          e instanceof Error
+            ? { message: e.message, name: e.name }
+            : { message: String(e), name: "Error" },
+      };
+    }
+    postMessage(reply);
     return;
   }
 

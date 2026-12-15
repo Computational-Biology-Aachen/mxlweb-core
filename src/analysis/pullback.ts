@@ -7,6 +7,12 @@
  */
 import { modelsOf, OT, type TreeRequest } from "../backends/wasm/opTree.js";
 import type { TreeResult } from "../backends/wasm/opTree.js";
+import {
+  runTreeAdjoint,
+  type AdjointGradient,
+  type TreeAdjointRequest,
+} from "../backends/wasm/treeAdjoint.js";
+import type { EmscriptenModule } from "../backends/wasm/wasmLoader.js";
 
 /**
  * d loss / d (a scenario's outputs): rows at `time` (output times; NaN: a
@@ -143,4 +149,63 @@ export function wrtGradient(
     if (q >= 0) out[q] += grad[j];
   });
   return out;
+}
+
+/** What reads a taped run's rows: {@link rowCotangents}' arguments after the result. */
+export interface AdjointCotangents {
+  observables: string[][];
+  scenarioOf: Array<string | undefined>;
+  cotangents: Record<string, Cotangent>;
+}
+
+/** A taped run's forward rows and the gradient of its cotangents. */
+export interface AdjointRun {
+  result: TreeResult;
+  gradient: AdjointGradient;
+}
+
+/** {@link runAdjoint} wherever it runs (`AnalysisPool.runAdjoint`: in a worker). */
+export type RunAdjoint = (
+  req: TreeAdjointRequest,
+  cot: AdjointCotangents,
+) => Promise<AdjointRun>;
+
+/** wasmWorker.ts' `runAdjoint` message: {@link runAdjoint}'s arguments. */
+export interface AdjointRunMessage extends AdjointCotangents {
+  type: "runAdjoint";
+  requestId: string;
+  req: TreeAdjointRequest;
+}
+
+/** Its reply: the run, or the error (`name`: an `OpTreeAdjointError` subclass's). */
+export type AdjointRunReply = { requestId: string } & (
+  | (AdjointRun & { err?: undefined })
+  | { err: { message: string; name: string } }
+);
+
+/**
+ * The taped forward of `req` on `mod`, its rows' cotangents
+ * ({@link rowCotangents}) and the backward, freeing the tape even on error:
+ * the tape never leaves the module (a worker's). The gradient is the
+ * wire's dθ and root λ; `adjointGradient` pulls it back onto names.
+ */
+export async function runAdjoint(
+  mod: EmscriptenModule,
+  req: TreeAdjointRequest,
+  cot: AdjointCotangents,
+  compile: (wat: string) => Promise<WebAssembly.Instance>,
+): Promise<AdjointRun> {
+  const adjoint = await runTreeAdjoint(mod, req, compile);
+  try {
+    const rows = rowCotangents(
+      req,
+      adjoint.result,
+      cot.observables,
+      cot.scenarioOf,
+      cot.cotangents,
+    );
+    return { result: adjoint.result, gradient: adjoint.backward(rows) };
+  } finally {
+    adjoint.free();
+  }
 }

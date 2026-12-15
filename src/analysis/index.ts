@@ -29,4 +29,13 @@ export {
   type AdjointTree,
   type SensitivityOptions,
 } from "./sensitivities.js";
-export { rowCotangents, type Cotangent } from "./pullback.js";
+export {
+  rowCotangents,
+  runAdjoint,
+  type AdjointCotangents,
+  type AdjointRun,
+  type AdjointRunMessage,
+  type AdjointRunReply,
+  type Cotangent,
+  type RunAdjoint,
+} from "./pullback.js";
