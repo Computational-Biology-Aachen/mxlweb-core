@@ -128,9 +128,9 @@ export function rowCotangents(
  * The gradient over `wrt` (parameter names) of an adjoint's dθ over
  * `theta` ("root:name", `lowerSegment`): each name's blocks summed, i.e.
  * θ feeding every root's parameter of its name and every switch default
- * of it. The roots' starts count as given: a host-side `initialise` or
- * `set` before a root (a scenario's own `parameters` / `initial`) isn't
- * pulled back here.
+ * of it. For a wire whose roots' starts are given; `adjointTree`'s roots
+ * start on the host (a scenario's own `parameters` / `initial`), which
+ * `adjointGradient` (sensitivities.ts) pulls back.
  */
 export function wrtGradient(
   theta: string[],

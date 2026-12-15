@@ -1,12 +1,26 @@
 /**
  * Where the TS forward / adjoint lowering of expression step durations
  * (src/analysis/sensitivities.ts, `lowerSegment`'s `opTau`) stops: the
- * cases MxlPy runs on its Python carriers throw, naming the duration.
+ * cases MxlPy runs on its Python carriers throw, naming the duration. And
+ * `adjointGradient` through the roots' host-side starts against MxlPy's
+ * `scenario_pullback`.
  */
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import type { ModelEdit, Scenario } from "../../src/analysis/index.js";
+import { rowCotangents } from "../../src/analysis/pullback.js";
 import { editedModel } from "../../src/analysis/run.js";
-import { adjointTree, forwardChain } from "../../src/analysis/sensitivities.js";
+import {
+  adjointGradient,
+  adjointTree,
+  forwardChain,
+} from "../../src/analysis/sensitivities.js";
+import {
+  compileModelNode,
+  loadRadauNode,
+} from "../../src/backends/wasm/nodeLoader.js";
+import { runTreeAdjoint } from "../../src/backends/wasm/treeAdjoint.js";
+import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
+import { parseExpression } from "../../src/mathml/index.js";
 import { buildModel } from "./vectorSegment.js";
 
 const base = buildModel({
@@ -74,5 +88,124 @@ describe("moving step boundaries", () => {
     const taus = req.opTau!.filter((t) => t >= 0);
     expect(taus).toHaveLength(2);
     for (const t of taus) expect(req.dargs.slice(t, t + 2)).toEqual([0, 0]);
+  });
+});
+
+describe("adjointGradient", () => {
+  // x' = u - k x: x0 = 4, or the initial assignment x0 = 8 k
+  const assigned = buildModel({
+    variables: { x: { rhs: "u - k * x", initial: 4 } },
+    parameters: { k: 0.5, u: 0 },
+    fns: {},
+  });
+  assigned.updateVariable("x", { value: parseExpression("8 * k") });
+  const wrt = ["k", "u", "x"];
+  const tEval = [0, 0.5, 1, 1.5, 2];
+  const cotangent = { time: tEval, values: { x: [1, 0.5, -0.25, 2, 1.5] } };
+  const simulate = { kind: "timeCourse" as const, tEval };
+  // MxlPy scenario_pullback (Native Radau, rtol = atol 1e-10,
+  // discrete_adjoint) of the same model, scenario and cotangents
+  const cases: Array<{
+    name: string;
+    assigned?: boolean;
+    scenario: Scenario;
+    mxlpy: number[];
+  }> = [
+    {
+      name: "plain",
+      scenario: { simulate },
+      mxlpy: [-10.255222040366784, 4.031360011434111, 2.734319994282944],
+    },
+    {
+      name: "a root setting k",
+      scenario: { parameters: { k: 0.9 }, simulate },
+      mxlpy: [0, 3.073777204816573, 1.983600515665084],
+    },
+    {
+      name: "a root setting u = 2k",
+      scenario: { parameters: { u: "2 * param.k" }, simulate },
+      mxlpy: [-5.12761109290525, 0, 2.7343199888463356],
+    },
+    {
+      name: "a root setting x = 3k",
+      scenario: { initial: { x: "3 * param.k" }, simulate },
+      mxlpy: [4.357251789989123, 4.031360000484506, 0],
+    },
+    {
+      name: "x0 = 8k",
+      assigned: true,
+      scenario: { simulate },
+      mxlpy: [11.619337913895576, 4.031360011434111, 2.734319994282944],
+    },
+    {
+      name: "x0 = 8k, a root setting u",
+      assigned: true,
+      scenario: { parameters: { u: 0.3 }, simulate },
+      mxlpy: [10.738805159671948, 0, 2.734319992388594],
+    },
+  ];
+
+  let mod: EmscriptenModule;
+  beforeAll(async () => {
+    mod = await loadRadauNode();
+  });
+
+  const gradientOf = async (
+    scenarios: Scenario | Record<string, Scenario>,
+    isAssigned = false,
+  ) => {
+    const named: Record<string, Scenario> =
+      "simulate" in scenarios ? { s: scenarios as Scenario } : scenarios;
+    const tree = adjointTree(named, {
+      modelFor: (edits: ModelEdit[]) =>
+        editedModel(isAssigned ? assigned : base, edits, undefined),
+      solver: { method: "radau5", rtol: 1e-10, atol: 1e-10 },
+    });
+    const adjoint = await runTreeAdjoint(mod, tree.req, (wat) =>
+      compileModelNode(wat, mod),
+    );
+    try {
+      const rows = rowCotangents(
+        tree.req,
+        adjoint.result,
+        tree.observables,
+        tree.order.map((p) => p.node.id),
+        Object.fromEntries(Object.keys(named).map((k) => [k, cotangent])),
+      );
+      return adjointGradient(tree, adjoint.backward(rows), wrt);
+    } finally {
+      adjoint.free();
+    }
+  };
+
+  it.each(cases)("pulls back $name as MxlPy", async (c) => {
+    const got = await gradientOf(c.scenario, c.assigned);
+    // max_i |a - b| / max(max_i |b|, 1e-12)
+    const err =
+      Math.max(...got.map((g, i) => Math.abs(g - c.mxlpy[i]))) /
+      Math.max(...c.mxlpy.map(Math.abs), 1e-12);
+    expect(err).toBeLessThan(1e-6);
+  });
+
+  it("sums the roots' pullbacks", async () => {
+    const got = await gradientOf({
+      a: cases[1].scenario,
+      b: cases[2].scenario,
+    });
+    const want = cases[1].mxlpy.map((g, i) => g + cases[2].mxlpy[i]);
+    got.forEach((g, i) => expect(g).toBeCloseTo(want[i], 8));
+  });
+
+  it("refuses a root setting a parameter an initial assignment reads", async () => {
+    await expect(
+      gradientOf({ parameters: { k: 0.9 }, simulate }, true),
+    ).rejects.toThrow(/sets "k", which the initial assignments of "x" read/);
+  });
+
+  it("refuses an unknown name", () => {
+    const tree = adjointTree({ s: { simulate } }, opts);
+    expect(() =>
+      adjointGradient(tree, { grad: [], rootLambda: [] }, ["nope"]),
+    ).toThrow(/"nope" is neither a parameter nor a variable/);
   });
 });

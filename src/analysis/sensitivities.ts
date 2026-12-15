@@ -9,7 +9,10 @@
  * on the host, with their chain rule. Internal: not exported from
  * `./analysis` until a site uses it.
  */
-import type { TreeAdjointRequest } from "../backends/wasm/treeAdjoint.js";
+import type {
+  AdjointGradient,
+  TreeAdjointRequest,
+} from "../backends/wasm/treeAdjoint.js";
 import {
   opTreeStatus,
   type TreeRequest,
@@ -104,7 +107,9 @@ export interface AdjointTree {
  * The taped call of `scenarios` (MxlPy `scenario_pullback` with a Native
  * integrator): one root per scenario without `from`, every node recorded,
  * θ every parameter name per root (`lowerSegment`'s adjoint). `derived`:
- * the derived values cotangents may weight, per model (those it has).
+ * the derived values cotangents may weight, per model (those it has). The
+ * roots' starts run on the host: {@link adjointGradient} pulls a backward
+ * through them onto names.
  */
 export function adjointTree(
   scenarios: Record<string, Scenario>,
@@ -129,6 +134,126 @@ export function adjointTree(
   };
 }
 
+/**
+ * The gradient over `wrt` (parameters, or variables for their initial
+ * values) of a backward over `tree`'s tape, as MxlPy's
+ * `NativeTree.vjp` + `ScenarioPullback.__call__`: each root's θ block
+ * ("root:name") and λ pulled back through its host-side start
+ * ({@link rootVjp}), summed over the roots.
+ */
+export function adjointGradient(
+  tree: AdjointTree,
+  g: AdjointGradient,
+  wrt: string[],
+): number[] {
+  const theta = tree.req.theta!;
+  const roots = tree.order.filter((p) => !p.parent);
+  const known = new Set([
+    ...theta.map((label) => label.slice(label.indexOf(":") + 1)),
+    ...roots.flatMap((p) => p.structure.varNames),
+  ]);
+  for (const k of wrt) {
+    if (!known.has(k)) {
+      throw new Error(`"${k}" is neither a parameter nor a variable`);
+    }
+  }
+  const out = wrt.map(() => 0);
+  roots.forEach((p, b) => {
+    const block = new Map<string, number>();
+    theta.forEach((label, j) => {
+      const at = label.indexOf(":");
+      if (label.slice(0, at) === String(b)) {
+        block.set(label.slice(at + 1), g.grad[j]);
+      }
+    });
+    const lam = new Map(
+      p.structure.varNames.map((k, i) => [k, g.rootLambda[b][i]]),
+    );
+    const grads = rootVjp(p, block, lam, wrt);
+    wrt.forEach((k, q) => (out[q] += grads.get(k) ?? 0));
+  });
+  return out;
+}
+
+/**
+ * VJP of a root's leading `set` + `initialise` (`rootStart`), as MxlPy's
+ * `_set_values_vjp`: from the cotangents at the root's start (θ by name,
+ * λ by variable) to `wrt`. A set parameter cuts θ's own name and passes
+ * its cotangent on to what its value reads, a set variable likewise its λ;
+ * the initial values' λ goes to a variable's own name and, through initial
+ * assignments (d x0 / dp by central differences, as MxlPy's
+ * `_chain_factors`), to the parameters they read. Throws for a parameter
+ * the root sets that an initial assignment reads.
+ */
+function rootVjp(
+  p: Piece,
+  theta: Map<string, number>,
+  lam: Map<string, number>,
+  wrt: string[],
+): Map<string, number> {
+  const s = p.structure;
+  const op = p.rootSet!;
+  if (op.post) throw new Error(`${p.node.id}: a root's set with post values`);
+  const before = s.defaults;
+  const thetaIn = new Map(theta);
+  const lamIn = new Map(lam);
+  for (const k of Object.keys(op.parameters)) thetaIn.delete(k);
+  for (const k of Object.keys(op.variables)) lamIn.set(k, 0);
+  const add = (m: Map<string, number>, k: string, d: number) =>
+    m.set(k, (m.get(k) ?? 0) + d);
+  const sets = [
+    ...Object.entries(op.parameters).map(
+      ([k, v]) => [theta.get(k) ?? 0, v] as const,
+    ),
+    ...Object.entries(op.variables).map(
+      ([k, v]) => [lam.get(k) ?? 0, v] as const,
+    ),
+  ];
+  for (const [weight, v] of sets) {
+    if (weight === 0 || typeof v === "number") continue;
+    for (const [scope, name, d] of valueGradient(v, before)) {
+      add(scope === "param" ? thetaIn : lamIn, name, weight * d);
+    }
+  }
+  const out = new Map<string, number>();
+  for (const k of wrt) {
+    out.set(k, (thetaIn.get(k) ?? 0) + (lamIn.get(k) ?? 0));
+  }
+  const assigned = s.varNames.filter(
+    (k) => s.model.variables.get(k)?.value instanceof Base && lamIn.get(k),
+  );
+  if (assigned.length === 0) return out;
+  const { parameters } = applySet(before, op, (pars) =>
+    initialValuesAt(s, pars),
+  );
+  const read = (k: string, h: number) => {
+    const shifted = new Map(parameters).set(k, parameters.get(k)! + h);
+    return initialValuesAt(s, shifted);
+  };
+  const columns = new Set([
+    ...wrt.filter((k) => parameters.has(k)),
+    ...Object.keys(op.parameters),
+  ]);
+  for (const k of columns) {
+    const value = parameters.get(k)!;
+    const h = value !== 0 ? 1e-3 * Math.abs(value) : 1e-3;
+    const up = read(k, h);
+    const down = read(k, -h);
+    let d = 0;
+    for (const x of assigned) {
+      d += (lamIn.get(x)! * (up.get(x)! - down.get(x)!)) / (2 * h);
+    }
+    if (d === 0) continue;
+    if (k in op.parameters) {
+      throw new Error(
+        `${p.node.id}: sets "${k}", which the initial assignments of ${assigned.map((x) => `"${x}"`).join(", ")} read: their adjoint isn't supported`,
+      );
+    }
+    add(out, k, d);
+  }
+  return out;
+}
+
 /** One forward call of a scenario chain: its node's piece, wire and result. */
 export interface ForwardCall {
   piece: Piece;
@@ -144,16 +269,14 @@ interface Carried {
   chain: Map<string, number[]>;
 }
 
-/** D (a SET value) / dθ through the state's S and chain rows (MxlPy `ForwardCarrier._row`). */
-function valueRow(
-  v: number | Base,
+/**
+ * ∂ (a SET value) / ∂ (what it reads) at `before`: [scope ("param" /
+ * "init"), name, derivative] per reference (MxlPy `value_gradient`).
+ */
+function valueGradient(
+  v: Base,
   before: State,
-  varNames: string[],
-  carried: Carried,
-  nWrt: number,
-): number[] {
-  const row = new Array<number>(nWrt).fill(0);
-  if (typeof v === "number") return row;
+): Array<[scope: string, name: string, d: number]> {
   const symbols = [...v.getSymbols(new Set())];
   const grads = gradient(v, symbols);
   const at = (path: string[]) => {
@@ -169,11 +292,25 @@ function valueRow(
     }
     return value;
   };
-  for (const s of symbols) {
+  return symbols.map((s) => {
     const g = evaluate(grads.get(s)!, at);
     if (typeof g !== "number") throw new Error("A set value is not a number");
     const [scope, ...rest] = s.split(".");
-    const name = rest.join(".");
+    return [scope, rest.join("."), g];
+  });
+}
+
+/** D (a SET value) / dθ through the state's S and chain rows (MxlPy `ForwardCarrier._row`). */
+function valueRow(
+  v: number | Base,
+  before: State,
+  varNames: string[],
+  carried: Carried,
+  nWrt: number,
+): number[] {
+  const row = new Array<number>(nWrt).fill(0);
+  if (typeof v === "number") return row;
+  for (const [scope, name, g] of valueGradient(v, before)) {
     const source =
       scope === "param"
         ? carried.chain.get(name)
