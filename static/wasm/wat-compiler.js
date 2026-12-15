@@ -756,7 +756,7 @@ var ByteArray = class extends Array {
   log = [];
   write(array, annotation) {
     this.log.push(array, annotation);
-    this.push(...array);
+    for (const byte of array) this.push(byte);
     return this;
   }
   get buffer() {

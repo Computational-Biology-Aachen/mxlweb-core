@@ -104,7 +104,7 @@
     "test": "vitest run",
     "prepare": "tsc",
     "build:wasm": "bash scripts/build-wasm.sh",
-    "vendor:wat-compiler": "cp node_modules/wat-compiler/dist/cjs/index.js static/wasm/wat-compiler.js"
+    "vendor:wat-compiler": "node scripts/vendor-wat-compiler.mjs"
   },
   "keywords": [],
   "author": "",
