@@ -28,9 +28,17 @@ export type SegmentOp =
   /**
    * A steady state: windows of `tMax` (0: 100) until the state moves by less
    * than `tol` over one (at most 1000), or (`rhs`) windows ending at 1, 10,
-   * 100, ... up to `tMax` until |f(x)| / max(|x|, 1) < tol. One row at the clock.
+   * 100, ... up to `tMax` until |f(x)| / max(|x|, 1) < tol. One row, at the
+   * clock, or (`atEnd`; default: values lowerings, as MxlPy's `Lowering`) at
+   * the local time the windows ended; host.ts outputs it at 0 either way.
    */
-  | { op: "steady"; tol: number; criterion?: "windows" | "rhs"; tMax?: number }
+  | {
+      op: "steady";
+      tol: number;
+      criterion?: "windows" | "rhs";
+      tMax?: number;
+      atEnd?: boolean;
+    }
   | { op: "push" }
   | { op: "pop" }
   /** Hand on the run's rows; the output offset moves by `shift`. */

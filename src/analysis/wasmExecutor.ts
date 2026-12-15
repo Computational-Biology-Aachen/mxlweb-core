@@ -403,7 +403,7 @@ export function lowerSegment(
               0,
               OT_SS_SENS_IFT,
               1,
-              0,
+              (o.atEnd ?? mode === "values") ? 1 : 0,
             ],
             [o.tol, o.tMax ?? 0],
           );

@@ -249,6 +249,7 @@ export function toSegment(
             tol: o.tol as number,
             criterion: o.criterion as "windows" | "rhs",
             tMax: o.t_max as number,
+            atEnd: Boolean(o.at_end ?? 0),
           };
         case "emit": {
           const shift = (o.shift as number | null) ?? clock;

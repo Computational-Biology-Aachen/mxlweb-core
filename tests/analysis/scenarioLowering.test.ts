@@ -444,6 +444,8 @@ function canonTs(
           }
         }
         if (code === OT.RESTART || code === OT.DISCARD) pending = [];
+        // a steady state's row: at the run's start (local 0)
+        if (code === OT.STEADY) pending = [0];
         if (code === OT.EMIT_STATE) {
           emits.shift();
           if (record) {
