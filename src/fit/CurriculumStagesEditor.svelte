@@ -101,7 +101,7 @@
   };
 
   let segments = $derived.by((): Segment[] => {
-    const sorted = [...stages].sort((a, b) => a.cutoffT - b.cutoffT);
+    const sorted = stages.toSorted((a, b) => a.cutoffT - b.cutoffT);
     const finalBudget = finalStageBudget(sorted, budgetMax);
     let start = 0;
     return sorted.map((s, i) => {
@@ -235,23 +235,30 @@
     );
   }
 
-  function startDividerDrag(e: PointerEvent, i: number) {
-    e.preventDefault();
+  // Captures the pointer on the handle and forwards moves until capture is
+  // released — `lostpointercapture` fires after pointerup *and* pointercancel
+  // (e.g. a touch drag interrupted by the OS), so listeners never leak.
+  function trackDrag(e: PointerEvent, move: (ev: PointerEvent) => void) {
     const el = e.currentTarget as HTMLElement;
     el.setPointerCapture(e.pointerId);
+    function end() {
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("lostpointercapture", end);
+    }
+    el.addEventListener("pointermove", move);
+    el.addEventListener("lostpointercapture", end);
+  }
+
+  function startDividerDrag(e: PointerEvent, i: number) {
+    if (e.button !== 0) return;
+    e.preventDefault();
     const { prev, next } = dividerBounds(i);
-    function move(ev: PointerEvent) {
+    trackDrag(e, (ev) =>
       updateCutoff(
         i,
         clamp(timeFromClientX(ev.clientX), prev + minGap, next - minGap),
-      );
-    }
-    function up() {
-      el.removeEventListener("pointermove", move);
-      el.removeEventListener("pointerup", up);
-    }
-    el.addEventListener("pointermove", move);
-    el.addEventListener("pointerup", up);
+      ),
+    );
   }
 
   function onDividerKeydown(e: KeyboardEvent, i: number) {
@@ -282,19 +289,10 @@
   }
 
   function startBarDrag(e: PointerEvent, i: number) {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-    const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
-    function move(ev: PointerEvent) {
-      updateBudget(i, budgetFromClientY(ev.clientY));
-    }
-    function up() {
-      el.removeEventListener("pointermove", move);
-      el.removeEventListener("pointerup", up);
-    }
-    el.addEventListener("pointermove", move);
-    el.addEventListener("pointerup", up);
+    trackDrag(e, (ev) => updateBudget(i, budgetFromClientY(ev.clientY)));
   }
 
   function onBarKeydown(e: KeyboardEvent, i: number) {
@@ -499,6 +497,7 @@
     border-bottom: 2px solid var(--color-text-muted);
     height: 160px;
     touch-action: none;
+    -webkit-user-select: none;
     user-select: none;
   }
   .threshold {

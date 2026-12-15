@@ -1094,7 +1094,7 @@
   const OUTLIER_MAD_EPSILON = 1e-9;
 
   function medianOf(sorted: number[]): number {
-    const values = [...sorted].sort((a, b) => a - b);
+    const values = sorted.toSorted((a, b) => a - b);
     const mid = Math.floor(values.length / 2);
     return values.length % 2 === 0
       ? (values[mid - 1] + values[mid]) / 2
@@ -2333,15 +2333,13 @@
       </p>
     {/if}
     {#if nfev > 0}
-      <div
-        class="progress-bar-track"
+      <progress
+        class="progress-bar"
+        aria-label="Fit progress"
         title="{nfev} / {stageBudget} evaluations"
-      >
-        <div
-          class="progress-bar-fill"
-          style="transform: scaleX({fitComplete ? 1 : progressFraction})"
-        ></div>
-      </div>
+        max="1"
+        value={fitComplete ? 1 : progressFraction}
+      ></progress>
     {/if}
     {#if errorMsg}
       <p class="error">{errorMsg}</p>
@@ -2397,17 +2395,13 @@
       {/if}
     </div>
     {#if members.length > 0}
-      <div
-        class="progress-bar-track"
+      <progress
+        class="progress-bar"
+        aria-label="Ensemble progress"
         title="{ensembleNfev} / {maxFunctionEvaluations} evaluations"
-      >
-        <div
-          class="progress-bar-fill"
-          style="transform: scaleX({ensembleAllDone
-            ? 1
-            : ensembleProgressFraction})"
-        ></div>
-      </div>
+        max="1"
+        value={ensembleAllDone ? 1 : ensembleProgressFraction}
+      ></progress>
     {/if}
     {#if members.some((m) => m.errored)}
       <p class="target-missed">
@@ -2537,19 +2531,33 @@
     width: 100%;
     min-width: 0;
   }
-  .progress-bar-track {
+  /* Native <progress> (implicit progressbar role + value for assistive
+     tech), fully restyled. The -webkit- and -moz- fill rules must stay
+     separate: grouping them invalidates the whole rule. */
+  .progress-bar {
+    display: block;
+    appearance: none;
+    border: 0 solid;
     border-radius: var(--radius-full, 999px);
     background: #e5e7eb;
     width: 100%;
     height: 0.5rem;
-    overflow: hidden;
+    overflow: clip;
   }
-  .progress-bar-fill {
-    transform-origin: left;
-    transition: transform 200ms ease;
+  .progress-bar::-webkit-progress-bar {
+    background: transparent;
+  }
+  .progress-bar::-webkit-progress-value {
+    transition: inline-size 200ms ease;
     background: var(--color-primary);
-    width: 100%;
-    height: 100%;
+  }
+  .progress-bar::-moz-progress-bar {
+    background: var(--color-primary);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .progress-bar::-webkit-progress-value {
+      transition: none;
+    }
   }
   .error {
     margin: 0;
