@@ -496,6 +496,33 @@ export function irToDerivedGradWat(
 }
 
 /**
+ * irToDerivedDtWat — ∂/∂time of the derived values `selectedDerived` at fixed
+ * state and parameters, directly or through other derived values, as a
+ * derived-shaped WAT module (op_tree.h `OtModel.derived_dt`). Functions with
+ * jumps are differentiated almost everywhere. Undefined if all are 0.
+ */
+export function irToDerivedDtWat(
+  ir: ModelIR,
+  selectedDerived: string[],
+): string | undefined {
+  const graph = buildDerivedGradGraph(ir, selectedDerived, ["time"]);
+  // per key: ∂/∂y_m of every variable, then ∂/∂time
+  const width = ir.varNames.length + 1;
+  const outputs = graph.outputs.filter((_, i) => i % width === width - 1);
+  if (outputs.every(({ expr }) => expr instanceof Num && expr.value === 0)) {
+    return undefined;
+  }
+  return buildDerivedWat(
+    outputs,
+    ir.varNames,
+    ir.parNames,
+    "time",
+    graph.intermediates,
+    graph.data,
+  );
+}
+
+/**
  * Symbolic name for the adjoint variable λ_i (ADR 0005 §2.3) as a *runtime
  * input* — resolved via `WatContext.lambdaIndex`, not a leaf the forward
  * model owns. Double-underscore prefixed so it can't collide with a real

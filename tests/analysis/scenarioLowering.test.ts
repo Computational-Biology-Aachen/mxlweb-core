@@ -53,7 +53,7 @@ interface VectorOp {
   model: number;
   iargs: number[];
   dargs: number[];
-  tau?: { start: number[]; end: number[] };
+  tau?: { start: number[]; end: number[]; offset: number[] };
 }
 
 interface VectorCall {
@@ -430,6 +430,7 @@ function canonTs(
               ? {
                   start: req.dargs.slice(t, t + nWrt),
                   end: req.dargs.slice(t + nWrt, t + 2 * nWrt),
+                  offset: req.dargs.slice(t + 2 * nWrt, t + 3 * nWrt),
                 }
               : null,
         });

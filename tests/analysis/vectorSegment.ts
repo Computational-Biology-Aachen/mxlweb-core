@@ -62,6 +62,12 @@ export interface Vector {
   };
 }
 
+/** A vector's (Python) expression: `**` and cos, which the expression syntax lacks. */
+const vectorExpression = (src: string) =>
+  parseExpression(
+    src.replaceAll("**", "^").replace(/\bcos\(/g, `sin(${Math.PI / 2} + `),
+  );
+
 /** The vector's model; `derived`: assignments by expression (a fit vector's derived targets). */
 export function buildModel(
   def: Definition,
@@ -75,10 +81,10 @@ export function buildModel(
     m.addVariable(k, { value: d.initial });
   }
   for (const [k, d] of Object.entries(def.variables)) {
-    m.setDifferential(k, parseExpression(d.rhs));
+    m.setDifferential(k, vectorExpression(d.rhs));
   }
   for (const [k, e] of Object.entries(derived)) {
-    m.addAssignment(k, { fn: parseExpression(e) });
+    m.addAssignment(k, { fn: vectorExpression(e) });
   }
   // conserved totals an ODE model can't derive (a kinetic model would)
   const link = def.link;
@@ -219,7 +225,8 @@ export function toSegment(
           return { op: "restart" };
         case "integrate": {
           clock = o.t_end as number;
-          const tau = o.tau as { start: Values; end: Values } | undefined;
+          const tau = o.tau as
+            { start: Values; end: Values; offset: Values } | undefined;
           const linear = (row: Values): DurationTerm[] => {
             const terms = Object.entries(row).map(
               ([k, v]) => new Mul([new Num(v), new Name(`param.${k}`)]),
@@ -237,6 +244,7 @@ export function toSegment(
                   moving: {
                     start: linear(tau.start),
                     end: linear(tau.end),
+                    offset: linear(tau.offset),
                     seeded: true,
                   },
                 }

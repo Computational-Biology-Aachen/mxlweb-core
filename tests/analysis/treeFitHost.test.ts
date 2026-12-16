@@ -36,7 +36,7 @@ import {
 } from "../../src/backends/wasm/treeFit.js";
 import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
 import { KineticModelBuilder } from "../../src/kineticModelBuilder.js";
-import { Mul, Name, Num } from "../../src/mathml/index.js";
+import { Mul, Name, Num, parseExpression } from "../../src/mathml/index.js";
 
 const TRUTH = { k: 0.8, tau: 1.6 };
 /** Observations: 1.4 and 1.5 lie in the second step at τ0 = 1.2, in the first at τ = 1.6. */
@@ -225,6 +225,55 @@ describe("moving conditions as host experiments", () => {
       `host rows' Jacobian vs central differences: max-abs relative error ${worst.toExponential(2)}`,
     );
     expect(worst).toBeLessThan(1e-4);
+  });
+
+  it("gives the Jacobian after a moving prefix in a model that reads time", async () => {
+    // every run restarts the model's time: the drive's phase moves with the offset
+    const driven = pulse().addReaction("drive", {
+      fn: parseExpression("1.5 * sin(2 * time) * x"),
+      stoichiometry: [{ name: "x", value: new Num(-1) }],
+    });
+    const times = [2.3, 2.6, 3.1, 4];
+    const wire = build(
+      [
+        {
+          name: "driven",
+          model: driven,
+          scenario: "after",
+          scenarios: {
+            lead: {
+              simulate: {
+                kind: "protocol",
+                steps: [{ duration: "param.tau", set: { u: 1 } }],
+              },
+            },
+            after: {
+              from: "lead",
+              simulate: { kind: "timeCourse", tEval: [0, 1] },
+            },
+          },
+          data: { time: times, values: { x: times.map(() => 0) } },
+        },
+      ],
+      { theta: ["k", "tau"] },
+    );
+    const host = new HostCondition(wire.hosts![0], wire.thetaNames);
+    const theta = [0.7, 1.45];
+    const { jac } = await hostRowsAt(host, theta);
+    const h = 1e-4;
+    const fd: number[] = [];
+    for (let r = 0; r < theta.length; r++) {
+      const at = (d: number) => theta.map((t, q) => (q === r ? t + d : t));
+      const hi = (await hostRowsAt(host, at(h))).res;
+      const lo = (await hostRowsAt(host, at(-h))).res;
+      times.forEach((_, i) => fd.push((hi[i] - lo[i]) / (2 * h)));
+      // max |jac - fd| / max |fd|, per parameter
+      const own = fd.slice(-times.length);
+      const err = own.map((d, i) => Math.abs(jac[r * times.length + i] - d));
+      expect(Math.max(...err) / Math.max(...own.map(Math.abs))).toBeLessThan(
+        1e-5,
+      );
+    }
   });
 
   it.each([

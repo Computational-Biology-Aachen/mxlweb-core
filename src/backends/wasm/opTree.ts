@@ -78,8 +78,12 @@ export interface TreeModel {
   nPars: number;
   /** Forward sensitivities (op_tree.h `OtModel`); the op-tree fit needs them. */
   sens?: TreeModelSens;
-  /** Derived fit targets: `buildWatDerived(names)` and its gradient [d/dx, d/dp] per output. */
-  derived?: { n: number; wat: string; gradWat: string };
+  /**
+   * Derived fit targets: `buildWatDerived(names)`, its gradient [d/dx, d/dp]
+   * per output and (`buildWatDerivedDt`; a taped run with moving output
+   * offsets) its ∂/∂time, left out if none reads time.
+   */
+  derived?: { n: number; wat: string; gradWat: string; dtWat?: string };
   /** What taped runs (treeAdjoint.ts) need besides; derived values there need `derived` too. */
   adjoint?: TreeModelAdjoint;
 }
@@ -183,6 +187,9 @@ export async function addTreeModels(
         throw new Error(`ot_model_add refused the model (code ${handle})`);
       }
       handles.push(handle);
+      if (m.derived?.dtWat) {
+        mod._ot_model_set_derived_dt(handle, await register(m.derived.dtWat));
+      }
       if (m.adjoint) {
         mod._ot_model_set_vjp(
           handle,
@@ -233,8 +240,9 @@ export interface TreeRequest {
   /** Each root's dp/dθ (nWrt rows of its start model's nPars, P[r nPars + q]), concatenated in root order. */
   rootPSens?: number[];
   /**
-   * Per op, -1 or (an INTEGRATE) an offset into dargs of 2 nWrt values:
-   * dτ_start/dθ, then dτ_end/dθ of a moving step boundary. Default: all -1.
+   * Per op, -1 or (an INTEGRATE) an offset into dargs of 3 nWrt values:
+   * dτ_start/dθ and dτ_end/dθ of a moving step boundary on the run's clock,
+   * then dO/dθ of the run's start on the output clock. Default: all -1.
    */
   opTau?: number[];
 }

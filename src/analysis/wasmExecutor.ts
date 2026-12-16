@@ -504,18 +504,27 @@ export function lowerSegment(
       rootPSens[b],
     );
   };
+  let shifted = false;
   for (const { o, k, moving } of taus) {
-    let start = row(moving.start, k);
-    let end = row(moving.end, k);
+    const start = row(moving.start, k);
+    const end = row(moving.end, k);
+    let offset = row(moving.offset, k);
     const seed = forward ? segment.roots[rootOf[k]].offsetSens : undefined;
     if (moving.seeded && seed) {
-      start = start ? start.map((v, r) => v + seed[r]) : [...seed];
-      end = end ? end.map((v, r) => v + seed[r]) : [...seed];
+      offset = offset ? offset.map((v, r) => v + seed[r]) : [...seed];
     }
-    if (!start && !end) continue;
+    if (!start && !end && !offset) continue;
+    shifted ||= offset !== undefined;
     opTau[o] = req.dargs.length;
     const zero = new Array<number>(nWrt).fill(0);
-    req.dargs.push(...(start ?? zero), ...(end ?? zero));
+    req.dargs.push(...(start ?? zero), ...(end ?? zero), ...(offset ?? zero));
+  }
+  if (shifted) {
+    // derived values that read time: ∂h/∂t of rows whose run's start moves
+    models.forEach(({ model, wire }, m) => {
+      const dtWat = wire.derived && model.buildWatDerivedDt(derived[m]);
+      if (wire.derived && dtWat) wire.derived.dtWat = dtWat;
+    });
   }
   return {
     ...req,

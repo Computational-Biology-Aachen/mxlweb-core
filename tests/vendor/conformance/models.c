@@ -2,11 +2,12 @@
  * both layouts: direction j < n_dir gets J s_j + df/dp[dir_par[j]], the rest J s_j. */
 #include "models.h"
 
+#include <math.h>
 #include <string.h>
 
 /* Directions per model: the augmented RHS has no context argument, so each model reads its
  * own statics (a switch vector sets up two models at once). */
-enum { M_DECAY, M_CONSERVED, M_GROWTH, M_ISOMER, M_FORCED, N_MODELS };
+enum { M_DECAY, M_CONSERVED, M_GROWTH, M_ISOMER, M_FORCED, M_DRIVEN, M_SEPARABLE, N_MODELS };
 #define MAX_DIR 16
 static int g_n_dir[N_MODELS];
 static int g_dir_par[N_MODELS][MAX_DIR];
@@ -276,6 +277,96 @@ static void forced_vjp(int n, double t, double *y, double *lam, double *p, doubl
 static const char *forced_vars[] = {"x", NULL};
 static const char *forced_pars[] = {"k", "a", NULL};
 
+/* ---------------------------------------------------------------- */
+/* driven: x' = b cos(w t) - k x (non-autonomous);  p = [k, b, w]     */
+/* ---------------------------------------------------------------- */
+static void driven_rhs(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  f[0] = p[1] * cos(p[2] * t) - p[0] * y[0];
+}
+static void driven_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n, (void)t, (void)y;
+  J[0] = -p[0];
+}
+static void driven_aug(int n_total, double t, double *z, double *out, double *p) {
+  driven_rhs(1, t, z, out, p);
+  for (int j = 0; j < n_total - 1; j++) {
+    double v = -p[0] * z[1 + j];
+    if (is_dir(M_DRIVEN, j, 0)) v += -z[0];
+    if (is_dir(M_DRIVEN, j, 1)) v += cos(p[2] * t);
+    if (is_dir(M_DRIVEN, j, 2)) v += -p[1] * t * sin(p[2] * t);
+    out[1 + j] = v;
+  }
+}
+static void driven_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                       double *dth) {
+  (void)n;
+  dlam[0] = p[0] * lam[0];
+  dth[0] = y[0] * lam[0];
+  dth[1] = -cos(p[2] * t) * lam[0];
+  dth[2] = p[1] * t * sin(p[2] * t) * lam[0];
+}
+/* derived drive = b cos(w t), drive_x = drive x (reads time through drive);
+ * gradients [d/dx, d/dk, d/db, d/dw] */
+static void driven_der(int n, double t, double *y, double *o, double *p) {
+  (void)n;
+  o[0] = p[1] * cos(p[2] * t);
+  o[1] = o[0] * y[0];
+}
+static void driven_der_g(int n, double t, double *y, double *g, double *p) {
+  (void)n;
+  const double c = cos(p[2] * t), dw = -p[1] * t * sin(p[2] * t);
+  g[0] = 0, g[1] = 0, g[2] = c, g[3] = dw;
+  g[4] = p[1] * c, g[5] = 0, g[6] = c * y[0], g[7] = dw * y[0];
+}
+static void driven_der_dt(int n, double t, double *y, double *o, double *p) {
+  (void)n;
+  o[0] = -p[1] * p[2] * sin(p[2] * t);
+  o[1] = o[0] * y[0];
+}
+static const char *driven_derived[] = {"drive", "drive_x", NULL};
+static const char *driven_vars[] = {"x", NULL};
+static const char *driven_pars[] = {"k", "b", "w", NULL};
+
+/* ---------------------------------------------------------------- */
+/* separable: x' = -k x^2 (1 + b sin(w t));  p = [k, b, w]            */
+/* ---------------------------------------------------------------- */
+static void sep_rhs(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  f[0] = -p[0] * y[0] * y[0] * (1.0 + p[1] * sin(p[2] * t));
+}
+static void sep_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n;
+  J[0] = -2.0 * p[0] * y[0] * (1.0 + p[1] * sin(p[2] * t));
+}
+/* df/d[k, b, w] */
+static void sep_dp(double t, const double *y, const double *p, double *d) {
+  const double x2 = y[0] * y[0];
+  d[0] = -x2 * (1.0 + p[1] * sin(p[2] * t));
+  d[1] = -p[0] * x2 * sin(p[2] * t);
+  d[2] = -p[0] * x2 * p[1] * t * cos(p[2] * t);
+}
+static void sep_aug(int n_total, double t, double *z, double *out, double *p) {
+  double J, d[3];
+  sep_rhs(1, t, z, out, p);
+  sep_jac(1, t, z, &J, p);
+  sep_dp(t, z, p, d);
+  for (int j = 0; j < n_total - 1; j++) {
+    double v = J * z[1 + j];
+    for (int q = 0; q < 3; q++)
+      if (is_dir(M_SEPARABLE, j, q)) v += d[q];
+    out[1 + j] = v;
+  }
+}
+static void sep_vjp(int n, double t, double *y, double *lam, double *p, double *dlam,
+                    double *dth) {
+  double J, d[3];
+  sep_jac(n, t, y, &J, p);
+  sep_dp(t, y, p, d);
+  dlam[0] = -J * lam[0];
+  for (int q = 0; q < 3; q++) dth[q] = -lam[0] * d[q];
+}
+
 typedef struct {
   int id; /* its direction statics */
   const char *name;
@@ -289,19 +380,25 @@ typedef struct {
   ModelFn derived, derived_grad; /* NULL: none */
   const char **derived_names;
   OtVjpFn vjp;
+  DerivedFn derived_dt; /* NULL: no derived value reads time */
 } Def;
 
 static const Def defs[] = {
     {M_DECAY, "decay", 1, 3, decay_rhs, decay_jac, decay_aug, 0, NULL, 5, decay_fns, decay_vars,
-     decay_pars, decay_fn_names, decay_kx, decay_kx_g, decay_derived, decay_vjp},
+     decay_pars, decay_fn_names, decay_kx, decay_kx_g, decay_derived, decay_vjp, NULL},
     {M_CONSERVED, "conserved", 2, 4, cons_rhs, cons_jac, cons_aug, 1, cons_link, 1, cons_fns,
-     cons_vars, cons_pars, cons_fn_names, NULL, NULL, no_fns, cons_vjp},
+     cons_vars, cons_pars, cons_fn_names, NULL, NULL, no_fns, cons_vjp, NULL},
     {M_GROWTH, "growth", 1, 1, growth_rhs, growth_jac, growth_aug, 0, NULL, 0, NULL,
-     growth_vars, growth_pars, no_fns, NULL, NULL, no_fns, growth_vjp},
+     growth_vars, growth_pars, no_fns, NULL, NULL, no_fns, growth_vjp, NULL},
     {M_ISOMER, "isomer", 2, 3, iso_rhs, iso_jac, iso_aug, 1, iso_link, 1, iso_fns, iso_vars,
-     iso_pars, iso_fn_names, iso_kx, iso_kx_g, iso_derived, iso_vjp},
+     iso_pars, iso_fn_names, iso_kx, iso_kx_g, iso_derived, iso_vjp, NULL},
     {M_FORCED, "forced", 1, 2, forced_rhs, forced_jac, forced_aug, 0, NULL, 0, NULL,
-     forced_vars, forced_pars, no_fns, NULL, NULL, no_fns, forced_vjp},
+     forced_vars, forced_pars, no_fns, NULL, NULL, no_fns, forced_vjp, NULL},
+    {M_DRIVEN, "driven", 1, 3, driven_rhs, driven_jac, driven_aug, 0, NULL, 0, NULL,
+     driven_vars, driven_pars, no_fns, driven_der, driven_der_g, driven_derived, driven_vjp,
+     driven_der_dt},
+    {M_SEPARABLE, "separable", 1, 3, sep_rhs, sep_jac, sep_aug, 0, NULL, 0, NULL, driven_vars,
+     driven_pars, no_fns, NULL, NULL, no_fns, sep_vjp, NULL},
 };
 
 static const Def *find(const char *name) {
@@ -332,6 +429,7 @@ int conformance_model(const char *name, int n_dir, const int *dir_par, OtModel *
   out->derived = d->derived;
   out->derived_grad = d->derived_grad;
   out->vjp = d->vjp;
+  out->derived_dt = d->derived_dt;
   return 0;
 }
 

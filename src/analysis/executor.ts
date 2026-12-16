@@ -57,14 +57,15 @@ export interface DurationTerm {
 }
 
 /**
- * An integration's moving boundaries on the output clock: dτ/dθ is the sum
- * of the terms' gradients (the node's output-offset terms first, then the
- * op's own start / end). `seeded`: outside `pre` runs, so a root's
- * `offsetSens` adds too.
+ * An integration's moving boundaries: dτ/dθ of its start and end on the
+ * run's clock, and dO/dθ of the run's start on the output clock (the node's
+ * output-offset terms), each the sum of its terms' gradients. `seeded`:
+ * outside `pre` runs, so a root's `offsetSens` adds to dO.
  */
 export interface Moving {
   start: DurationTerm[];
   end: DurationTerm[];
+  offset: DurationTerm[];
   seeded: boolean;
 }
 

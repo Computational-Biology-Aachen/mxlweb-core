@@ -89,6 +89,12 @@ int ot_model_set_vjp(int handle, intptr_t vjp) {
   return 0;
 }
 
+int ot_model_set_derived_dt(int handle, intptr_t derived_dt) {
+  if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
+  g_slots[handle].m.derived_dt = (DerivedFn)derived_dt;
+  return 0;
+}
+
 static void tapes_free_using(int handle);
 
 /* Removing a handle frees every flat tape run with it (they borrow the handle's fns / link

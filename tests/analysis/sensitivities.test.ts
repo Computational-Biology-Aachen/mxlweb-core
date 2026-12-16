@@ -218,6 +218,98 @@ describe("adjointGradient", () => {
     got.forEach((g, i) => expect(g).toBeCloseTo(want[i], 8));
   });
 
+  it("pulls back rows after a moving prefix in a model that reads time", async () => {
+    // derived values read time directly and through another derived value
+    const driven = buildModel(
+      {
+        variables: {
+          x: { rhs: "u - k * x * (1 + sin(2 * time))", initial: 4 },
+        },
+        parameters: { k: 0.5, u: 0.3 },
+        fns: {},
+      },
+      { wave: "x * sin(3 * time)", double: "2 * wave + k" },
+    );
+    expect(driven.buildWatDerivedDt(["wave", "double"])).toBeDefined();
+    expect(
+      buildModel(
+        {
+          variables: { x: { rhs: "sin(time)", initial: 1 } },
+          parameters: {},
+          fns: {},
+        },
+        { twice: "2 * x" },
+      ).buildWatDerivedDt(["twice"]),
+    ).toBeUndefined();
+    const times = [1.4, 1.9, 2.7, 3.3]; // output times, after 2 k = 1
+    const weights = { x: [1, -0.5, 2, 0.7], double: [0.4, 1.1, -0.8, 0.6] };
+    const runAt = async (k: number, u: number) => {
+      const model = driven.clone();
+      model.updateParameter("k", { ...model.parameters.get("k")!, value: k });
+      model.updateParameter("u", { ...model.parameters.get("u")!, value: u });
+      const tree = adjointTree(
+        {
+          lead: {
+            simulate: {
+              kind: "protocol",
+              steps: [{ duration: "2 * param.k", set: { u: 1 } }],
+            },
+          },
+          after: {
+            from: "lead",
+            parameters: { u: "0.5 * param.k" },
+            simulate: {
+              kind: "timeCourse",
+              tEval: times.map((t) => t - 2 * k),
+            },
+          },
+        },
+        {
+          modelFor: (edits: ModelEdit[]) =>
+            editedModel(model, edits, undefined),
+          solver: { method: "radau5", rtol: 1e-11, atol: 1e-11 },
+          derived: ["double"],
+        },
+      );
+      return {
+        tree,
+        adjoint: await runTreeAdjoint(mod, tree.req, (wat) =>
+          compileModelNode(wat, mod),
+        ),
+      };
+    };
+    const loss = async (k: number, u: number) => {
+      const { tree, adjoint } = await runAt(k, u);
+      adjoint.free();
+      const { node, tLocal, x } = adjoint.result;
+      const ids = tree.order.map((p) => p.node.id);
+      let sum = 0;
+      times.forEach((t, i) => {
+        const r = node.findIndex(
+          (n, j) =>
+            ids[n] === "after" && Math.abs(tLocal[j] + 2 * k - t) < 1e-9,
+        );
+        const wave = x[r] * Math.sin(3 * tLocal[r]);
+        sum += weights.x[i] * x[r] + weights.double[i] * (2 * wave + k);
+      });
+      return sum;
+    };
+    const { tree, adjoint } = await runAt(0.5, 0.3);
+    const rows = rowCotangents(
+      tree.req,
+      adjoint.result,
+      tree.observables,
+      tree.order.map((p) => p.node.id),
+      { after: { time: times, values: weights } },
+    );
+    const got = adjointGradient(tree, adjoint.backward(rows), ["k"]);
+    adjoint.free();
+    const h = 1e-4;
+    const fd =
+      ((await loss(0.5 + h, 0.3)) - (await loss(0.5 - h, 0.3))) / (2 * h);
+    expect(Math.abs(got[0] - fd) / Math.abs(fd)).toBeLessThan(1e-5);
+  });
+
   /**
    * A one-worker pool whose worker is wasmWorker.ts' `runAdjoint` branch on
    * a module of its own, in-process: messages and replies structured-cloned

@@ -289,6 +289,11 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
     if (ot_check(Q->models, n_handles, &T, &opt) != 0) rc = -3;
     else ot_models_of(&T, n_handles, Q->op_model, NULL);
   }
+  /* op_tau's dO needs ∂h/∂t of derived targets, which the fit doesn't evaluate */
+  for (int t = 0; t < n_targets && rc == 0; t++)
+    for (int o = 0; o < n_ops && rc == 0 && target_kind[t] == TARGET_DERIVED && op_tau; o++)
+      for (int r = 0; r < n_theta && op_tau[o] >= 0; r++)
+        if (dargs[op_tau[o] + 2 * n_theta + r] != 0.0) rc = -3;
   /* A target no model of a node's rows has must have no data there. One missing in some
    * stages only (an edit dropped it) is skipped in those rows whatever their data, as
    * MxlPy's residuals skip a stage's non-finite prediction. */

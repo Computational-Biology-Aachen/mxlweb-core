@@ -377,6 +377,8 @@ export interface EmscriptenModule extends SimulationModule {
   _ot_result_free(): void;
   /** Op-tree adjoints (op_tree.h "Adjoints"): the model's VJP, the taped run, its backward. */
   _ot_model_set_vjp(handle: number, vjp: number): number;
+  /** ∂/∂time of the model's derived outputs (op_tree.h `derived_dt`). */
+  _ot_model_set_derived_dt(handle: number, derivedDt: number): number;
   _ot_run_tree_taped(
     nHandles: number,
     handlesPtr: number,

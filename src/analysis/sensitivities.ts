@@ -497,8 +497,7 @@ export function* forwardCalls(
             ...o,
             moving: {
               ...o.moving,
-              start: own(o.moving.start),
-              end: own(o.moving.end),
+              offset: own(o.moving.offset),
             },
           }
         : o;

@@ -13,6 +13,7 @@ import { arrayLengths, normaliseArrays, usesArrays } from "./arrays.js";
 import {
   evalInitialAssignment,
   irToAdjointWat,
+  irToDerivedDtWat,
   irToDerivedGradWat,
   irToJacobianWat,
   irToStateJacobianWat,
@@ -1665,6 +1666,16 @@ export abstract class ModelBuilderBase {
   buildWatDerivedGrad(selectedDerived: string[], thetaNames: string[]): string {
     const { ir, names } = this.codegenIR();
     return irToDerivedGradWat(ir, names(selectedDerived), names(thetaNames));
+  }
+
+  /**
+   * WAT module computing ∂/∂time of the derived values `selectedDerived` at
+   * fixed state and parameters (`modelIr.ts`'s `irToDerivedDtWat`);
+   * undefined if none of them reads time.
+   */
+  buildWatDerivedDt(selectedDerived: string[]): string | undefined {
+    const { ir, names } = this.codegenIR();
+    return irToDerivedDtWat(ir, names(selectedDerived));
   }
 
   /**

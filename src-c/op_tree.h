@@ -169,6 +169,9 @@ typedef struct {
   DerivedFn derived, derived_grad;
   /* Adjoints (ot_run_taped / ot_backward; NULL otherwise). jac is needed there too. */
   OtVjpFn vjp;
+  /* ∂(derived)/∂t at fixed x and p, n_derived outputs; NULL: no derived value reads time.
+   * ot_backward needs it where op_tau's dO isn't 0 (it can't tell that it is missing). */
+  DerivedFn derived_dt;
 } OtModel;
 
 /* ------------------------------------------------------------------ */
@@ -184,9 +187,14 @@ typedef struct {
   int n_ops;
   const int *op_code;
   const int *op_flags; /* OT_FLAG_*, NULL: all 0 */
-  /* -1, or (an INTEGRATE only) an offset into dargs of 2 n_wrt doubles: dτ_start/dθ, then
-   * dτ_end/dθ of a moving step boundary. ot_run shifts S by f dτ at both ends (rows inside
-   * the op carry the start shift, not the end's); ot_backward the transpose. NULL: all -1. */
+  /* -1, or (an INTEGRATE only) an offset into dargs of 3 n_wrt doubles:
+   *   dτ_start/dθ, dτ_end/dθ  the step's boundaries on the run's clock
+   *   dO/dθ                   the run's start on the output clock (0 in a run off it)
+   * ot_run: S -= f dτ_start before the op, S += f dτ_end after its rows; a recorded row gets
+   * S_row = S - f(x_row, t_row) dO, the carried S and checkpoints don't. ot_backward: the
+   * transpose, and -dO ∂h/∂t of derived values (derived_dt). A host writes the block if a
+   * boundary moves or dO isn't 0: an op with fixed boundaries after a moving prefix has zero
+   * dτ rows and a nonzero dO. NULL: all -1. */
   const int *op_tau;
   const int *op_iarg;  /* offset into iargs */
   const int *op_darg;  /* offset into dargs */
@@ -313,6 +321,9 @@ int ot_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n_dir_p,
                  int n_derived, intptr_t derived, intptr_t derived_grad);
 /* Sets the adjoint function of a handle (ABI 12): 0, or -1 if it isn't one. */
 int ot_model_set_vjp(int handle, intptr_t vjp);
+/* Sets d(derived)/dt at fixed x, p (a DerivedFn, n_derived outputs; ABI 14), 0: no derived
+ * value reads time, directly or through other derived values. 0, or -1 for no handle. */
+int ot_model_set_derived_dt(int handle, intptr_t derived_dt);
 /* Frees a handle (its slot is reused). 0, or -1 if it isn't one. */
 int ot_model_remove(int handle);
 void ot_model_clear(void);

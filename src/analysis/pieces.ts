@@ -309,15 +309,15 @@ export function lowerPieces(
           if (sensitivities) {
             const term = (expr: Base | undefined): DurationTerm[] =>
               expr ? [{ expr, model: w.structure.id }] : [];
-            const base = depth === 0 ? w.terms : [];
             clockTerms = term(op.end);
             piece.ops.push({
               op: "integrate",
               tEnd: op.tEnd,
               grid: sensitivityGrid(op, w.clock),
               moving: {
-                start: [...base, ...term(op.start)],
-                end: [...base, ...clockTerms],
+                start: term(op.start),
+                end: clockTerms,
+                offset: depth === 0 ? w.terms : [],
                 seeded: depth === 0,
               },
             });

@@ -101,10 +101,10 @@ static int check_op(const OtModel *M, const OtTree *T, const OtOptions *opt, int
       return OT_UNSUPPORTED;
   }
   if (tau != -1) {
-    /* a moving step boundary: forward shifts (ot_run) or their transpose (ot_backward) */
+    /* moving boundaries or output offset: forward (ot_run) or transposed (ot_backward) */
     if (code != OT_INTEGRATE) return OT_UNSUPPORTED;
-    if (tau < 0 || tau + 2 * opt->n_wrt > T->n_dargs) return OT_BAD_TREE;
-    for (int k = 0; k < 2 * opt->n_wrt; k++)
+    if (tau < 0 || tau > T->n_dargs || opt->n_wrt > (T->n_dargs - tau) / 3) return OT_BAD_TREE;
+    for (int k = 0; k < 3 * opt->n_wrt; k++)
       if (!isfinite(T->dargs[tau + k])) return OT_BAD_TREE;
   }
   const int need_grad = opt->n_wrt > 0 || taped;
@@ -1011,8 +1011,31 @@ done:
   return rc;
 }
 
-/* Integrates s to t_end, recording the grid into E->rows if record. */
-static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, int record) {
+static int any_nonzero(const double *v, int n) {
+  for (int i = 0; i < n; i++)
+    if (v[i] != 0.0) return 1;
+  return 0;
+}
+
+/* S += sign f(x, t) dτ, per direction r (S in wrt space: after unpack, the chain applied).
+ * f: n_y scratch. */
+static void shift_rows(const OtModel *M, int w, double t, double *x, double *p, double *S,
+                       const double *dtau, double sign, double *f) {
+  const int n = M->n_y;
+  if (!any_nonzero(dtau, w)) return;
+  M->rhs(n, t, x, f, p);
+  for (int r = 0; r < w; r++) {
+    const double c = sign * dtau[r];
+    if (c == 0.0) continue;
+    for (int i = 0; i < n; i++) S[(size_t)r * n + i] += c * f[i];
+  }
+}
+
+/* Integrates s to t_end, recording the grid into E->rows if record. d_off: NULL, or dO/dθ of
+ * the run's start on the output clock; a recorded row at a fixed output time gets
+ * S - f(x_row, t_row) dO, the carried S doesn't. */
+static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, int record,
+                        const double *d_off) {
   const OtTree *T = E->T;
   const double *d = T->dargs + T->op_darg[o];
   const double t_end = d[0];
@@ -1040,7 +1063,11 @@ static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, in
       E->abort_rc = rc;
       return OT_ABORTED;
     }
-    for (int k = 0; k < n_grid; k++) rows_push(&E->rows, grid[k], s->x, s->S, snap, k);
+    const size_t nS = (size_t)M->n_y * w;
+    double *Sr = E->z2; /* the same row every time: the carried state at the clock */
+    if (w > 0) memcpy(Sr, s->S, nS * sizeof(double));
+    if (d_off) shift_rows(M, w, s->clock, s->x, s->p, Sr, d_off, -1.0, E->vals);
+    for (int k = 0; k < n_grid; k++) rows_push(&E->rows, grid[k], s->x, Sr, snap, k);
     return 0;
   }
   if (traj) {
@@ -1082,6 +1109,7 @@ static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, in
         zr = out_y + (size_t)k * L.n;
       }
       unpack(M, &L, w, E->chain, zr, xr, Sr);
+      if (d_off) shift_rows(M, w, grid[k], xr, s->p, Sr, d_off, -1.0, E->vals);
       rows_push(&E->rows, grid[k], xr, Sr, snap, k);
     }
   }
@@ -1091,32 +1119,19 @@ static int integrate_op(Exec *E, const OtModel *M, State *s, int node, int o, in
   return 0;
 }
 
-/* S -= f(x) dτ (sign -1) or S += f(x) dτ (sign +1) at the clock: S is in wrt space after
- * unpack (the chain applied), so the update is per direction r. */
-static void shift_by_rhs(Exec *E, const OtModel *M, State *s, const double *dtau, double sign) {
-  const int n = s->n_y, w = s->n_wrt;
-  double *f = E->z;
-  M->rhs(n, s->clock, s->x, f, s->p);
-  for (int r = 0; r < w; r++) {
-    const double c = sign * dtau[r];
-    if (c == 0.0) continue;
-    for (int i = 0; i < n; i++) s->S[(size_t)r * n + i] += c * f[i];
-  }
-}
-
-/* integrate_op with a moving step boundary's shifts (op_tau): S -= f(x_start) dτ_start
- * before, so the op's grid rows carry it, and S += f(x_end) dτ_end after the rows, so a row
- * exactly on the end is the left limit (MxlPy ForwardCarrier.integrate). Every path of
+/* integrate_op with op_tau's block (op_tree.h), all on the run's clock: S -= f dτ_start
+ * before, S += f dτ_end after the rows, so a row exactly on the end is the left limit (MxlPy
+ * ForwardCarrier.integrate). dO is applied to the recorded rows only. Every path of
  * integrate_op (the zero-length step too) goes through here. */
 static int integrate_shifted(Exec *E, const OtModel *M, State *s, int node, int o, int record) {
   const OtTree *T = E->T;
-  const int tau = T->op_tau ? T->op_tau[o] : -1;
-  if (tau < 0 || s->n_wrt == 0) return integrate_op(E, M, s, node, o, record);
-  const double *dtau = T->dargs + tau;
-  shift_by_rhs(E, M, s, dtau, -1.0);
-  const int rc = integrate_op(E, M, s, node, o, record);
+  const int tau = T->op_tau ? T->op_tau[o] : -1, w = s->n_wrt;
+  if (tau < 0 || w == 0) return integrate_op(E, M, s, node, o, record, NULL);
+  const double *d = T->dargs + tau; /* dτ_start, dτ_end, dO */
+  shift_rows(M, w, s->clock, s->x, s->p, s->S, d, -1.0, E->vals);
+  const int rc = integrate_op(E, M, s, node, o, record, d + 2 * (size_t)w);
   if (rc != 0) return rc;
-  shift_by_rhs(E, M, s, dtau + s->n_wrt, 1.0);
+  shift_rows(M, w, s->clock, s->x, s->p, s->S, d + w, 1.0, E->vals);
   return 0;
 }
 
@@ -1858,6 +1873,13 @@ static int set_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
   return 0;
 }
 
+/* grad -= at_rows dO, per θ that moves the offset (at_rows may be infinite, e.g. ∂h/∂t of
+ * sqrt(t) at a run's start: that is no contribution to the others). */
+static void sub_moved(double *grad, double at_rows, const double *d_off, int w) {
+  for (int r = 0; r < w; r++)
+    if (d_off[r] != 0.0) grad[r] -= at_rows * d_off[r];
+}
+
 static int integrate_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
   OtTape *tp = B->tp;
   OpRec *R = &tp->rec[o];
@@ -1900,6 +1922,18 @@ static int integrate_vjp(Back *B, const OtModel *M, int o, double *lx, double *l
     M->rhs(n, R->clock, R->x_in, B->f2, R->p);
     const double at_end = dot(lx, B->f, n), at_start = dot(lam0, B->f2, n);
     for (int r = 0; r < w; r++) B->grad[r] += at_end * dtau[w + r] - at_start * dtau[r];
+    /* the output offset: each row S - f(x_row, t_row) dO, transposed on the rows' own
+     * cotangents (no λ of later ops) */
+    const double *d_off = dtau + 2 * (size_t)w;
+    const int moves = any_nonzero(d_off, w);
+    double at_rows = 0.0;
+    for (int k = 0; moves && B->cot[o] && k < m - 1; k++) {
+      const double *ck = B->cot[o] + (size_t)k * n;
+      if (!any_nonzero(ck, n)) continue;
+      M->rhs(n, R->pts[k], R->pred + (size_t)k * n, B->f, R->p);
+      at_rows += dot(ck, B->f, n);
+    }
+    sub_moved(B->grad, at_rows, d_off, w);
   }
   add_to(lp, grad, np);
   add_to(lp, B->cotp[o], np);
@@ -1974,7 +2008,8 @@ static void switch_vjp(Back *B, int o, const double *tx, const double *tpar, dou
 }
 
 /* Every row's cotangent onto its op: states into cot (an INTEGRATE's at its point), a
- * derived value's through derived_grad into cot and cotp. */
+ * derived value's through derived_grad into cot and cotp, and -dO ∂h/∂t (derived_dt) into
+ * dθ where the op's output offset moves. */
 static int scatter_rows(Back *B, const double *row_cot) {
   OtTape *tp = B->tp;
   size_t off = 0;
@@ -1989,9 +2024,7 @@ static int scatter_rows(Back *B, const double *row_cot) {
       return OT_NO_MEMORY;
     double *dst = B->cot[o] + (size_t)(code == OT_INTEGRATE ? tp->row_pt[r] : 0) * n;
     add_to(dst, c, n);
-    int any = 0;
-    for (int d = 0; d < nd; d++) any |= c[n + d] != 0.0;
-    if (!any) continue;
+    if (!any_nonzero(c + n, nd)) continue;
     /* derived cotangents: not of an EMIT_STATE (MxlPy: weight variables only there) */
     if (code == OT_EMIT_STATE || !M->derived_grad) return OT_UNSUPPORTED;
     if (!B->cotp[o] && !(B->cotp[o] = (double *)calloc(nz(np), sizeof(double))))
@@ -2004,6 +2037,16 @@ static int scatter_rows(Back *B, const double *row_cot) {
       const double *gd = B->G + (size_t)d * (n + np);
       for (int i = 0; i < n; i++) dst[i] += cd * gd[i];
       for (int q = 0; q < np; q++) B->cotp[o][q] += cd * gd[n + q];
+    }
+    const int tau = tp->T.op_tau ? tp->T.op_tau[o] : -1, w = tp->opt.n_wrt;
+    const double *d_off = tau >= 0 ? tp->T.dargs + tau + 2 * (size_t)w : NULL;
+    if (d_off && M->derived_dt && any_nonzero(d_off, w)) {
+      M->derived_dt(n, tp->row_t[r], tp->row_x + tp->row_x_off[r], B->G,
+                    tp->row_p + tp->row_p_off[r]);
+      double s = 0.0;
+      for (int d = 0; d < nd; d++)
+        if (c[n + d] != 0.0) s += c[n + d] * B->G[d];
+      sub_moved(B->grad, s, d_off, w);
     }
   }
   return 0;

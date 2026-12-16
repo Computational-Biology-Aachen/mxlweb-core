@@ -29,7 +29,7 @@ RADAU_FNS+='"_jacobian_init_tree","_jacobian_tree_host","_jacobian_set_priors","
 # The op-tree executor (op_tree.h): model handles, the flat run, its results
 RADAU_FNS+='"_ot_model_add","_ot_model_remove","_ot_model_clear","_ot_run_tree","_ot_result_rows","_ot_result_x_len","_ot_result_p_len","_ot_result_get_rows","_ot_result_get_status","_ot_result_get_checkpoint","_ot_result_free",'
 # Its adjoints (op_tree.h "Adjoints"): the taped forward, the backward, the model's VJP
-RADAU_FNS+='"_ot_run_tree_taped","_ot_backward_flat","_ot_tape_failed_node_flat","_ot_tape_bytes_flat","_ot_tape_cot_len_flat","_ot_tape_free_flat","_ot_model_set_vjp"'
+RADAU_FNS+='"_ot_run_tree_taped","_ot_backward_flat","_ot_tape_failed_node_flat","_ot_tape_bytes_flat","_ot_tape_cot_len_flat","_ot_tape_free_flat","_ot_model_set_vjp","_ot_model_set_derived_dt"'
 # Both modules link the same C; cvode.wasm adds SUNDIALS instead of the no_cvodes.c stubs.
 RADAU_SRC=($S/radau5.c $S/dc_decsol.c $S/decsol.c $S/dop853.c $S/dopri5.c $S/lsoda.c $S/mxs_lapack.c
   $S/radau5_wrapper.c $S/solver_common.c $S/libf2c_stubs.c $S/fit_experiments.c $S/fit_wrapper.c
