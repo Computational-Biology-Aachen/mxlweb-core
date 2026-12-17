@@ -298,7 +298,7 @@ export async function initTreeFit(
   opts: { targetResidualNorm?: number; progressInterval?: number } = {},
 ): Promise<
   | { ok: true; session: TreeFitSession }
-  | { ok: false; rc: number; message: string }
+  | { ok: false; rc: number; message: string; failedNode?: number }
 > {
   if (wire.method !== "lm-forward") {
     throw new Error(`Unknown tree fit method "${String(wire.method)}"`);
@@ -415,6 +415,7 @@ export async function initTreeFit(
       ok: false,
       rc,
       message: treeFitInitError(rc, wire, failed, host?.lastError),
+      ...(rc === -9 ? { failedNode: failed } : {}),
     };
   }
   return { ok: true, session: { handles, ...(hosts ? { hosts } : {}) } };

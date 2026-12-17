@@ -57,8 +57,9 @@ export const MAX_CHUNK_BUDGET_DOUBLINGS = 5;
 
 export type CurriculumRunHandlers = {
   /** FIT_INIT itself failed (a config problem, e.g. no fit targets) — not
-   * retried, since perturbing params can't fix it. Ends the run. */
-  onInitError: (message: string) => void;
+   * retried, since perturbing params can't fix it. `failedNode`:
+   * `FitInitResult.failedNode`. Ends the run. */
+  onInitError: (message: string, failedNode?: number) => void;
   /** Every non-intermediate *and* intermediate progress report, tagged with
    * which stage produced it — update live nfev/residual/trajectory/chart
    * state from this regardless of stage. */
@@ -108,6 +109,17 @@ export type FitSource = {
   ) => Parameters<FitSession["init"]>[0];
 };
 
+/** A flat fit as a {@link FitSource}. */
+export function flatFitSource(config: FitConfig): FitSource {
+  return {
+    // A steady-state fit has no time axis: every stage covers all the data.
+    tStart: config.sortedT[0] ?? 0,
+    tEnd: config.sortedT[config.sortedT.length - 1] ?? Infinity,
+    init: (pars, settings, cutoffT) =>
+      truncatedFitInitPayload(config, pars, settings, cutoffT),
+  };
+}
+
 export function runCurriculumFit(
   config: FitConfig,
   initialPars: number[],
@@ -116,13 +128,7 @@ export function runCurriculumFit(
   handlers: CurriculumRunHandlers,
 ): CurriculumRunHandle {
   return runFitSource(
-    {
-      // A steady-state fit has no time axis: every stage covers all the data.
-      tStart: config.sortedT[0] ?? 0,
-      tEnd: config.sortedT[config.sortedT.length - 1] ?? Infinity,
-      init: (pars, settings, cutoffT) =>
-        truncatedFitInitPayload(config, pars, settings, cutoffT),
-    },
+    flatFitSource(config),
     initialPars,
     stages,
     getSettings,
@@ -212,7 +218,10 @@ export function runFitSource(
     if (cancelled) return;
     const settings = getSettings();
     if (!result.ok) {
-      handlers.onInitError(result.error ?? "Failed to start the fit.");
+      handlers.onInitError(
+        result.error ?? "Failed to start the fit.",
+        result.failedNode,
+      );
       session.cancel();
       return;
     }

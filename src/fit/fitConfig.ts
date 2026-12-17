@@ -388,7 +388,8 @@ export function buildFitConfig(params: {
   };
 }
 
-function validateProtocol(
+/** Why `protocol` can't run under data at `sortedT`, or undefined. */
+export function validateProtocol(
   protocol: ProtocolStep[] | undefined,
   sortedT: number[],
   parNames: string[],

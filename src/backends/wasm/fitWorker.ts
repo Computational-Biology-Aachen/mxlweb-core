@@ -611,6 +611,9 @@ async function handleTreeFitInit(
       requestId: req.requestId,
       ok: false,
       error: started.message,
+      ...(started.failedNode === undefined
+        ? {}
+        : { failedNode: started.failedNode }),
     });
     return;
   }

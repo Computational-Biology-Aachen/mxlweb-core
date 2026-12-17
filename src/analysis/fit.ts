@@ -115,7 +115,15 @@ export type TreeFitSolver =
  */
 export type TreeFitBuild =
   | { ok: true; wire: TreeFitWire; layout: TreeFitLayout }
-  | { ok: false; rejected: Array<{ condition: string; reason: string }> };
+  | { ok: false; rejected: RejectedCondition[] };
+
+export interface RejectedCondition {
+  /** Its name. */
+  condition: string;
+  /** Its index in `buildTreeFit`'s conditions. */
+  index: number;
+  reason: string;
+}
 
 /** Where each condition's values are in a fit's predictions ({@link treeFitPredictions}). */
 export interface TreeFitLayout {
@@ -124,6 +132,8 @@ export interface TreeFitLayout {
   conditions: Array<{
     /** Its first recorded row in the tree; absent for a moving condition, whose rows the C fit has no predictions for. */
     offset?: number;
+    /** Its recorded node of the tree; absent as `offset`. */
+    node?: number;
     /** The data row of each of its recorded rows. */
     rows: number[];
     /** Per data column, its target. */
@@ -284,7 +294,7 @@ export function buildTreeFit(
   }
   const ssTol = options.ssTol ?? DEFAULT_SS_TOL;
   const ssTMax = options.ssTMax ?? DEFAULT_SS_T_MAX;
-  const rejected: Array<{ condition: string; reason: string }> = [];
+  const rejected: RejectedCondition[] = [];
 
   // structures, deduplicated by content: the compiled RHS and the defaults
   // (as MxlPy's handles), so conditions on equal models share them and their
@@ -330,19 +340,20 @@ export function buildTreeFit(
     models: Set<number>;
   }> = [];
   const prefixes = new Map<string, number>();
-  // per prefix node, the conditions running it (its name in a -9 message)
+  // per prefix node, the conditions running it (its name in messages)
   const users = new Map<number, string[]>();
   // θ feeds the parameter of its name (wrtFeeds)
   const fitted = new Set(theta);
   const solverFor = () => ({ ...solver });
   // moving conditions: host experiments, after the tree's
   const hosts: TreeFitHost[] = [];
+  const hostConditions: number[] = [];
 
   conditions.forEach((c, ci) => {
     const name = c.name ?? c.scenario;
     const why = reason(c, theta);
     if (why) {
-      rejected.push({ condition: name, reason: why });
+      rejected.push({ condition: name, index: ci, reason: why });
       return;
     }
     try {
@@ -356,6 +367,7 @@ export function buildTreeFit(
         // needs a model handle, also for a fit of moving conditions alone
         structureFor(c)([]);
         const file = c.model.buildDataFile();
+        hostConditions.push(ci);
         hosts.push({
           name,
           model: c.model.buildMxlJson(name),
@@ -516,6 +528,7 @@ export function buildTreeFit(
     } catch (e) {
       rejected.push({
         condition: name,
+        index: ci,
         reason: e instanceof Error ? e.message : String(e),
       });
     }
@@ -533,12 +546,13 @@ export function buildTreeFit(
       return c.model.resolveParameters()[names.indexOf(k)];
     });
   // each host's lowering at θ0, before its forward runs
-  for (const h of hosts) {
+  for (const [i, h] of hosts.entries()) {
     try {
       new HostCondition(h, theta).evaluate(theta0).next();
     } catch (e) {
       rejected.push({
         condition: h.name,
+        index: hostConditions[i],
         reason: e instanceof Error ? e.message : String(e),
       });
     }
@@ -600,6 +614,7 @@ export function buildTreeFit(
       targetOf.push({ t, node: o.node, column: o.rows.map((i) => values[i]) });
     }
     layout.conditions[o.condition].offset = off[o.node];
+    layout.conditions[o.condition].node = o.node;
     layout.conditions[o.condition].rows = o.rows;
   }
   const derivedNames = derivedOf.map((s) => [...s].sort());

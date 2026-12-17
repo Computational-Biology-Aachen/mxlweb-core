@@ -325,6 +325,10 @@ export interface FitInitResult {
   requestId: string;
   ok: boolean;
   error?: string;
+  /** Tree fits whose model fails at the start: the first observed node that
+   * fails (a moving condition: after the nodes). A failing unrecorded prefix
+   * isn't reported itself, only the first node run from it. */
+  failedNode?: number;
   /** Residual norm at the initial guess, before any fit_chunk call — present
    * iff ok=true. Lets a progress/convergence plot anchor at nfev=0 instead
    * of starting from whatever the first chunk happens to reach. */

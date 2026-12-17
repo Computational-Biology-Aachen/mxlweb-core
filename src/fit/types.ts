@@ -1,4 +1,5 @@
 import type { ParsedCsv } from "./csvParse";
+import type { FitDataset } from "./datasets";
 import type { ProtocolPreset } from "./FitProtocolEditor.svelte";
 import type { FitDistribution } from "./random";
 
@@ -47,7 +48,10 @@ export type FitConditionMapping = {
  * showcase page ship a ready-to-run fit. Columns are auto-mapped by name,
  * like an upload. */
 export type FitPreset = {
-  csv: ParsedCsv;
+  /** One data file to fit. */
+  csv?: ParsedCsv;
+  /** Several datasets to fit together; the popover starts in that mode. */
+  datasets?: FitDataset[];
   /** Defaults to "timeCourse". */
   dataKind?: FitDataKind;
   /** Parameter ids ticked for fitting. */

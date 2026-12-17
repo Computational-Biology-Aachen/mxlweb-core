@@ -11,6 +11,7 @@
 -->
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { Button } from "@computational-biology-aachen/design";
   import {
     expandProtocol,
@@ -31,6 +32,7 @@
     parameterNames,
     presets = [],
     protocol = $bindable(),
+    given,
     disabled = false,
   }: {
     parameterNames: string[];
@@ -38,6 +40,9 @@
      * before the generic {@link PREDEFINED_PROTOCOLS}. */
     presets?: ProtocolPreset[];
     protocol?: ProtocolStep[];
+    /** A protocol to start with, kept until another source is chosen; only
+     * its value at creation counts. Without one, the first preset is it. */
+    given?: ProtocolStep[];
     disabled?: boolean;
   } = $props();
 
@@ -48,7 +53,9 @@
 
   const LIGHT_KEY_PATTERN = /^(ppfd|pfd|pfd_?in|light|i)$/i;
 
-  let source = $state<"pam" | "csv">("pam");
+  const uid = $props.id();
+  const start = untrack(() => given);
+  let source = $state<"given" | "pam" | "csv">(start ? "given" : "pam");
 
   // ---- PAM step groups ----------------------------------------------------
 
@@ -173,23 +180,38 @@
 
   function emit() {
     protocol =
-      source === "pam"
-        ? ppfdKey !== "" && pamSegmentCount > 0
-          ? expandProtocol($state.snapshot(groups) as PamGroup[], ppfdKey)
-          : undefined
-        : csvProtocol();
+      source === "given"
+        ? start
+        : source === "pam"
+          ? ppfdKey !== "" && pamSegmentCount > 0
+            ? expandProtocol($state.snapshot(groups) as PamGroup[], ppfdKey)
+            : undefined
+          : csvProtocol();
   }
 
   // The initial PAM preset is a complete protocol from the start.
-  emit();
+  if (!start) emit();
 </script>
 
 <div class="protocol-editor">
   <div class="source-row">
+    {#if start}
+      <label>
+        <input
+          type="radio"
+          name="{uid}-source"
+          value="given"
+          disabled={disabled}
+          bind:group={source}
+          onchange={emit}
+        />
+        As given
+      </label>
+    {/if}
     <label>
       <input
         type="radio"
-        name="protocol-source"
+        name="{uid}-source"
         value="pam"
         disabled={disabled}
         bind:group={source}
@@ -200,7 +222,7 @@
     <label>
       <input
         type="radio"
-        name="protocol-source"
+        name="{uid}-source"
         value="csv"
         disabled={disabled}
         bind:group={source}
@@ -210,7 +232,13 @@
     </label>
   </div>
 
-  {#if source === "pam"}
+  {#if source === "given"}
+    <p class="info">
+      {start?.length} segments, total duration {start?.at(-1)?.t_end.toPrecision(
+        4,
+      )}
+    </p>
+  {:else if source === "pam"}
     <div class="pam-header">
       <label>
         Preset

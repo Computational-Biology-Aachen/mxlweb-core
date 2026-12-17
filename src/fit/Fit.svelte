@@ -13,7 +13,9 @@
  Three kinds of data (ADR 0009, mxlweb-core docs/adrs): a plain time course,
  a time course under a piecewise-constant parameter protocol (e.g. a PAM/NPQ
  light protocol — FitProtocolEditor.svelte), and multi-condition steady
- states (one CSV row per condition; some columns set parameters).
+ states (one CSV row per condition; some columns set parameters). Several
+ datasets of these kinds can also be fitted together, each under its own
+ conditions (ADR 0009 §2.7, datasets.ts, FitDatasetsEditor.svelte).
 
  Shared by mxl-web and green-sloth; every ADR referenced here (0004/0005/0006)
  lives in mxl-web's docs/adrs.
@@ -36,9 +38,6 @@
     autoMapColumns,
     candidateTargets,
     conditionParameters,
-    mapCondition,
-    mapTarget,
-    unmapColumn,
     type ColumnMapping,
   } from "./columnMapping";
   import { parseCsvFile, type ParsedCsv } from "./csvParse";
@@ -48,10 +47,26 @@
     type CurriculumStage,
   } from "./curriculum";
   import {
+    flatFitSource,
     runCurriculumFit,
+    runFitSource,
     type CurriculumRunHandle,
+    type FitSource,
   } from "./curriculumRunner";
   import CurriculumStagesEditor from "./CurriculumStagesEditor.svelte";
+  import {
+    buildDatasetFit,
+    datasetCurve,
+    datasetFitSource,
+    datasetPredictions,
+    startFailures,
+    type DatasetCurve,
+    type DatasetFit,
+    type FitDataset,
+  } from "./datasets";
+  import FitDatasetsChart from "./FitDatasetsChart.svelte";
+  import FitDatasetsEditor from "./FitDatasetsEditor.svelte";
+  import FitMappingTable from "./FitMappingTable.svelte";
   import {
     buildFitConfig,
     predictionsByTarget,
@@ -63,6 +78,11 @@
   import FitProtocolEditor, {
     type ProtocolPreset,
   } from "./FitProtocolEditor.svelte";
+  import {
+    createAnalysisPool,
+    treeFitUnsupported,
+    type AnalysisPool,
+  } from "../analysis/index";
   import type { ProtocolStep } from "../pam";
   import type {
     FitConditionMapping,
@@ -86,7 +106,7 @@
     type SimulationResult,
     type WorkerPool,
   } from "../workers";
-  import { arrayColumn } from "./utils";
+  import { arrayColumn, paletteColor } from "./utils";
 
   let {
     model,
@@ -121,7 +141,11 @@
   // never persisted (not in .mxl.json, no localStorage/URL) and this popover
   // is a dashboard-wide singleton, not one of several DynBoxRow boxes, so
   // there's no parent object to thread these through any more.
-  let mode = $state<"single" | "ensemble">("single");
+  let chosenMode = $state<"single" | "ensemble">("single");
+  // Several datasets fitted together: a single fit, on the op-tree path. The
+  // one-file state below stays as it is meanwhile.
+  let joint = $state(false);
+  let mode = $derived(joint ? "single" : chosenMode);
   // Purely cosmetic: how many evaluations/steps pass between chart/preview
   // refreshes. Deliberately *not* the same thing as chunkMaxfev (below,
   // computed) — that's the optimizer's own per-chunk budget, a correctness
@@ -150,25 +174,6 @@
   let yMaxAuto = $state(true);
   let yMax = $derived(yMaxAuto ? undefined : yMaxValue);
 
-  // Chart.js palette for ensemble mode's multi-series charts (ADR 0006
-  // §2.6) — a target's shaded band and a member's convergence line each
-  // need an explicit, stable-per-index color, since default auto-cycling
-  // would desync once several datasets share one target/member.
-  const CHART_PALETTE = [
-    "#4e79a7",
-    "#f28e2b",
-    "#e15759",
-    "#76b7b2",
-    "#59a14f",
-    "#edc948",
-    "#b07aa1",
-    "#ff9da7",
-    "#9c755f",
-    "#bab0ac",
-  ];
-  function paletteColor(i: number): string {
-    return CHART_PALETTE[i % CHART_PALETTE.length];
-  }
   function withAlpha(hex: string, alpha: number): string {
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
@@ -207,33 +212,55 @@
     if (csv) setMapping(autoMapColumns(csv, model, isSteadyState, timeColumn));
   }
 
+  // ---- Several datasets ---------------------------------------------------
+
+  let datasets = $state.raw<FitDataset[]>([]);
+  /** What is wrong with a dataset, by its id. */
+  let datasetErrors = $state.raw<Record<string, string>>({});
+  /** The joint fit being shown, and the model's values and curves in it. */
+  let jointFit = $state.raw<DatasetFit | null>(null);
+  let jointPredictions = $state.raw<Array<Record<string, number[]>>>([]);
+  let jointCurves = $state<
+    Record<string, { curve: DatasetCurve } | { err: SimulationError }>
+  >({});
+  let jointUnsupported = $derived(treeFitUnsupported(model));
+
+  function setDatasets(next: FitDataset[]) {
+    // an edited dataset's problem may be solved: it shows again on the next run
+    datasetErrors = Object.fromEntries(
+      Object.entries(datasetErrors).filter(([id]) =>
+        next.some((d) => d.id === id && datasets.includes(d)),
+      ),
+    );
+    datasets = next;
+  }
+
+  /** `d`'s index in the shown fit, unless its data changed since. */
+  function shownIndex(d: FitDataset): number {
+    return (
+      jointFit?.datasets.findIndex(
+        (f) =>
+          f.id === d.id &&
+          f.csv === d.csv &&
+          f.kind === d.kind &&
+          f.timeColumn === d.timeColumn &&
+          f.targets === d.targets &&
+          f.conditionColumns === d.conditionColumns,
+      ) ?? -1
+    );
+  }
+
+  function selectData(kind: FitDataKind | "datasets") {
+    errorMsg = null;
+    joint = kind === "datasets";
+    if (kind !== "datasets" && kind !== dataKind) setDataKind(kind);
+  }
+
   function setDataKind(kind: FitDataKind) {
     dataKind = kind;
     trajectory = { time: [], values: [] };
     predictions = null;
     autoMap();
-  }
-
-  function setTargetColumn(column: string, key: string) {
-    const match = candidateKeys.find((c) => c.key === key);
-    if (match)
-      setMapping(
-        mapTarget({ timeColumn, targets, conditionColumns }, column, match),
-      );
-  }
-
-  function setConditionColumn(column: string, parameter: string) {
-    setMapping(
-      mapCondition(
-        { timeColumn, targets, conditionColumns },
-        column,
-        parameter,
-      ),
-    );
-  }
-
-  function unmap(column: string) {
-    setMapping(unmapColumn({ timeColumn, targets, conditionColumns }, column));
   }
 
   // Overrides win over fitted values (FitExperiment's doc comment) — so a
@@ -469,8 +496,12 @@
   untrack(() => {
     if (!preset) return;
     dataKind = preset.dataKind ?? "timeCourse";
-    csv = preset.csv;
+    csv = preset.csv ?? null;
     autoMap();
+    if (preset.datasets) {
+      datasets = preset.datasets;
+      joint = true;
+    }
     for (const id of preset.fit ?? []) updateParamRow(id, { fit: true });
   });
 
@@ -614,10 +645,13 @@
   // maxFunctionEvaluations itself, so this doesn't need to stay in sync
   // with it.
   let stages = $state<CurriculumStage[]>(defaultCurriculum(1000));
-  // A steady-state fit has no time axis for a curriculum to grow along —
-  // always a single plain stage, whatever the (hidden) editor holds.
+  // A steady-state fit has no time axis for a curriculum to grow along, and
+  // several datasets have no common one — always a single plain stage,
+  // whatever the (hidden) editor holds.
   let runStages = $derived(
-    isSteadyState ? defaultCurriculum(maxFunctionEvaluations) : stages,
+    isSteadyState || joint
+      ? defaultCurriculum(maxFunctionEvaluations)
+      : stages,
   );
 
   // Consecutive mid-chunk solver failures tolerated — via perturb-and-retry
@@ -813,16 +847,26 @@
     });
   }
 
+  /** A single fit's run as the popover shows it, whichever data it has. */
+  type Run = {
+    source: FitSource;
+    pars: number[];
+    /** The id behind each entry of the run's parameter vector. */
+    parNames: string[];
+    /** The residual norm per data point ({@link residualPerPoint}). */
+    perPoint: (residualNorm: number, cutoffT: number) => number;
+    showPredictions: (values: number[]) => void;
+    /** A better estimate than the last one. */
+    onEstimate?: (pars: number[], cutoffT: number) => void;
+    onStartFailed?: (failedNode: number) => void;
+    onEnd?: () => void;
+  };
+  let endRun: (() => void) | undefined;
+
   export function runFit() {
-    const result = buildConfig();
-    if (!result.ok) {
-      errorMsg = result.error;
-      return;
-    }
-    const config = result.config;
-    shownConfig = config;
-    shownTargets = [...targets];
-    predictions = null;
+    stopCurves();
+    const run = joint ? jointRun() : flatRun();
+    if (!run) return;
 
     errorMsg = null;
     running = true;
@@ -834,19 +878,7 @@
     residualHistory = [];
     stageIndex = 0;
     stageCount = runStages.length;
-
-    // A per-row "initial guess" override (edited in the param table) starts
-    // the fit from a value other than the model's current live parameter —
-    // falls back to that live value where no override was set. NN weights
-    // have no such override — they start from their current (Glorot-
-    // initialized or previously-fitted) value, like any un-overridden row.
-    const pars = model
-      .resolveAllAddressableValues()
-      .map(
-        (v, i) =>
-          fitParameters.find((p) => p.id === config.parNames[i])
-            ?.initialGuess ?? v,
-      );
+    endRun = run.onEnd;
 
     // Cumulative step offset across the whole curriculum — see
     // residualHistory's own doc comment. Plain closure state, not
@@ -854,16 +886,21 @@
     let cumulativeOffset = 0;
     let lastStageNfev = 0;
 
-    session = runCurriculumFit(
-      config,
-      pars,
+    const stop = () => {
+      running = false;
+      session = null;
+      run.onEnd?.();
+    };
+
+    session = runFitSource(
+      run.source,
+      run.pars,
       runStages,
       // A getter, not a plain object: re-read live on every init/chunk
-      // decision inside runCurriculumFit, so editing "Stop once residual
-      // norm reaches"/"Maximum total function evaluations" etc. mid-run
-      // takes effect on the next chunk, same as before curriculum learning
-      // existed — a snapshot taken once here would freeze them for the
-      // whole run instead.
+      // decision inside the runner, so editing "Stop once residual norm
+      // reaches"/"Maximum total function evaluations" etc. mid-run takes
+      // effect on the next chunk — a snapshot taken once here would freeze
+      // them for the whole run instead.
       () => ({
         targetResidualNorm,
         maxFunctionEvaluations,
@@ -875,10 +912,10 @@
         perturbationScale: PERTURBATION_SCALE,
       }),
       {
-        onInitError: (message) => {
+        onInitError: (message, failedNode) => {
           errorMsg = message;
-          running = false;
-          session = null;
+          if (failedNode !== undefined) run.onStartFailed?.(failedNode);
+          stop();
         },
         onStageInit: ({
           initialResidualNorm,
@@ -898,9 +935,7 @@
           stageIndex = i;
           stageCount = n;
           nfev = 0;
-          if (initialPredictions) {
-            predictions = predictionsByTarget(config, initialPredictions);
-          }
+          if (initialPredictions) run.showPredictions(initialPredictions);
           // Anchor the convergence plot at this stage's own start with its
           // pre-chunk residual, rather than starting from wherever the
           // first chunk happens to land.
@@ -909,11 +944,7 @@
               ...residualHistory,
               {
                 nfev: cumulativeOffset,
-                residualNorm: residualPerPoint(
-                  initialResidualNorm,
-                  stageCutoffT,
-                  config,
-                ),
+                residualNorm: run.perPoint(initialResidualNorm, stageCutoffT),
               },
             ];
           }
@@ -930,44 +961,131 @@
           stageCount = n;
           lastStageNfev = progress.nfev;
           fittedValues = Object.fromEntries(
-            config.parNames.map((id, i) => [id, progress.params[i]]),
+            run.parNames.map((id, i) => [id, progress.params[i]]),
           );
-          const cumulativeNfev = cumulativeOffset + progress.nfev;
           residualHistory = [
             ...residualHistory,
             {
-              nfev: cumulativeNfev,
-              residualNorm: residualPerPoint(
-                progress.residualNorm,
-                stageCutoffT,
-                config,
-              ),
+              nfev: cumulativeOffset + progress.nfev,
+              residualNorm: run.perPoint(progress.residualNorm, stageCutoffT),
             },
           ];
-          if (progress.predictions) {
-            predictions = predictionsByTarget(config, progress.predictions);
-          }
-          previewTrajectory(progress.params, stageCutoffT, config);
+          if (progress.predictions) run.showPredictions(progress.predictions);
+          run.onEstimate?.(progress.params, stageCutoffT);
         },
         onRunError: (message) => {
           errorMsg = message;
-          running = false;
-          session = null;
+          stop();
         },
         onDone: ({ stalled }) => {
-          running = false;
           fitComplete = true;
           fitStalled = stalled;
-          session = null;
+          stop();
         },
       },
     );
   }
 
+  function flatRun(): Run | undefined {
+    const result = buildConfig();
+    if (!result.ok) {
+      errorMsg = result.error;
+      return undefined;
+    }
+    const config = result.config;
+    shownConfig = config;
+    shownTargets = [...targets];
+    predictions = null;
+    return {
+      source: flatFitSource(config),
+      // A per-row "initial guess" override (edited in the param table) starts
+      // the fit from a value other than the model's current live parameter —
+      // falls back to that live value where no override was set. NN weights
+      // have no such override — they start from their current (Glorot-
+      // initialized or previously-fitted) value, like any un-overridden row.
+      pars: model
+        .resolveAllAddressableValues()
+        .map(
+          (v, i) =>
+            fitParameters.find((p) => p.id === config.parNames[i])
+              ?.initialGuess ?? v,
+        ),
+      parNames: config.parNames,
+      perPoint: (norm, cutoffT) => residualPerPoint(norm, cutoffT, config),
+      showPredictions: (values) =>
+        (predictions = predictionsByTarget(config, values)),
+      onEstimate: (pars, cutoffT) => previewTrajectory(pars, cutoffT, config),
+    };
+  }
+
+  function jointRun(): Run | undefined {
+    const result = buildDatasetFit({
+      model,
+      datasets,
+      fitParameters: $state.snapshot(fitParameters),
+      ssTol,
+      ssTMax,
+    });
+    datasetErrors = result.ok ? {} : result.errors;
+    if (!result.ok) {
+      errorMsg = result.error ?? "Some datasets can't be fitted: see above.";
+      return undefined;
+    }
+    const fit = result.fit;
+    jointFit = fit;
+    jointPredictions = [];
+    jointCurves = {};
+    return {
+      source: datasetFitSource(fit),
+      pars: fit.theta0,
+      parNames: fit.theta,
+      perPoint: (norm) => norm / Math.sqrt(Math.max(fit.nObservations, 1)),
+      showPredictions: (values) =>
+        (jointPredictions = datasetPredictions(fit, values)),
+      onStartFailed: (node) => (datasetErrors = startFailures(fit, node)),
+      onEnd: () => {
+        const values = fittedValues;
+        if (values) void drawCurves(fit, fit.theta.map((id) => values[id]));
+      },
+    };
+  }
+
+  let curvePool: AnalysisPool | null = null;
+
+  function stopCurves() {
+    curvePool?.terminate();
+    curvePool = null;
+  }
+
+  /** The dense model curves at the fit's result, one dataset at a time. */
+  async function drawCurves(fit: DatasetFit, theta: number[]) {
+    stopCurves();
+    const pool = createAnalysisPool(createPool(1));
+    curvePool = pool;
+    for (const [i, d] of fit.datasets.entries()) {
+      let shown: (typeof jointCurves)[string] | undefined;
+      try {
+        const curve = await datasetCurve(fit, i, theta, pool.runTree);
+        if (curve) shown = { curve };
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        shown = { err: { message, hints: [] } };
+      }
+      // a new run or a closed popover ended the pool
+      if (curvePool !== pool) return;
+      if (shown) jointCurves[d.id] = shown;
+    }
+    stopCurves();
+  }
+
+  $effect(() => stopCurves);
+
   export function cancelFit() {
-    session?.cancel();
+    if (!session) return;
+    session.cancel();
     session = null;
     running = false;
+    endRun?.();
   }
 
   // Writes the current best-fit values into model.parameters/model.nnWeights
@@ -1751,7 +1869,11 @@
   <div class="mode-row">
     <label>
       Mode:
-      <select bind:value={mode}>
+      <select
+        bind:value={() => mode, (value) => (chosenMode = value)}
+        disabled={joint}
+        title={joint ? "Several datasets run as a single fit" : undefined}
+      >
         <option value="single">Single fit</option>
         <option value="ensemble">Ensemble fit</option>
       </select>
@@ -1759,14 +1881,23 @@
     <label>
       Data:
       <select
-        value={dataKind}
+        value={joint ? "datasets" : dataKind}
         disabled={running || ensembleRunning}
         onchange={(e) =>
-          setDataKind((e.target as HTMLSelectElement).value as FitDataKind)}
+          selectData(
+            (e.target as HTMLSelectElement).value as FitDataKind | "datasets",
+          )}
       >
         <option value="timeCourse">Time course</option>
         <option value="protocol">Protocol time course</option>
         <option value="steadyState">Steady states</option>
+        <option
+          value="datasets"
+          disabled={jointUnsupported !== undefined}
+          >Several datasets{jointUnsupported
+            ? ` (${jointUnsupported})`
+            : ""}</option
+        >
       </select>
     </label>
   </div>
@@ -1782,7 +1913,7 @@
           </tr>
         </thead>
         <tbody>
-          <tr>
+          <tr hidden={joint}>
             <td>Fit backend</td>
             <td>
               <select bind:value={backendChoice}>
@@ -1824,7 +1955,7 @@
               />
             </td>
           </tr>
-          {#if isSteadyState}
+          {#if isSteadyState || joint}
             <tr>
               <td
                 title="A condition counts as steady once ‖dy/dt‖ / max(‖y‖, 1) drops below this"
@@ -1906,7 +2037,7 @@
           {/if}
         </tbody>
       </table>
-      {#if !isSteadyState}
+      {#if !isSteadyState && !joint}
         <CurriculumStagesEditor
           bind:stages={stages}
           tEnd={curriculumTEnd}
@@ -1915,7 +2046,24 @@
         />
       {/if}
     </div>
-    <div class="config-col">
+    {#if joint}
+      <div class="config-col datasets-col">
+        <h3>Datasets</h3>
+        <FitDatasetsEditor
+          model={model}
+          datasets={datasets}
+          onchange={setDatasets}
+          errors={datasetErrors}
+          protocolPresets={protocolPresets}
+          disabled={running}
+        />
+      </div>
+    {/if}
+    <!-- hidden, not unmounted: the protocol editor holds its own state -->
+    <div
+      class="config-col"
+      hidden={joint}
+    >
       <h3>Data</h3>
       <input
         type="file"
@@ -1929,78 +2077,13 @@
       {/if}
 
       {#if csv}
-        <table class="mapping-table">
-          <thead>
-            <tr>
-              <th>Column</th>
-              <th>Maps to</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each csv.headers as header (header)}
-              {@const mapping = targets.find((t) => t.column === header)}
-              {@const condition = conditionColumns.find(
-                (c) => c.column === header,
-              )}
-              <tr>
-                <td>{header}</td>
-                <td>
-                  {#if isSteadyState}
-                    <select
-                      value={mapping
-                        ? `target:${mapping.key}`
-                        : condition
-                          ? `param:${condition.parameter}`
-                          : ""}
-                      onchange={(e) => {
-                        const value = (e.target as HTMLSelectElement).value;
-                        if (value === "") unmap(header);
-                        else if (value.startsWith("param:"))
-                          setConditionColumn(header, value.slice(6));
-                        else setTargetColumn(header, value.slice(7));
-                      }}
-                    >
-                      <option value="">(ignore)</option>
-                      <optgroup label="Condition (sets parameter)">
-                        {#each parameterNames as id (id)}
-                          <option value={`param:${id}`}>{id}</option>
-                        {/each}
-                      </optgroup>
-                      <optgroup label="Observed steady state">
-                        {#each candidateKeys as c (c.key)}
-                          <option value={`target:${c.key}`}
-                            >{c.key} ({c.kind})</option
-                          >
-                        {/each}
-                      </optgroup>
-                    </select>
-                  {:else if header === timeColumn}
-                    <span class="time-badge">time axis</span>
-                  {:else}
-                    <select
-                      value={mapping?.key ?? ""}
-                      onchange={(e) => {
-                        const value = (e.target as HTMLSelectElement).value;
-                        if (value === "") unmap(header);
-                        else setTargetColumn(header, value);
-                      }}
-                    >
-                      <option value="">(ignore)</option>
-                      {#each candidateKeys as c (c.key)}
-                        <option value={c.key}>{c.key} ({c.kind})</option>
-                      {/each}
-                    </select>
-                    <button
-                      type="button"
-                      class="time-link"
-                      onclick={() => (timeColumn = header)}>use as time</button
-                    >
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+        <FitMappingTable
+          model={model}
+          csv={csv}
+          mapping={{ timeColumn, targets, conditionColumns }}
+          steadyState={isSteadyState}
+          onchange={setMapping}
+        />
         <div class="file-row">
           <span class="file-info"
             >{csv.rowCount} rows, {csv.headers.length} columns</span
@@ -2258,7 +2341,11 @@
     {/if}
   {/if}
 
-  {#if overriddenFitParams.length > 0}
+  {#if joint}
+    {#each jointFit?.notes ?? [] as note (note)}
+      <p class="target-missed">{note}</p>
+    {/each}
+  {:else if overriddenFitParams.length > 0}
     <p class="target-missed">
       {overriddenFitParams.join(", ")}
       {overriddenFitParams.length === 1 ? "is" : "are"} also set by the {isSteadyState
@@ -2320,7 +2407,22 @@
     {/if}
 
     <div class="charts-row">
-      {#if trajectoryErr}
+      {#if joint}
+        <div class="chart-cell dataset-charts">
+          {#each datasets.filter((d) => d.csv) as d (d.id)}
+            {@const i = shownIndex(d)}
+            {@const end = i < 0 ? undefined : jointCurves[d.id]}
+            <FitDatasetsChart
+              dataset={d}
+              displayNames={model.getDisplayNames()}
+              predictions={i < 0 ? undefined : jointPredictions[i]}
+              curve={end && "curve" in end ? end.curve : undefined}
+              err={end && "err" in end ? end.err : undefined}
+              yMax={yMax}
+            />
+          {/each}
+        </div>
+      {:else if trajectoryErr}
         <SimErrDisplay err={trajectoryErr} />
       {:else}
         <div class="chart-cell">
@@ -2476,6 +2578,17 @@
   select {
     font-size: inherit;
     font-family: inherit;
+  }
+  .config-col[hidden] {
+    display: none;
+  }
+  .datasets-col {
+    flex: 2;
+  }
+  .dataset-charts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+    gap: 1rem;
   }
   .dist-editor {
     display: flex;
@@ -2650,10 +2763,6 @@
   .file-info {
     color: var(--color-text-muted);
     font-size: 0.875rem;
-  }
-  .time-badge {
-    color: var(--color-primary);
-    font-weight: 600;
   }
   .time-link {
     cursor: pointer;

@@ -6,7 +6,8 @@
 (`buildDerivedGradGraph`, `liftSubexpressions`);
 `src/index.ts` (`FitExperiment`, `FitInitRequest.experiments`,
 `FitProgress.predictions`); `src/backends/wasm/{fitExperiments,fitWorker}.ts`;
-`src/fit/{fitConfig.ts,Fit.svelte,FitProtocolEditor.svelte}`
+`src/fit/{fitConfig.ts,Fit.svelte,FitProtocolEditor.svelte}`;
+§2.7: `src/analysis/fit.ts`, `src/fit/{datasets.ts,FitDatasetsEditor.svelte,FitDatasetsChart.svelte}`
 
 ---
 
@@ -115,6 +116,34 @@ capacity (2000). Long protocols exceed that easily, so `record_point` now double
 the buffer instead; `init_output(0, dim)` disables recording for callers that
 only need the final state (the steady-state windows).
 
+### 2.7 Several datasets in one fit
+
+The popover's fourth kind, "Several datasets", fits time courses, protocol time
+courses and steady-state tables together for one set of parameters. Each dataset has
+its own parameter values, initial values, optional unrecorded pre-run and weight. It
+runs on the op-tree fit (`buildTreeFit`), not on the flat experiment layout, which has
+no pre-runs or per-experiment initial values; `buildDatasetFit` lowers the datasets.
+
+- **Conditions.** A time course or protocol is one scenario; a steady-state table is
+  one per row. The measured clock starts at 0, after the pre-run; earlier data is an
+  error.
+- **Initial values apply after the pre-run**, and what they don't name carries over.
+  A scenario's own `initial` applies before its `pre`, so a dataset with a pre-run is
+  a chain: a scenario that only hands on the pre-run's final state, and the run `from`
+  it. Equal pre-runs are one node of the tree, run once. The dataset's parameter values
+  hold during the pre-run too, unless it sets the same name.
+- **A value a dataset sets wins over a fitted one** there, with a note; it is an error
+  only if every phase of every dataset sets it, as the fit could then never change it.
+- **Scale.** One per model quantity, its largest measured magnitude over all datasets
+  (one σ per quantity). Rejected: one per dataset, which gives one quantity different
+  noise in each, and weighting by the number of points. A dataset's `weight` multiplies
+  its squared residuals instead.
+- **One backend, one stage.** Forward-sensitivity LM on radau5; no ensemble, no
+  curriculum (the datasets share no time axis).
+- **Display.** While it runs, the model values at the measured points (§2.5); when it
+  ends or is stopped, one dense curve per time course from the fit's own scenarios.
+- **Not for** models with NN blocks or initial assignments (`treeFitUnsupported`).
+
 ## 3. Consequences
 
 - Protocol and steady-state fits run entirely in WASM under every backend. Recovering
@@ -124,6 +153,6 @@ only need the final state (the steady-state windows).
 - Fitting NPQ _values_ directly is out of scope: NPQ is a whole-trace transform
   (`computeNpq` over the Fm′ peaks). Fit the fluorescence trace instead.
 - The C layer already supports several time-course experiments (e.g. replicate
-  protocols); the UI exposes one CSV, so only one per fit for now.
+  protocols); the UI's one-file kinds use one per fit, and §2.7 goes through the op tree.
 - Curriculum stages truncate time-course and protocol data by time as before; a
   steady-state fit always runs as a single stage.
