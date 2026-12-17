@@ -13,6 +13,7 @@ import { eigenvalues } from "./eigen.js";
 import { expandScans, MCA_DEFAULTS, radau5Tolerances } from "./helpers.js";
 import { executeTrees, type ScenarioOutcome } from "./host.js";
 import { evalColumn, OPS, type Frame } from "./ops.js";
+import { parameterValues, setParameterValue } from "./pieces.js";
 import { bindDurations, lower } from "./tree.js";
 import type {
   Mca,
@@ -89,7 +90,12 @@ function applyEdit(
     }
     model.removeReaction(edit.removeReaction);
   } else if ("addParameter" in edit) {
-    model.addParameter(edit.addParameter, { value: edit.value });
+    // an NN weight's name overrides the weight, as it would a parameter
+    if (model.nnWeights.has(edit.addParameter)) {
+      setParameterValue(model, edit.addParameter, edit.value);
+    } else {
+      model.addParameter(edit.addParameter, { value: edit.value });
+    }
   } else if ("clampVariable" in edit) {
     model.removeVariable(edit.clampVariable);
     model.addParameter(edit.clampVariable, { value: edit.to });
@@ -109,6 +115,7 @@ function applyEdit(
     model.updateData(edit.setData, { ...current, values });
   } else if ("parameterToAssignment" in edit) {
     model.removeParameter(edit.parameterToAssignment);
+    model.nnWeights.delete(edit.parameterToAssignment);
     model.addAssignment(edit.parameterToAssignment, {
       fn: toMathml(parse(edit.to)),
     });
@@ -130,20 +137,10 @@ function buildScenario<M extends ValidationModel>(
   data: Validation["data"],
 ) {
   const model = base.clone() as M;
-  const params = new Map(
-    [...base.parameters].map(([id, par]) => [id, par.value]),
-  );
-  const names = base.getNames();
-  const initial = base.resolveInitialValues();
-  const init = new Map(names.map((id, i) => [id, initial[i]]));
+  const { params, init } = baseValues(base);
 
   for (const [id, v] of Object.entries(scenario.parameters ?? {})) {
-    const par = model.parameters.get(id);
-    if (!par) throw new Error(`Unknown parameter "${id}"`);
-    model.updateParameter(id, {
-      ...par,
-      value: scenarioValue(v, params, init),
-    });
+    setParameterValue(model, id, scenarioValue(v, params, init));
   }
   scenario.edits?.forEach((edit) => applyEdit(model, edit, data));
   for (const [id, v] of Object.entries(scenario.initial ?? {})) {
@@ -165,7 +162,7 @@ function evaluateAssignments(model: SteadyStateModelBuilder): Frame {
   const names = model.derivedNames();
   const { allDerived, selectDerived } = model.buildJsDerived(names);
   const row = compile<(all: number[]) => number[]>(selectDerived)(
-    compile<Fn>(allDerived)(0, [], model.resolveParameters()),
+    compile<Fn>(allDerived)(0, [], model.resolveAllAddressableValues()),
   );
   const frame: Frame = { time: [0] };
   names.forEach((name, j) => {
@@ -183,7 +180,7 @@ function evaluator(model: KineticModelBuilder) {
   const select = compile<(all: number[]) => number[]>(selectDerived);
   return {
     variables: model.getNames(),
-    parNames: model.getParameterNames(),
+    parNames: model.getAllAddressableNames(),
     outputs,
     rhs: (y: number[], pars: number[]) => rhs(0, y, pars),
     derived: (y: number[], pars: number[]) => select(all(0, y, pars)),
@@ -272,7 +269,7 @@ async function elasticities(
   );
   const f = evaluator(model);
   const y = await pointState(name, mca, model, mca.at ?? "initial", ctx);
-  const pars = model.resolveParameters();
+  const pars = model.resolveAllAddressableValues();
   const index = (names: string[], id: string) => {
     const i = names.indexOf(id);
     if (i < 0) throw new Error(`${name}: unknown "${id}"`);
@@ -317,7 +314,7 @@ async function stability(
   );
   const f = evaluator(model);
   const y = await pointState(name, setup, model, "steadyState", ctx);
-  const pars = model.resolveParameters();
+  const pars = model.resolveAllAddressableValues();
   const columns = y.map((yj, j) => {
     const h = 1e-6 * Math.max(Math.abs(yj), 1e-9);
     const shifted = (by: number) => f.rhs(y.with(j, yj + by), pars);
@@ -335,7 +332,7 @@ function baseValues(base: ValidationModel) {
   const names = base.getNames();
   const initial = base.resolveInitialValues();
   return {
-    params: new Map([...base.parameters].map(([id, par]) => [id, par.value])),
+    params: parameterValues(base),
     init: new Map(names.map((id, i) => [id, initial[i]])),
   };
 }
@@ -408,9 +405,7 @@ export async function runValidation(
   options: RunOptions = {},
 ): Promise<ValidationResult> {
   const expanded = expandScans(spec);
-  const defaults = new Map(
-    [...base.parameters].map(([id, p]) => [id, p.value]),
-  );
+  const defaults = parameterValues(base);
   const bound = bindDurations(expanded.scenarios, (id) => defaults.get(id), {
     ...(expanded.simulate ? { simulate: expanded.simulate } : {}),
   });

@@ -65,7 +65,7 @@ function plainIds(exprs: Base[]): Base[] {
 export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
   const wrt = segment.wrt ?? [];
   return segment.models.map((model) => {
-    const pars = new Set(model.getParameterNames());
+    const pars = new Set(model.getAllAddressableNames());
     return wrt.map((k) => (pars.has(k) ? k : null));
   });
 }
@@ -140,7 +140,7 @@ export function lowerSegment(
     );
   }
   const varNames = segment.models.map((m) => m.getNames());
-  const parNames = segment.models.map((m) => m.getParameterNames());
+  const parNames = segment.models.map((m) => m.getAllAddressableNames());
 
   // each node's root, each root's node
   const rootOf: number[] = [];

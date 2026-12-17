@@ -34,6 +34,7 @@ import {
   fromChain,
   initialValuesAt,
   lowerPieces,
+  parameterValues,
   type Piece,
   rootStart,
   segmentOf,
@@ -101,9 +102,7 @@ function sensitivityPieces(
   opts: SensitivityOptions,
 ) {
   const base = opts.modelFor([]);
-  const defaults = new Map(
-    base.getParameterNames().map((k, i) => [k, base.resolveParameters()[i]]),
-  );
+  const defaults = parameterValues(base);
   const bind = opts.bind ?? new Map<string, number>();
   for (const [k, v] of bind) if (defaults.has(k)) defaults.set(k, v);
   // durations at the model's values: those reading θ move (`opTau`)

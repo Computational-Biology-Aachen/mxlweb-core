@@ -35,6 +35,7 @@ export interface Structure {
   id: number;
   model: ModelBuilderBase;
   varNames: string[];
+  /** The compiled parameter order: the parameters, then the NN blocks' weights. */
   parNames: string[];
   defaults: State;
   derivedNames: string[];
@@ -117,7 +118,7 @@ export function switchGather(
 /** A structure (`id`: its index among the caller's) of `model`. */
 export function makeStructure(model: ModelBuilderBase, id: number): Structure {
   const varNames = model.getNames();
-  const parNames = model.getParameterNames();
+  const parNames = model.getAllAddressableNames();
   const derivedNames = model.derivedNames();
   const { allDerived, selectDerived } = model.buildJsDerived(derivedNames);
   const all = compile<Fn>(allDerived);
@@ -129,7 +130,7 @@ export function makeStructure(model: ModelBuilderBase, id: number): Structure {
     parNames,
     defaults: {
       variables: zip(varNames, model.resolveInitialValues()),
-      parameters: zip(parNames, model.resolveParameters()),
+      parameters: zip(parNames, model.resolveAllAddressableValues()),
     },
     derivedNames,
     derived: (t, y, p) => select(all(t, y, p)),
@@ -393,6 +394,26 @@ export function lowerPieces(
   return { pieces, rootPieces };
 }
 
+/** Every value the compiled model reads as a parameter (NN weights too), by name. */
+export function parameterValues(model: ModelBuilderBase): Map<string, number> {
+  return zip(
+    model.getAllAddressableNames(),
+    model.resolveAllAddressableValues(),
+  );
+}
+
+/** Sets an existing parameter's or NN weight's value, in place. */
+export function setParameterValue(
+  model: ModelBuilderBase,
+  name: string,
+  value: number,
+): void {
+  const parameter = model.parameters.get(name);
+  if (parameter) model.updateParameter(name, { ...parameter, value });
+  else if (model.nnWeights.has(name)) model.nnWeights.set(name, value);
+  else throw new Error(`Unknown parameter "${name}"`);
+}
+
 /** The model's initial values with these parameter values. */
 export function initialValuesAt(
   s: Structure,
@@ -403,9 +424,7 @@ export function initialValuesAt(
   );
   if (changed.length === 0) return new Map(s.defaults.variables);
   const m = s.model.clone();
-  for (const [k, v] of changed) {
-    m.updateParameter(k, { ...m.parameters.get(k)!, value: v });
-  }
+  for (const [k, v] of changed) setParameterValue(m, k, v);
   return zip(s.varNames, m.resolveInitialValues());
 }
 

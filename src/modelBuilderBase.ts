@@ -1268,6 +1268,15 @@ export abstract class ModelBuilderBase {
             ],
         ),
     ];
+    // NN weights, only those read: `known` becomes each expression's arguments.
+    if (this.nnWeights.size > 0) {
+      const read = new Set<string>();
+      for (const [, expr] of pending) expr.getSymbols(read);
+      for (const [id, value] of this.nnWeights) {
+        const name = names.get(id)!;
+        if (read.has(name)) known.set(name, value);
+      }
+    }
     // With data, assignments may be arrays (mxl-schemas ADR 0015): those go
     // through the array-aware evaluator instead of generated JS.
     const arrays = new Map<string, Value>(

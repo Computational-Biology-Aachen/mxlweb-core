@@ -118,7 +118,7 @@ export interface SolverSettings {
 }
 
 export interface Segment {
-  /** The structures: in each, x is `model.getNames()`, p `model.getParameterNames()`. */
+  /** The structures: in each, x is `model.getNames()`, p `model.getAllAddressableNames()`. */
   models: ModelBuilderBase[];
   nodes: SegmentNode[];
   /** Each root's start, in root order. */
