@@ -17,6 +17,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   buildTreeFit,
+  treeFitPredictions,
+  treeFitUnsupported,
   type FitCondition,
   type Scenario,
   type TreeFitOptions,
@@ -157,11 +159,25 @@ const compile = (wat: string) => compileModelNode(wat, radau);
 const read = (ptr: number, n: number) =>
   Array.from(radau.HEAPF64.subarray(ptr / 8, ptr / 8 + n));
 
-function build(c: FitCondition[], theta0?: number[]): TreeFitWire {
+function built(c: FitCondition[], theta0?: number[]) {
   const b = buildTreeFit(c, { ...OPTIONS, ...(theta0 ? { theta0 } : {}) });
   if (!b.ok) throw new Error(JSON.stringify(b.rejected));
-  return b.wire;
+  return b;
 }
+
+const build = (c: FitCondition[], theta0?: number[]): TreeFitWire =>
+  built(c, theta0).wire;
+
+/** Each condition's model values at θ0, per column in its data's row order. */
+async function predicted(c: FitCondition[], theta0?: number[]) {
+  const { wire, layout } = built(c, theta0);
+  const { pred, norm } = await evaluate(wire);
+  return { values: treeFitPredictions(layout, pred), norm, wire };
+}
+
+/** Largest |a - b| / |b|. */
+const relative = (a: number[], b: number[]) =>
+  Math.max(...a.map((v, i) => Math.abs(v - b[i]) / Math.abs(b[i])));
 
 /** Predictions (and with `jacobian`, the Jacobian) of `wire` at its θ0. */
 async function evaluate(wire: TreeFitWire, jacobian = false) {
@@ -173,9 +189,10 @@ async function evaluate(wire: TreeFitWire, jacobian = false) {
   try {
     radau._jacobian_get_predictions(out);
     const pred = read(out, m);
-    if (!jacobian) return { pred, jac: [] };
+    const norm = radau._jacobian_get_residual_norm();
+    if (!jacobian) return { pred, norm, jac: [] };
     radau._jacobian_get_jacobian(out);
-    return { pred, jac: read(out, m * n) };
+    return { pred, norm, jac: read(out, m * n) };
   } finally {
     radau._free(out);
     freeTreeFit(radau, started.session);
@@ -233,10 +250,8 @@ describe("buildTreeFit", () => {
 
   it("fits θ back from data made at θ_true", async () => {
     const truth = [0.7, 0.45];
-    const at = build(conditions(isomer(), decay()), truth);
-    const { pred } = await evaluate(at);
-    // the data: the predictions in each condition's own layout
-    const value = rowValue(at, pred);
+    const { values } = await predicted(conditions(isomer(), decay()), truth);
+    const value = (c: number, name: string, j: number) => values[c][name][j];
     const wire = build(conditions(isomer(), decay(), value), [0.5, 0.3]);
     const started = await initTreeFit(radau, wire, compile);
     if (!started.ok) throw new Error(started.message);
@@ -348,6 +363,176 @@ describe("buildTreeFit", () => {
     expect(why.readd).toMatch(/adds back the fitted parameters "kr"/);
     expect(why.rows).toMatch(/2 rows don't map onto the run's 3 rows/);
     expect(why.missing).toMatch(/no "C"/);
+    expect(treeFitUnsupported(assigned)).toBe(
+      "the model has initial assignments",
+    );
+    expect(treeFitUnsupported(iso)).toBeUndefined();
+  });
+});
+
+/** The isomer at `t` from A = 1, B = 0.5: the closed form. */
+function isomerAt(t: number, kf: number, kr: number, A0 = 1, total = 1.5) {
+  const steady = (kr * total) / (kf + kr);
+  const A = steady + (A0 - steady) * Math.exp(-(kf + kr) * t);
+  return { A, B: total - A };
+}
+
+describe("targets shared between conditions", () => {
+  const steady = (i: number): FitCondition => ({
+    name: `row ${i + 1}`,
+    model: isomer(),
+    scenario: "run",
+    scenarios: {
+      run: {
+        parameters: { kr: 0.1 + 0.05 * i },
+        simulate: { kind: "steadyState" },
+      },
+    },
+    data: {
+      time: [0],
+      values: { A: [0.5], B: [0.9], fracB: [0.6] },
+      scale: { A: 1, B: 1, fracB: 1 },
+    },
+  });
+  const trace: FitCondition = {
+    name: "trace",
+    model: isomer(),
+    scenario: "run",
+    scenarios: { run: { simulate: { kind: "timeCourse", tEval: [1] } } },
+    data: { time: [0.5, 1, 2], values: { B: [0.6, 0.7, 0.8] } },
+  };
+  const all = [...Array.from({ length: 30 }, (_, i) => steady(i)), trace];
+
+  it("has one target per quantity, not per condition and column", () => {
+    const wire = build(all);
+    expect(wire.targets.map((t) => t.kind)).toEqual([
+      "state",
+      "state",
+      "derived",
+    ]);
+    expect(treeFitRows(wire)).toBe(3 * 33);
+    // the trace doesn't observe A or fracB
+    expect(wire.dataY.filter(Number.isFinite).length).toBe(30 * 3 + 3);
+  });
+
+  it("gives the residual norm and predictions of unshared targets", async () => {
+    const shared = await predicted(all);
+    // scales a few ulp apart keep every condition's targets its own
+    const ulp = all.map((c, i) => ({
+      ...c,
+      data: {
+        ...c.data,
+        scale: Object.fromEntries(
+          Object.keys(c.data.values).map((k) => [
+            k,
+            1 + (i + 1) * Number.EPSILON,
+          ]),
+        ),
+      },
+    }));
+    const own = await predicted(ulp);
+    expect(own.wire.targets.length).toBe(30 * 3 + 1);
+    expect(Math.abs(shared.norm - own.norm) / own.norm).toBeLessThan(1e-12);
+    shared.values.forEach((columns, c) => {
+      for (const [k, values] of Object.entries(columns)) {
+        expect(relative(values, own.values[c][k])).toBeLessThan(1e-12);
+      }
+    });
+  });
+
+  it("keeps scales, and a name that is a state here and derived there, apart", () => {
+    const derivedB = new KineticModelBuilder()
+      .addParameter("kf", { value: 0.5 })
+      .addVariable("A", { value: 1 })
+      .addReaction("v", {
+        fn: new Mul([new Name("kf"), new Name("A")]),
+        stoichiometry: [{ name: "A", value: new Num(-1) }],
+      })
+      .addAssignment("B", { fn: new Mul([new Num(2), new Name("A")]) });
+    const wire = build([
+      trace,
+      { ...trace, name: "derived", model: derivedB },
+      { ...trace, name: "scaled", data: { ...trace.data, scale: { B: 2 } } },
+    ]);
+    expect(wire.targets.map((t) => [t.kind, t.scale, t.index])).toEqual([
+      ["state", 1, [1, -1]],
+      ["derived", 1, [-1, 0]],
+      ["state", 2, [1, -1]],
+    ]);
+  });
+});
+
+describe("rows of the data", () => {
+  const [kf, kr] = [0.5, 0.3];
+  const condition = (time: number[], scenario: Scenario): FitCondition => ({
+    model: isomer(),
+    scenario: "run",
+    scenarios: { run: scenario },
+    data: {
+      time,
+      values: { B: time.map(() => 0.5), A: time.map(() => 0.5) },
+    },
+  });
+
+  it("come back in the data's order, replicates included", async () => {
+    const time = [2, 0.5, 2, 0, 1, 0.5, 0, 2];
+    const { values } = await predicted([
+      condition(time, { simulate: { kind: "timeCourse", tEval: [1] } }),
+    ]);
+    for (const k of ["A", "B"] as const) {
+      const want = time.map((t) => isomerAt(t, kf, kr)[k]);
+      const err = relative(values[0][k], want);
+      console.log(`replicates, time course: max relative error ${err}`);
+      expect(err).toBeLessThan(1e-7);
+    }
+  });
+
+  it("can repeat under a protocol, at a step's end and at its start too", async () => {
+    // 0.1 + 0.2 isn't 0.3: the data's 0.3 is still the first step pair's end
+    const steps = [
+      { duration: 0.1, set: { kr: 1 } },
+      { duration: 0.2, set: { kr: 1 } },
+      { duration: 1.1, set: { kr: 0.2 } },
+    ];
+    const time = [1.4, 0.3, 0, 0.3, 0.7, 1.4, 0.7, 0.7, 0.1];
+    const { values } = await predicted([
+      condition(time, { simulate: { kind: "protocol", steps } }),
+    ]);
+    const first = isomerAt(0.3, kf, 1).A;
+    const want = time.map((t) =>
+      t <= 0.3 ? isomerAt(t, kf, 1).A : isomerAt(t - 0.3, kf, 0.2, first).A,
+    );
+    const err = relative(values[0].A, want);
+    console.log(`replicates, protocol: max relative error ${err}`);
+    expect(err).toBeLessThan(1e-7);
+  });
+
+  it("have the sensitivities of the single row", async () => {
+    const at = async (time: number[]) => {
+      const wire = build([
+        condition(time, { simulate: { kind: "timeCourse", tEval: [1] } }),
+      ]);
+      const { jac } = await evaluate(wire, true);
+      return jac;
+    };
+    // two targets, two θ; B's and A's rows per θ
+    const one = await at([1, 2]);
+    const two = await at([1, 2, 2]);
+    const rows = [0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7];
+    expect(
+      relative(
+        two,
+        rows.map((i) => one[i]),
+      ),
+    ).toBeLessThan(1e-12);
+  });
+
+  it("can't repeat a steady state", () => {
+    const b = buildTreeFit(
+      [condition([0, 0], { simulate: { kind: "steadyState" } })],
+      OPTIONS,
+    );
+    expect(b.ok ? "" : b.rejected[0].reason).toMatch(/several rows/);
   });
 });
 
@@ -362,37 +547,4 @@ function targetScale(wire: TreeFitWire, i: number): number {
     off += n;
   }
   throw new Error(`row ${i}`);
-}
-
-/** The predictions of `wire` per (condition, column, row in time order). */
-function rowValue(wire: TreeFitWire, pred: number[]) {
-  const nT = wire.targets.length;
-  const nodes: number[] = [];
-  const off: number[] = [];
-  let at = 0;
-  wire.obsN.forEach((n, k) => {
-    off.push(at);
-    at += n;
-    if (n > 0) nodes.push(k);
-  });
-  // targets in condition order, a condition's columns in its data order
-  const cols = conditions(isomer(), decay()).map((c) =>
-    Object.keys(c.data.values),
-  );
-  let t = 0;
-  const table = cols.map((names, c) =>
-    Object.fromEntries(
-      names.map((k) => {
-        const node = nodes[c];
-        const n = wire.obsN[node];
-        const values = Array.from(
-          { length: n },
-          (_, j) => pred[nT * off[node] + t * n + j],
-        );
-        t++;
-        return [k, values];
-      }),
-    ),
-  );
-  return (c: number, name: string, j: number) => table[c][name][j];
 }

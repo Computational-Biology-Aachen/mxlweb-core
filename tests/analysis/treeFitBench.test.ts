@@ -10,6 +10,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   buildTreeFit,
+  treeFitPredictions,
   type FitCondition,
   type Scenario,
 } from "../../src/analysis/index.js";
@@ -70,7 +71,7 @@ describe("op-tree fit benchmark", () => {
     };
     const compile = (wat: string) => compileModelNode(wat, radau);
     const zero = () => TIMES.map(() => 0);
-    // the data: predictions at θ_true (node-major, then target-major)
+    // the data: predictions at θ_true
     const at = buildTreeFit(conditions(zero), { ...options, theta0: truth });
     if (!at.ok) throw new Error(JSON.stringify(at.rejected));
     const s0 = await initTreeFit(radau, at.wire, compile);
@@ -81,16 +82,8 @@ describe("op-tree fit benchmark", () => {
     const pred = Array.from(radau.HEAPF64.subarray(out / 8, out / 8 + m));
     radau._free(out);
     freeTreeFit(radau, s0.session);
-    const recorded = at.wire.obsN.flatMap((n, k) => (n > 0 ? [k] : []));
-    let off = 0;
-    const offs = at.wire.obsN.map((n) => ((off += n), off - n));
-    const nT = at.wire.targets.length;
-    const data = (c: number, k: string) => {
-      const node = recorded[c];
-      const t = 2 * c + (k === "pq_red" ? 0 : 1);
-      const n = at.wire.obsN[node];
-      return pred.slice(nT * offs[node] + t * n, nT * offs[node] + (t + 1) * n);
-    };
+    const values = treeFitPredictions(at.layout, pred);
+    const data = (c: number, k: string) => values[c][k];
 
     const b = buildTreeFit(conditions(data), { ...options, theta0: defaults });
     if (!b.ok) throw new Error(JSON.stringify(b.rejected));

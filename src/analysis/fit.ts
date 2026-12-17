@@ -45,7 +45,7 @@ import {
   hostRows,
   retimed,
   sameTime as same,
-  timeOrder,
+  sortedRows,
   type TreeFitHost,
 } from "./fitHost.js";
 import { bindDurations, durationReads, lower, type TreeNode } from "./tree.js";
@@ -55,7 +55,11 @@ import { checkAddedBack, lowerSegment, wrtFeeds } from "./wasmExecutor.js";
 
 /** Observations of one condition: rows at `time`, columns by target name (NaN: missing). */
 export interface FitData {
-  /** Output times (the scenario's, after its `from` chain); one row for a steady state. */
+  /**
+   * Output times (the scenario's, after its `from` chain), in any order and
+   * with repeats (replicates; not for a moving condition); one row for a
+   * steady state.
+   */
   time: number[];
   values: Record<string, number[]>;
   /** Per target, its residuals' scale (default 1). */
@@ -110,17 +114,63 @@ export type TreeFitSolver =
  * name that isn't fitted, no conditions) throws.
  */
 export type TreeFitBuild =
-  | { ok: true; wire: TreeFitWire }
+  | { ok: true; wire: TreeFitWire; layout: TreeFitLayout }
   | { ok: false; rejected: Array<{ condition: string; reason: string }> };
+
+/** Where each condition's values are in a fit's predictions ({@link treeFitPredictions}). */
+export interface TreeFitLayout {
+  nTargets: number;
+  /** Per condition, in `buildTreeFit`'s order. */
+  conditions: Array<{
+    /** Its first recorded row in the tree; absent for a moving condition, whose rows the C fit has no predictions for. */
+    offset?: number;
+    /** The data row of each of its recorded rows. */
+    rows: number[];
+    /** Per data column, its target. */
+    targets: Record<string, number>;
+  }>;
+}
+
+/**
+ * The model values in `predictions` (`FitProgress.predictions`,
+ * `FitInitResult.initialPredictions`) per condition and data column, in the
+ * condition's own data row order. NaN where a run failed, and in every row
+ * of a moving condition.
+ */
+export function treeFitPredictions(
+  layout: TreeFitLayout,
+  predictions: number[],
+): Array<Record<string, number[]>> {
+  return layout.conditions.map(({ offset, rows, targets }) =>
+    Object.fromEntries(
+      Object.entries(targets).map(([name, t]) => {
+        const values = new Array<number>(rows.length).fill(NaN);
+        if (offset !== undefined) {
+          const at = layout.nTargets * offset + t * rows.length;
+          rows.forEach((row, j) => (values[row] = predictions[at + j]));
+        }
+        return [name, values];
+      }),
+    ),
+  );
+}
+
+/** Why `model` can't be in a tree fit at all, whatever the condition, or undefined. */
+export function treeFitUnsupported(
+  model: ModelBuilderBase,
+): string | undefined {
+  if (model.nnBlocks.size > 0) return "the model has NN blocks";
+  if ([...model.variables.values()].some((v) => v.value instanceof Base)) {
+    return "the model has initial assignments";
+  }
+  return undefined;
+}
 
 /** Why condition `c` can't run in the C tree, or undefined. */
 function reason(c: FitCondition, theta: string[]): string | undefined {
-  const m = c.model;
-  if (m.nnBlocks.size > 0) return "the model has NN blocks";
-  if ([...m.variables.values()].some((v) => v.value instanceof Base)) {
-    return "the model has initial assignments";
-  }
-  const vars = new Set(m.getNames());
+  const unsupported = treeFitUnsupported(c.model);
+  if (unsupported) return unsupported;
+  const vars = new Set(c.model.getNames());
   const fittedInitial = theta.filter((k) => vars.has(k));
   if (fittedInitial.length > 0) {
     return `initial values are fitted (${fittedInitial.join(", ")})`;
@@ -131,13 +181,18 @@ function reason(c: FitCondition, theta: string[]): string | undefined {
 /**
  * The recorded piece's ops with grids cut to the rows the scenario's frame
  * keeps (an emit's `keep`, a later stage's first row dropped, as host.ts
- * `assemble`), and the output time of each row (NaN: a steady state's).
+ * `assemble`), and each row's output time (NaN: a steady state's) and op.
  */
-function recordedRows(p: Piece): { ops: SegmentOp[]; times: number[] } {
+function recordedRows(p: Piece): {
+  ops: SegmentOp[];
+  times: number[];
+  opOf: number[];
+} {
   const ops = p.ops.map((o) =>
     o.op === "integrate" ? { ...o, grid: [...o.grid] } : o,
   );
   const times: number[] = [];
+  const opOf: number[] = [];
   let pending: number[] = [];
   let at = 0;
   ops.forEach((o, i) => {
@@ -152,6 +207,7 @@ function recordedRows(p: Piece): { ops: SegmentOp[]; times: number[] } {
         break;
       case "emitState":
         times.push(p.emits[at++].offset);
+        opOf.push(i);
         break;
       case "emit": {
         const meta = p.emits[at++];
@@ -169,17 +225,41 @@ function recordedRows(p: Piece): { ops: SegmentOp[]; times: number[] } {
           const r = runs.find((x) => x.op !== "integrate" || x.grid.length > 0);
           if (r?.op === "integrate") r.grid = r.grid.slice(1);
         }
-        for (const r of runs) {
-          if (r.op === "integrate")
-            times.push(...r.grid.map((t) => t + meta.offset));
-          else times.push(NaN);
-        }
+        runs.forEach((r, k) => {
+          const rows =
+            r.op === "integrate" ? r.grid.map((t) => t + meta.offset) : [NaN];
+          times.push(...rows);
+          opOf.push(...rows.map(() => pending[k]));
+        });
         pending = [];
         break;
       }
     }
   });
-  return { ops, times };
+  return { ops, times, opOf };
+}
+
+/**
+ * `rec`'s ops recording row i `counts[i]` times (replicates): its grid entry
+ * is repeated, so the solver stops there once and the sensitivities are
+ * integrated once. Only an integration can repeat a row.
+ */
+function repeatRows(
+  rec: ReturnType<typeof recordedRows>,
+  counts: number[],
+): SegmentOp[] {
+  if (counts.every((n) => n === 1)) return rec.ops;
+  return rec.ops.map((o, i) => {
+    const own = counts.filter((_, row) => rec.opOf[row] === i);
+    if (own.every((n) => n === 1)) return o;
+    if (o.op !== "integrate") {
+      throw new Error("the data has several rows for one state");
+    }
+    return {
+      ...o,
+      grid: o.grid.flatMap((t, k) => new Array<number>(own[k]).fill(t)),
+    };
+  });
 }
 
 /**
@@ -307,9 +387,20 @@ export function buildTreeFit(
         }
         return path;
       };
-      // the data rows in time order, then the scenario retimed to them
-      const order = timeOrder(c.data);
-      const times = order.map((i) => c.data.time[i]);
+      // the data rows in time order, then the scenario retimed to their
+      // distinct times (`counts`: the rows at each)
+      const order = sortedRows(c.data);
+      const times: number[] = [];
+      const counts: number[] = [];
+      for (const i of order) {
+        const t = c.data.time[i];
+        if (times.length > 0 && same(times[times.length - 1], t)) {
+          counts[counts.length - 1]++;
+        } else {
+          times.push(t);
+          counts.push(1);
+        }
+      }
       const target = chain[chain.length - 1];
       const start = lowerChain(bound.scenarios).at(-1)!.startOffset;
       if (times.length > 0 && times[0] < start && !same(times[0], start)) {
@@ -329,16 +420,17 @@ export function buildTreeFit(
       const rec = recordedRows(last);
       if (rec.times.length !== times.length) {
         throw new Error(
-          `the data's ${times.length} rows don't map onto the run's ${rec.times.length} rows`,
+          `the data's ${times.length} rows${order.length > times.length ? " at distinct times" : ""} don't map onto the run's ${rec.times.length} rows`,
         );
       }
       if (!rec.times.every((t, i) => Number.isNaN(t) || same(t, times[i]))) {
         throw new Error("the data's times aren't the run's output times");
       }
+      const recOps = repeatRows(rec, counts);
       // prefixes: shared by content (structure, start, parent, ops)
       let parent = -1;
       const pieceOps = (p: Piece) => {
-        const ops = p === last ? rec.ops : p.ops;
+        const ops = p === last ? recOps : p.ops;
         const head: SegmentOp[] = p.rootSet
           ? [
               {
@@ -370,7 +462,7 @@ export function buildTreeFit(
         }
       }
       // every column: a variable or derived value of the run's models
-      const runModels = new Set([last.structure.id, ...switches(rec.ops)]);
+      const runModels = new Set([last.structure.id, ...switches(recOps)]);
       for (const [col, values] of Object.entries(c.data.values)) {
         if (values.length !== c.data.time.length) {
           throw new Error(
@@ -407,7 +499,7 @@ export function buildTreeFit(
           });
         }
         nodeNames.push(isLast ? name : p.node.id);
-        obsN.push(isLast ? times.length : 0);
+        obsN.push(isLast ? order.length : 0);
         if (isLast) {
           observed.push({
             condition: ci,
@@ -459,11 +551,29 @@ export function buildTreeFit(
     nodeNames[node] = `${names.join(", ")} (its "${nodeNames[node]}" prefix)`;
   }
 
-  // targets: per condition, per data column
+  // targets: one per quantity (a state or a derived value) and scale, shared
+  // by the conditions observing it: the residual has a row per target in
+  // every recorded row
   const targets: TreeFitWire["targets"] = [];
-  const targetOf: Array<{ node: number; column: number[] }> = [];
+  const targetNames: string[] = [];
+  const targetOf: Array<{ t: number; node: number; column: number[] }> = [];
+  const byQuantity = new Map<string, number>();
   const derivedOf = structures.map(() => new Set<string>());
-  const pending: Array<{ t: number; name: string; models: Set<number> }> = [];
+  const layout: TreeFitLayout = {
+    nTargets: 0,
+    conditions: conditions.map((c) => ({
+      rows: c.data.time.map((_, i) => i),
+      targets: Object.fromEntries(
+        Object.keys(c.data.values).map((name) => [name, -1]),
+      ),
+    })),
+  };
+  const off: number[] = [];
+  let nPoints = 0;
+  for (const n of obsN) {
+    off.push(nPoints);
+    nPoints += n;
+  }
   for (const o of observed) {
     const c = conditions[o.condition];
     for (const [name, values] of Object.entries(c.data.values)) {
@@ -476,32 +586,34 @@ export function buildTreeFit(
           if (structures[m].derivedNames.includes(name)) derivedOf[m].add(name);
         }
       }
-      pending.push({ t: targets.length, name, models: o.models });
-      targets.push({
-        kind: asState ? "state" : "derived",
-        index: [],
-        scale: c.data.scale?.[name] ?? 1,
-      });
-      targetOf.push({ node: o.node, column: o.rows.map((i) => values[i]) });
+      const kind = asState ? "state" : "derived";
+      const scale = c.data.scale?.[name] ?? 1;
+      const key = JSON.stringify([kind, name, scale]);
+      let t = byQuantity.get(key);
+      if (t === undefined) {
+        t = targets.length;
+        byQuantity.set(key, t);
+        targets.push({ kind, index: [], scale });
+        targetNames.push(name);
+      }
+      layout.conditions[o.condition].targets[name] = t;
+      targetOf.push({ t, node: o.node, column: o.rows.map((i) => values[i]) });
     }
+    layout.conditions[o.condition].offset = off[o.node];
+    layout.conditions[o.condition].rows = o.rows;
   }
   const derivedNames = derivedOf.map((s) => [...s].sort());
-  for (const { t, name } of pending) {
-    targets[t].index = structures.map((s, m) =>
-      targets[t].kind === "state"
-        ? s.varNames.indexOf(name)
-        : derivedNames[m].indexOf(name),
+  targets.forEach((target, t) => {
+    target.index = structures.map((s, m) =>
+      target.kind === "state"
+        ? s.varNames.indexOf(targetNames[t])
+        : derivedNames[m].indexOf(targetNames[t]),
     );
-  }
+  });
   const nT = targets.length;
-  const off: number[] = [];
-  let nPoints = 0;
-  for (const n of obsN) {
-    off.push(nPoints);
-    nPoints += n;
-  }
+  layout.nTargets = nT;
   const dataY = new Array<number>(nT * nPoints).fill(NaN);
-  targetOf.forEach(({ node, column }, t) => {
+  targetOf.forEach(({ t, node, column }) => {
     column.forEach((v, j) => (dataY[nT * off[node] + t * obsN[node] + j] = v));
   });
 
@@ -531,6 +643,7 @@ export function buildTreeFit(
   });
   return {
     ok: true,
+    layout,
     wire: {
       method: "lm-forward",
       models: req.models,

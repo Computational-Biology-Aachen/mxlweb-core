@@ -65,7 +65,12 @@ export interface HostRows {
 export const sameTime = (a: number, b: number) =>
   Math.abs(a - b) <= 1e-12 * Math.max(Math.abs(a), Math.abs(b), 1);
 
-/** `s` recording at the local times `local` (MxlPy `_conditions._retimed`). */
+/**
+ * `s` recording at the local times `local` (MxlPy `_conditions._retimed`). A
+ * time that is a protocol's step end but for rounding becomes that end: the
+ * steps' sum and the data's times seldom agree to the last bit, and a time
+ * just past its step would be recorded twice, or never after the last one.
+ */
 export function retimed(
   s: Scenario,
   local: number[],
@@ -74,16 +79,26 @@ export function retimed(
   if (s.stages) return s;
   const sim = s.simulate ?? simulate;
   if (!sim || sim.kind === "steadyState") return s;
-  if (sim.kind === "protocol")
-    return { ...s, simulate: { ...sim, tEval: local } };
+  if (sim.kind === "protocol") {
+    let end = 0;
+    const ends = sim.steps.map(
+      (step) =>
+        (end += typeof step.duration === "number" ? step.duration : NaN),
+    );
+    const tEval = local.map((t) => ends.find((e) => sameTime(e, t)) ?? t);
+    return { ...s, simulate: { ...sim, tEval } };
+  }
   return { ...s, simulate: { kind: "timeCourse", tEval: local } };
 }
 
-/** The data rows of `data` in time order (rejecting two rows at one time). */
+/** The data rows of `data` in time order (rows at one time in data order). */
+export function sortedRows(data: FitData): number[] {
+  return data.time.map((_, i) => i).sort((a, b) => data.time[a] - data.time[b]);
+}
+
+/** {@link sortedRows}, rejecting two rows at one time. */
 export function timeOrder(data: FitData): number[] {
-  const order = data.time
-    .map((_, i) => i)
-    .sort((a, b) => data.time[a] - data.time[b]);
+  const order = sortedRows(data);
   if (order.some((i, j) => j > 0 && data.time[i] === data.time[order[j - 1]])) {
     throw new Error("the data has two rows at one time");
   }
