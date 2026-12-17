@@ -35,6 +35,8 @@
   - `lineDisplay?: "current" | "last" | "first"`
     Comparison mode — overlay the first/last datasets as dashed references.
     Defaults to `"current"`.
+  - `symbolLegend?: boolean`
+    Draw each dataset's `pointStyle` in the legend instead of a box.
   - `styleVars?: { chartHeight?: string }`
     Override the chart container height via CSS custom property.
 
@@ -73,6 +75,7 @@
     loading = true,
     loadingDelay = 500,
     lineDisplay = "current",
+    symbolLegend = false,
     styleVars = {},
   }: {
     data: ChartData;
@@ -88,6 +91,7 @@
     loading?: boolean;
     loadingDelay?: number;
     lineDisplay?: "current" | "last" | "first";
+    symbolLegend?: boolean;
     styleVars?: {
       chartHeight?: string;
     };
@@ -250,7 +254,10 @@
         },
         plugins: {
           legend: {
-            labels: { filter: (item) => item.text !== "" },
+            labels: {
+              filter: (item) => item.text !== "",
+              usePointStyle: symbolLegend,
+            },
           },
         },
         elements: { point: { radius: 0 } },

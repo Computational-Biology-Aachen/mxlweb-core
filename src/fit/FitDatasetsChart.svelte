@@ -69,6 +69,7 @@
         ? {
             data: curve!.time.map((x, j) => ({ x, y: dense[j] })),
             pointRadius: 0,
+            pointStyle: "line",
           }
         : atData && {
             data: points(atData),
@@ -83,6 +84,7 @@
           data: points(dataset.csv?.columns[t.column] ?? []),
           showLine: false,
           pointRadius: 4,
+          pointStyle: "circle",
           ...color,
         },
       ];
@@ -98,6 +100,7 @@
   <LineChart
     data={data}
     loading={false}
+    symbolLegend={true}
     yMin={Math.min(0, ...measured)}
     yMax={yMax ??
       (measured.length > 0 ? Math.max(...measured, 0) * 1.2 || undefined : undefined)}
