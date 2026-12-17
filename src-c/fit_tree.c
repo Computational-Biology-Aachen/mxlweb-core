@@ -180,32 +180,36 @@ static int node_has_target(const TreeProblem *Q, int k, int t) {
 
 /* The fitted parameters the tree's SWITCHes add (src_p = -1, fed by θ in the target model):
  * their dargs slots, with the default's row set to the unit row of its θ. Called after
- * ot_check, so every index is in range. Returns 0, -1 out of memory. */
+ * ot_check, which checks the nodes' ops only. Returns 0, -1 out of memory. */
 static int find_fed(TreeProblem *Q) {
   const int w = Q->n_theta;
   size_t cap = 1;
-  for (int o = 0; o < Q->n_ops; o++) cap += Q->op_code[o] == OT_SWITCH ? (size_t)w : 0;
+  for (int k = 0; k < Q->n_nodes; k++)
+    for (int o = Q->op_start[k]; o < Q->op_start[k] + Q->op_count[k]; o++)
+      cap += Q->op_code[o] == OT_SWITCH ? (size_t)w : 0;
   Q->fed_slot = (int *)malloc(cap * sizeof(int));
   Q->fed_theta = (int *)malloc(cap * sizeof(int));
   if (!Q->fed_slot || !Q->fed_theta) return -1;
-  for (int o = 0; o < Q->n_ops; o++) {
-    if (Q->op_code[o] != OT_SWITCH) continue;
-    const int *a = Q->iargs + Q->op_iarg[o];
-    const int target = a[0], n_y = Q->models[target].n_y, n_pars = Q->models[target].n_pars;
-    const int *src_p = a + 1 + n_y;
-    int n_add = 0, slot = 0;
-    for (int i = 0; i < n_y + n_pars; i++) n_add += a[1 + i] < 0;
-    for (int i = 0; i < n_y; i++) slot += a[1 + i] < 0;
-    for (int q = 0; q < n_pars; q++) {
-      if (src_p[q] >= 0) continue;
-      for (int r = 0; r < w; r++) {
-        if (Q->theta_idx[target * w + r] != q) continue;
-        double *row = Q->dargs + Q->op_darg[o] + n_add + (size_t)slot * w;
-        for (int c = 0; c < w; c++) row[c] = c == r ? 1.0 : 0.0;
-        Q->fed_slot[Q->n_fed] = Q->op_darg[o] + slot;
-        Q->fed_theta[Q->n_fed++] = r;
+  for (int k = 0; k < Q->n_nodes; k++) {
+    for (int o = Q->op_start[k]; o < Q->op_start[k] + Q->op_count[k]; o++) {
+      if (Q->op_code[o] != OT_SWITCH) continue;
+      const int *a = Q->iargs + Q->op_iarg[o];
+      const int target = a[0], n_y = Q->models[target].n_y, n_pars = Q->models[target].n_pars;
+      const int *src_p = a + 1 + n_y;
+      int n_add = 0, slot = 0;
+      for (int i = 0; i < n_y + n_pars; i++) n_add += a[1 + i] < 0;
+      for (int i = 0; i < n_y; i++) slot += a[1 + i] < 0;
+      for (int q = 0; q < n_pars; q++) {
+        if (src_p[q] >= 0) continue;
+        for (int r = 0; r < w; r++) {
+          if (Q->theta_idx[target * w + r] != q) continue;
+          double *row = Q->dargs + Q->op_darg[o] + n_add + (size_t)slot * w;
+          for (int c = 0; c < w; c++) row[c] = c == r ? 1.0 : 0.0;
+          Q->fed_slot[Q->n_fed] = Q->op_darg[o] + slot;
+          Q->fed_theta[Q->n_fed++] = r;
+        }
+        slot++;
       }
-      slot++;
     }
   }
   return 0;
