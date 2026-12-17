@@ -209,6 +209,86 @@ describe("adjointGradient", () => {
     expect(err).toBeLessThan(1e-6);
   });
 
+  // values of a root's sets read the parameters and initial values before
+  // them; the model's own x0 = k^2 follows the new k
+  it.each([
+    ["z = 2 init.x, k = 2 k", true, { z: "2 * init.x" }, { k: "2 * param.k" }],
+    ["z = 2 init.x, k = 4", true, { z: "2 * init.x" }, { k: 4 }],
+    ["z = k, k = 2 k", false, { z: "param.k" }, { k: "2 * param.k" }],
+    ["z = 2 init.x", true, { z: "2 * init.x" }, {}],
+    [
+      "z = k + init.x, k and q swapped",
+      true,
+      { z: "param.k + init.x" },
+      { k: "param.q", q: "param.k" },
+    ],
+  ])("pulls back a root setting %s", async (_, isAssigned, initial, set) => {
+    const names = ["k", "q"];
+    const theta = [1.5, 0.7];
+    const time = [0, 0.5, 1];
+    const weights = { x: [1, 0.5, -0.25], z: [0.7, -1, 2] };
+    const runAt = async (at: number[]) => {
+      const model = buildModel({
+        variables: {
+          x: { rhs: "-0.2 * k * x", initial: 1 },
+          z: { rhs: "-0.3 * q * z", initial: 0.3 },
+        },
+        parameters: { k: at[0], q: at[1] },
+        fns: {},
+      });
+      if (isAssigned) {
+        model.updateVariable("x", { value: parseExpression("k * k") });
+      }
+      const tree = adjointTree(
+        {
+          s: {
+            initial,
+            parameters: set,
+            simulate: { kind: "timeCourse", tEval: time },
+          },
+        },
+        {
+          modelFor: (edits: ModelEdit[]) =>
+            editedModel(model, edits, undefined),
+          solver: { method: "radau5", rtol: 1e-11, atol: 1e-13 },
+        },
+      );
+      const adjoint = await runTreeAdjoint(mod, tree.req, (wat) =>
+        compileModelNode(wat, mod),
+      );
+      const rows = rowCotangents(
+        tree.req,
+        adjoint.result,
+        tree.observables,
+        tree.order.map((p) => p.node.id),
+        { s: { time, values: weights } },
+      );
+      const gradient = adjointGradient(tree, adjoint.backward(rows), names);
+      adjoint.free();
+      const { x } = adjoint.result;
+      const loss = time.reduce(
+        (sum, _t, i) =>
+          sum + weights.x[i] * x[2 * i] + weights.z[i] * x[2 * i + 1],
+        0,
+      );
+      return { gradient, loss };
+    };
+    const { gradient } = await runAt(theta);
+    const fd: number[] = [];
+    for (let r = 0; r < theta.length; r++) {
+      const h = 1e-4;
+      const at = (d: number) => theta.map((t, q) => (q === r ? t + d : t));
+      const hi = (await runAt(at(h))).loss;
+      const lo = (await runAt(at(-h))).loss;
+      fd.push((hi - lo) / (2 * h));
+    }
+    // max |got - want| / max |want|
+    const err =
+      Math.max(...gradient.map((g, i) => Math.abs(g - fd[i]))) /
+      Math.max(...fd.map(Math.abs));
+    expect(err).toBeLessThan(1e-6);
+  });
+
   it("sums the roots' pullbacks", async () => {
     const got = await gradientOf({
       a: cases[1].scenario,

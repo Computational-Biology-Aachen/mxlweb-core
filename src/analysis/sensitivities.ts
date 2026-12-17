@@ -199,7 +199,8 @@ export function adjointGradient(
  * what its value reads, a set variable likewise its λ. What the values put
  * on the state before the set reaches `wrt` as the initial values' λ does
  * (the root's start is its initial values): to a variable's own name and
- * through the initial assignments.
+ * through the initial assignments at the parameters before the set, where
+ * the values read them.
  */
 function rootVjp(
   p: Piece,
@@ -223,26 +224,30 @@ function rootVjp(
   const { parameters } = applySet(before, op, (pars) =>
     initialValuesAt(s, pars),
   );
-  const slopes = new Map<string, Map<string, number>>();
-  /** Σ_x weight_x d x0 / d p_k at the new parameters (assigned x only). */
-  const throughInitial = (k: string, weight: Map<string, number>) => {
-    if (!parameters.has(k)) return 0;
-    if (!assigned.some((x) => weight.get(x))) return 0;
-    let slope = slopes.get(k);
-    if (!slope) {
-      const value = parameters.get(k)!;
-      const h = value !== 0 ? 1e-3 * Math.abs(value) : 1e-3;
-      const up = initialValuesAt(s, new Map(parameters).set(k, value + h));
-      const down = initialValuesAt(s, new Map(parameters).set(k, value - h));
-      slope = new Map(
-        assigned.map((x) => [x, (up.get(x)! - down.get(x)!) / (2 * h)]),
-      );
-      slopes.set(k, slope);
-    }
-    let d = 0;
-    for (const x of assigned) d += (weight.get(x) ?? 0) * slope.get(x)!;
-    return d;
+  /** (k, weight) → Σ_x weight_x d x0 / d p_k at the parameters `at` (assigned x only). */
+  const through = (at: Map<string, number>) => {
+    const slopes = new Map<string, Map<string, number>>();
+    return (k: string, weight: Map<string, number>) => {
+      if (!at.has(k)) return 0;
+      if (!assigned.some((x) => weight.get(x))) return 0;
+      let slope = slopes.get(k);
+      if (!slope) {
+        const value = at.get(k)!;
+        const h = value !== 0 ? 1e-3 * Math.abs(value) : 1e-3;
+        const up = initialValuesAt(s, new Map(at).set(k, value + h));
+        const down = initialValuesAt(s, new Map(at).set(k, value - h));
+        slope = new Map(
+          assigned.map((x) => [x, (up.get(x)! - down.get(x)!) / (2 * h)]),
+        );
+        slopes.set(k, slope);
+      }
+      let d = 0;
+      for (const x of assigned) d += (weight.get(x) ?? 0) * slope.get(x)!;
+      return d;
+    };
   };
+  const throughInitial = through(parameters);
+  const throughBefore = through(before.parameters);
   const out = new Map<string, number>();
   for (const k of wrt) {
     if (!setParameters.has(k)) {
@@ -272,7 +277,7 @@ function rootVjp(
     }
   }
   for (const k of wrt) {
-    add(out, k, (onBefore.get(k) ?? 0) + throughInitial(k, onBefore));
+    add(out, k, (onBefore.get(k) ?? 0) + throughBefore(k, onBefore));
   }
   return new Map(wrt.map((k) => [k, out.get(k) ?? 0]));
 }
