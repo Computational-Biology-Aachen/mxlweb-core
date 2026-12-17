@@ -19,10 +19,12 @@
  * analysis. Its rows follow the tree's data rows.
  *
  * Conditions the C tree can't run are rejected here, each with its reason:
- * NN blocks, initial assignments, fitted initial values, an edit that adds
- * back a fitted parameter, data that doesn't map onto the run's rows, a
- * moving condition whose lowering fails at θ0 (a duration reading the state,
- * a derived target, ...). There is no other backend to hand them to.
+ * NN blocks, initial assignments, fitted initial values, data that doesn't
+ * map onto the run's rows, a moving condition whose lowering fails at θ0 (a
+ * duration reading the state, ...). There is no other backend to hand them to.
+ *
+ * θ feeds its parameter wherever a structure has it: at the roots, and when an
+ * edit adds it (back). An edit's own value for it is only a default.
  */
 import { DEFAULT_SS_T_MAX } from "../backends/wasm/fitExperiments.js";
 import { OT_SOLVERS } from "../backends/wasm/opTree.js";
@@ -51,7 +53,7 @@ import {
 import { bindDurations, durationReads, lower, type TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario, Simulation } from "./types.js";
 import { editedModel } from "./run.js";
-import { checkAddedBack, lowerSegment, wrtFeeds } from "./wasmExecutor.js";
+import { lowerSegment, wrtFeeds } from "./wasmExecutor.js";
 
 /** Observations of one condition: rows at `time`, columns by target name (NaN: missing). */
 export interface FitData {
@@ -479,14 +481,6 @@ export function buildTreeFit(
         );
       const switches = (ops: SegmentOp[]) =>
         ops.flatMap((o) => (o.op === "switch" ? [o.model] : []));
-      // per condition, before lowerSegment refuses the whole segment
-      for (const p of path) {
-        for (const o of p.ops) {
-          if (o.op === "switch") {
-            checkAddedBack(structures[o.model].parNames, o.srcP, fitted);
-          }
-        }
-      }
       // every column: a variable or derived value of the run's models
       const runModels = new Set([last.structure.id, ...switches(recOps)]);
       for (const [col, values] of Object.entries(c.data.values)) {

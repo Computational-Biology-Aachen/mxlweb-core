@@ -24,6 +24,10 @@ struct TreeProblem {
   /* fitted parameters and targets, per model */
   int n_theta;
   int *theta_idx;
+  /* dargs slots of fitted parameters a SWITCH adds: θ[fed_theta[i]] goes into
+   * dargs[fed_slot[i]] before every run (feed_switches) */
+  int n_fed;
+  int *fed_slot, *fed_theta;
   int n_targets;
   int *target_kind, *target_index;
   double *target_scale;
@@ -68,6 +72,8 @@ void tree_problem_free(TreeProblem *Q) {
   free(Q->root_x);
   free(Q->root_p);
   free(Q->theta_idx);
+  free(Q->fed_slot);
+  free(Q->fed_theta);
   free(Q->target_kind);
   free(Q->target_index);
   free(Q->target_scale);
@@ -170,6 +176,44 @@ static int node_has_target(const TreeProblem *Q, int k, int t) {
     if (code == OT_EMIT) buf = o + 1;
   }
   return !any && Q->target_index[Q->node_model[k] * Q->n_targets + t] >= 0;
+}
+
+/* The fitted parameters the tree's SWITCHes add (src_p = -1, fed by θ in the target model):
+ * their dargs slots, with the default's row set to the unit row of its θ. Called after
+ * ot_check, so every index is in range. Returns 0, -1 out of memory. */
+static int find_fed(TreeProblem *Q) {
+  const int w = Q->n_theta;
+  size_t cap = 1;
+  for (int o = 0; o < Q->n_ops; o++) cap += Q->op_code[o] == OT_SWITCH ? (size_t)w : 0;
+  Q->fed_slot = (int *)malloc(cap * sizeof(int));
+  Q->fed_theta = (int *)malloc(cap * sizeof(int));
+  if (!Q->fed_slot || !Q->fed_theta) return -1;
+  for (int o = 0; o < Q->n_ops; o++) {
+    if (Q->op_code[o] != OT_SWITCH) continue;
+    const int *a = Q->iargs + Q->op_iarg[o];
+    const int target = a[0], n_y = Q->models[target].n_y, n_pars = Q->models[target].n_pars;
+    const int *src_p = a + 1 + n_y;
+    int n_add = 0, slot = 0;
+    for (int i = 0; i < n_y + n_pars; i++) n_add += a[1 + i] < 0;
+    for (int i = 0; i < n_y; i++) slot += a[1 + i] < 0;
+    for (int q = 0; q < n_pars; q++) {
+      if (src_p[q] >= 0) continue;
+      for (int r = 0; r < w; r++) {
+        if (Q->theta_idx[target * w + r] != q) continue;
+        double *row = Q->dargs + Q->op_darg[o] + n_add + (size_t)slot * w;
+        for (int c = 0; c < w; c++) row[c] = c == r ? 1.0 : 0.0;
+        Q->fed_slot[Q->n_fed] = Q->op_darg[o] + slot;
+        Q->fed_theta[Q->n_fed++] = r;
+      }
+      slot++;
+    }
+  }
+  return 0;
+}
+
+/* Writes θ into the fitted parameters SWITCHes add (the problem's own dargs). */
+static void feed_switches(TreeProblem *Q, const double *theta) {
+  for (int i = 0; i < Q->n_fed; i++) Q->dargs[Q->fed_slot[i]] = theta[Q->fed_theta[i]];
 }
 
 int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int n_nodes,
@@ -287,7 +331,10 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
                 Q->dargs};
     OtOptions opt = {solver_id, rtol, atol, 0, n_theta, 0.0};
     if (ot_check(Q->models, n_handles, &T, &opt) != 0) rc = -3;
-    else ot_models_of(&T, n_handles, Q->op_model, NULL);
+    else {
+      ot_models_of(&T, n_handles, Q->op_model, NULL);
+      rc = find_fed(Q);
+    }
   }
   /* op_tau's dO needs ∂h/∂t of derived targets, which the fit doesn't evaluate */
   for (int t = 0; t < n_targets && rc == 0; t++)
@@ -458,6 +505,7 @@ static int on_node(void *vctx, int k, int status, const OtState *st) {
 static int run(TreeProblem *Q, Ctx *c, int sens) {
   memset(Q->rows_seen, 0, (size_t)(Q->n_nodes > 0 ? Q->n_nodes : 1) * sizeof(int));
   root_states(Q, c->theta, sens);
+  feed_switches(Q, c->theta);
   OtTree T = {Q->n_nodes, Q->parent, Q->node_model, Q->flags, Q->op_start, Q->op_count,
               Q->n_ops, Q->op_code, Q->op_flags, Q->op_tau, Q->op_iarg, Q->op_darg, Q->n_iargs, Q->iargs,
               Q->n_dargs, Q->dargs};

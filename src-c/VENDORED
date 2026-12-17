@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 81c5a93b5fd7f16226881cc0c40b39a5015d5d86.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 437d91809840a2a7ea4499da8cad18f890d1cd5f.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 da5d9b896c422aa002b6d8fc3c7003a6e6345454afd700ae65fa3cd944ab12e5  radau5.c
 8d2173c6ae898e77a71c2dc52e027ce2b6185d91170bd5f031b185aff6e1d354  dc_decsol.c
@@ -26,8 +26,8 @@ dc6c15799c362b8e3a71e8815ae70b92c2ecc47a4653ea01ca834e7c5a412d3a  nordsieck_tape
 f41e20cefea2f3a78c43809a24b99f8c86e6611ca9261941a577f4b0e5e8f324  op_tree.c
 9ddccc31ae21f622ebef2f399122dad49eeecf65876576cd65225181db5dd0a4  op_tree.h
 d3116de1ed4f6c38acd94abb311e566d9de68967dd7755aa0066aba17f95d341  op_tree_host.c
-693a8745b38a28aa5300a750a7971aef35ed4a5e363d2a8eb1a97b10425d6327  fit_tree.c
-9d9c868f7601acb30d7939fc183e1a4906c413efef2cc4ab905f5b39c8370652  fit_tree.h
+41c973330e3896e34f430010f18079a1f59db6ef1819f28cf5a3d17331642018  fit_tree.c
+f3b4edafa61976fd1f0dfac1eb7fe7cd98ae294e5d67df4b1be83cbf8373acff  fit_tree.h
 49bcfad0e3bbe5c3a0428624254567f32786948332a3204fc1e35b8b2a02b0fd  HAIRER-LICENCE.txt
 221e59f5e910fd7f94e44f0dac77436a11338c285c6346232e4a850a50da0e94  SCIPY-LICENCE.txt
 d83f244e1bef3d00a88d043d37d9cd2493c7aa19c9fbf35a837b310e867897a6  SUNDIALS-LICENCE.txt

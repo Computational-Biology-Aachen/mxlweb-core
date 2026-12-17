@@ -274,6 +274,93 @@ describe("buildTreeFit", () => {
     );
   });
 
+  it("fits a parameter an edit drops and a later one adds back", async () => {
+    const run = { kind: "timeCourse" as const, tEval: [0, 1] };
+    const readd = (value?: (name: string, j: number) => number) => {
+      const c: FitCondition = {
+        name: "readd",
+        model: isomer(),
+        scenario: "readd",
+        scenarios: {
+          readd: {
+            stages: [
+              { simulate: run },
+              {
+                edits: [{ parameterToAssignment: "kr", to: "0.1" }],
+                simulate: run,
+              },
+              { simulate: run },
+            ],
+          },
+        },
+        data: {
+          time: [0, 1, 2, 3],
+          values: Object.fromEntries(
+            ["A", "fracB"].map((k) => [
+              k,
+              [0, 1, 2, 3].map((j) => value?.(k, j) ?? 0),
+            ]),
+          ),
+        },
+      };
+      return [c];
+    };
+    // A under each stage's rates: kr, 0.1, kr again (total 1.5, A0 = 1)
+    const closed = ([kf, kr]: number[]) => {
+      const A = [1];
+      for (const r of [kr, 0.1, kr]) {
+        A.push(isomerAt(1, kf, r, A[A.length - 1]).A);
+      }
+      return { A, fracB: A.map((a) => (1.5 - a) / 1.5) };
+    };
+    // the model's defaults (0.5, 0.3) are the wire's: θ0 is elsewhere
+    const theta0 = [0.65, 0.4];
+    const { values } = await predicted(readd(), theta0);
+    const want = closed(theta0);
+    expect(relative(values[0].A, want.A)).toBeLessThan(1e-8);
+    expect(relative(values[0].fracB, want.fracB)).toBeLessThan(1e-8);
+
+    const truth = [0.7, 0.45];
+    const data = closed(truth);
+    const wire = build(
+      readd((k, j) => data[k as "A" | "fracB"][j]),
+      theta0,
+    );
+    const { jac } = await evaluate(wire, true);
+    const m = treeFitRows(wire);
+    const h = 1e-5;
+    for (let r = 0; r < 2; r++) {
+      const at = (d: number) => {
+        const p = closed(theta0.map((t, q) => (q === r ? t + d : t)));
+        return [...p.A, ...p.fracB];
+      };
+      const [hi, lo] = [at(h), at(-h)];
+      const chain = wire.logFlags[r] ? theta0[r] : 1;
+      const fd = hi.map((v, i) => ((v - lo[i]) / (2 * h)) * chain);
+      // max |jac - fd| / max |fd|, per parameter
+      const err = fd.map((d, i) => Math.abs(jac[r * m + i] - d));
+      expect(Math.max(...err) / Math.max(...fd.map(Math.abs))).toBeLessThan(
+        1e-6,
+      );
+    }
+
+    const started = await initTreeFit(radau, wire, compile);
+    if (!started.ok) throw new Error(started.message);
+    const out = radau._malloc(16);
+    try {
+      let info = 5;
+      for (let c = 0; c < 100 && info === 5; c++)
+        info = radau._jacobian_chunk(20);
+      expect(info).toBeGreaterThanOrEqual(1);
+      expect(info).toBeLessThanOrEqual(4);
+      radau._jacobian_get_params(out);
+      expect(relative(read(out, 2), truth)).toBeLessThan(1e-6);
+    } finally {
+      radau._free(out);
+      freeTreeFit(radau, started.session);
+    }
+  });
+
   it("rejects what the C tree can't run, naming the condition and the reason", () => {
     const iso = isomer();
     const assigned = isomer();
@@ -287,19 +374,6 @@ describe("buildTreeFit", () => {
           kind: "protocol",
           steps: [{ duration: "2 * param.kf + init.A", set: {} }],
         },
-      },
-    };
-    const readd: Record<string, Scenario> = {
-      readd: {
-        edits: [{ clampVariable: "A", to: 1 }],
-        stages: [
-          { simulate: { kind: "timeCourse", tEval: [0, 1] } },
-          {
-            edits: [{ parameterToAssignment: "kr", to: "0.1" }],
-            simulate: { kind: "timeCourse", tEval: [0, 1] },
-          },
-          { simulate: { kind: "timeCourse", tEval: [0, 1] } },
-        ],
       },
     };
     const data = { time: [1], values: { B: [0.5] } };
@@ -329,13 +403,6 @@ describe("buildTreeFit", () => {
           data,
         },
         {
-          name: "readd",
-          model: iso,
-          scenario: "readd",
-          scenarios: readd,
-          data: { time: [0, 1, 2, 3], values: { B: [1, 1, 1, 1] } },
-        },
-        {
           name: "rows",
           model: iso,
           scenario: "staged",
@@ -360,7 +427,6 @@ describe("buildTreeFit", () => {
     expect(why.assigned).toMatch(/initial assignments/);
     expect(why.initial).toMatch(/initial values are fitted \(kr\)/);
     expect(why.moving).toMatch(/a step duration reads "init.A"/);
-    expect(why.readd).toMatch(/adds back the fitted parameters "kr"/);
     expect(why.rows).toMatch(/2 rows don't map onto the run's 3 rows/);
     expect(why.missing).toMatch(/no "C"/);
     expect(treeFitUnsupported(assigned)).toBe(

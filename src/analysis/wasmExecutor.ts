@@ -59,25 +59,6 @@ function plainIds(exprs: Base[]): Base[] {
 }
 
 /**
- * Throws if a switch to a structure with parameters `parNames` (sources
- * `srcP`, -1: added at its default) adds back a parameter θ feeds (`fed`):
- * its default would be θ's start, as C writes θ into the roots only (MxlPy
- * refuses it too).
- */
-export function checkAddedBack(
-  parNames: string[],
-  srcP: number[],
-  fed: ReadonlySet<string | null>,
-): void {
-  const back = parNames.filter((k, q) => srcP[q] < 0 && fed.has(k));
-  if (back.length > 0) {
-    throw new Error(
-      `an edit adds back the fitted parameters ${back.map((k) => `"${k}"`).join(", ")}`,
-    );
-  }
-}
-
-/**
  * Per model of `segment`, the parameter each θ (`segment.wrt`) feeds: its
  * own name, null where the model has none.
  */
@@ -95,7 +76,8 @@ export function wrtFeeds(segment: Segment): Array<Array<string | null>> {
  * - `fit`: a tree fit over `Segment.wrt`: every model carries its
  *   sensitivity functions, its parameter directions the parameters θ feeds,
  *   in θ's order, so `aug_direct` applies where θ feeds one of its
- *   parameters each; a switch's added names get dp/dθ rows of 0.
+ *   parameters each; a switch's added parameter θ feeds gets its unit row
+ *   (C writes θ into its default, as into the roots), other added names 0.
  * - `forward`: a forward analysis over `Segment.wrt`, as MxlPy's
  *   `run_forward`: directions per model (`Segment.directions`, then
  *   `switched_wrt`), a switch's added names their default rows
@@ -235,7 +217,6 @@ export function lowerSegment(
       model,
       varIdx: new Map(varNames[m].map((k, i) => [k, i])),
       parIdx: new Map(parNames[m].map((k, i) => [k, i])),
-      fed: new Set(feeds[m] ?? []),
       wire,
     };
   });
@@ -442,12 +423,15 @@ export function lowerSegment(
           }
           let rows: number[][] = [];
           if (fit) {
-            // a constant default; one θ feeds would take θ's start value, as
-            // C writes θ into the roots only (MxlPy refuses it too)
-            checkAddedBack(tp, o.srcP, target.fed);
-            rows = [...addedX, ...addedP].map(() =>
-              new Array<number>(nWrt).fill(0),
-            );
+            // θ feeds a fitted name wherever a structure has it (fit_tree.h):
+            // C replaces its default by θ, with the unit row
+            rows = [
+              ...addedX.map(() => new Array<number>(nWrt).fill(0)),
+              ...addedP.map((q) => {
+                const r = feeds[o.model].indexOf(q);
+                return r < 0 ? new Array<number>(nWrt).fill(0) : unit(r);
+              }),
+            ];
           } else if (forward) {
             rows = [
               ...addedX.map((x) => initialRow(target.model, x, wrt)),

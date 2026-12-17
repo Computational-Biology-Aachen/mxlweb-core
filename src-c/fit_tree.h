@@ -37,7 +37,9 @@ typedef int (*HostExpFn)(int exp, int n_theta, const double *theta, int want_jac
  * Copies everything. handles: the models (node_model indexes them). Roots start from
  * root_x / root_p (concatenated per root, each root's model's sizes); θ is written into
  * each root's p at theta_idx[model * n_theta + r] (-1: the model has no such parameter),
- * and dp/dθ starts as that selection. target_index[model * n_targets + t]: the state
+ * and dp/dθ starts as that selection. A fitted parameter a SWITCH adds (src_p = -1) is at θ
+ * there too, with its unit row, whatever value and row the wire's dargs give it; a SET
+ * overrides θ from then on. target_index[model * n_targets + t]: the state
  * (TARGET_STATE) or derived output (TARGET_DERIVED, the model's derived function) of
  * target t, -1 if the model has none. A row is read in the model of the op that recorded
  * it (ot_models_of: a SWITCH changes it within a node); a target its model lacks is skipped
