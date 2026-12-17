@@ -6,7 +6,7 @@
  * shifts and output offsets are computed here, so executors only integrate.
  * Internal: not exported from `./analysis`.
  */
-import type { Base } from "../mathml/index.js";
+import { Base } from "../mathml/index.js";
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import {
   applySet,
@@ -422,7 +422,11 @@ export function initialValuesAt(
   const changed = [...parameters].filter(
     ([k, v]) => s.defaults.parameters.get(k) !== v,
   );
-  if (changed.length === 0) return new Map(s.defaults.variables);
+  // plain numbers don't depend on the parameters: a sweep's points share them
+  const assigned = [...s.model.variables.values()].some(
+    (v) => v.value instanceof Base,
+  );
+  if (changed.length === 0 || !assigned) return new Map(s.defaults.variables);
   const m = s.model.clone();
   for (const [k, v] of changed) setParameterValue(m, k, v);
   return zip(s.varNames, m.resolveInitialValues());

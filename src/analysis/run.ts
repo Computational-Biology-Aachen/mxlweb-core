@@ -13,7 +13,7 @@ import { eigenvalues } from "./eigen.js";
 import { expandScans, MCA_DEFAULTS, radau5Tolerances } from "./helpers.js";
 import { executeTrees, type ScenarioOutcome } from "./host.js";
 import { evalColumn, OPS, type Frame } from "./ops.js";
-import { parameterValues, setParameterValue } from "./pieces.js";
+import { parameterValues, setParameterValue, stableKey } from "./pieces.js";
 import { bindDurations, lower } from "./tree.js";
 import type {
   Mca,
@@ -135,9 +135,9 @@ function buildScenario<M extends ValidationModel>(
   base: M,
   scenario: Scenario,
   data: Validation["data"],
+  { params, init } = baseValues(base),
 ) {
   const model = base.clone() as M;
-  const { params, init } = baseValues(base);
 
   for (const [id, v] of Object.entries(scenario.parameters ?? {})) {
     setParameterValue(model, id, scenarioValue(v, params, init));
@@ -157,18 +157,25 @@ function buildScenario<M extends ValidationModel>(
 type Fn = (time: number, y: number[], pars: number[]) => number[];
 const compile = <T>(src: string) => new Function(`return (${src})`)() as T;
 
-/** A steady-state model's assignments at its parameters, as a one-row frame. */
-function evaluateAssignments(model: SteadyStateModelBuilder): Frame {
+/**
+ * A steady-state model's assignments, compiled: a one-row frame at the values
+ * of `model` or of any model of its structure (the same edits).
+ */
+function assignmentsEvaluator(
+  model: SteadyStateModelBuilder,
+): (at: SteadyStateModelBuilder) => Frame {
   const names = model.derivedNames();
   const { allDerived, selectDerived } = model.buildJsDerived(names);
-  const row = compile<(all: number[]) => number[]>(selectDerived)(
-    compile<Fn>(allDerived)(0, [], model.resolveAllAddressableValues()),
-  );
-  const frame: Frame = { time: [0] };
-  names.forEach((name, j) => {
-    frame[name] = [row[j]];
-  });
-  return frame;
+  const all = compile<Fn>(allDerived);
+  const select = compile<(all: number[]) => number[]>(selectDerived);
+  return (at) => {
+    const row = select(all(0, [], at.resolveAllAddressableValues()));
+    const frame: Frame = { time: [0] };
+    names.forEach((name, j) => {
+      frame[name] = [row[j]];
+    });
+    return frame;
+  };
 }
 
 /** A model's rhs and derived values at any state, without integrating. */
@@ -345,12 +352,15 @@ async function runScenarios(
   options: RunOptions,
 ): Promise<ScenarioState[]> {
   const ids = Object.keys(validation.scenarios);
-  const { params, init } = baseValues(base);
+  const values = baseValues(base);
+  const { params, init } = values;
   const protocolOf = (s: Scenario): ProtocolStep[] | undefined => {
     const sim = s.stages ? undefined : (s.simulate ?? validation.simulate);
     return sim?.kind === "protocol" ? (sim.steps as ProtocolStep[]) : undefined;
   };
   if (base instanceof SteadyStateModelBuilder) {
+    // compiled once per edit list: a sweep's points differ in values only
+    const compiled = new Map<string, ReturnType<typeof assignmentsEvaluator>>();
     return ids.map((id) => {
       const scenario = validation.scenarios[id];
       const sim = scenario.simulate ?? validation.simulate;
@@ -364,10 +374,16 @@ async function runScenarios(
           `${id}: a steady-state model only takes a steadyState simulation`,
         );
       }
-      const { model } = buildScenario(base, scenario, validation.data);
+      const { model } = buildScenario(base, scenario, validation.data, values);
+      const key = stableKey(scenario.edits ?? []);
+      let evaluateAt = compiled.get(key);
+      if (!evaluateAt) {
+        evaluateAt = assignmentsEvaluator(model);
+        compiled.set(key, evaluateAt);
+      }
       options.onProgress?.(ids.indexOf(id) + 1, ids.length);
       return {
-        frame: evaluateAssignments(model),
+        frame: evaluateAt(model),
         ops: {},
         protocol: undefined,
         params,
