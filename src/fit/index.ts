@@ -22,6 +22,7 @@ export {
   type ProtocolPreset,
 } from "./FitProtocolEditor.svelte";
 export { default as SimErrDisplay } from "./SimErrDisplay.svelte";
+export * from "./columnMapping";
 export * from "./curriculum";
 export * from "./curriculumRunner";
 export * from "./fitConfig";

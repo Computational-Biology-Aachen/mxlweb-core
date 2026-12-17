@@ -32,6 +32,15 @@
     nnBlockSpec,
     type ModelBuilderBase,
   } from "../index";
+  import {
+    autoMapColumns,
+    candidateTargets,
+    conditionParameters,
+    mapCondition,
+    mapTarget,
+    unmapColumn,
+    type ColumnMapping,
+  } from "./columnMapping";
   import { parseCsvFile, type ParsedCsv } from "./csvParse";
   import {
     defaultCurriculum,
@@ -184,82 +193,47 @@
   let ssTol = $state(1e-6);
   let ssTMax = $state(1e6);
 
-  let parameterNames = $derived(
-    [...model.parameters.keys()].filter(
-      (id) => !model.nnBlockScaleParameterNames().has(id),
-    ),
-  );
+  let parameterNames = $derived(conditionParameters(model));
 
   // Candidate fit targets: state variables + derived quantities — the same
   // source TimeCourse.svelte uses for its "select derived" UI.
-  let candidateKeys = $derived([
-    ...model.getNames().map((key) => ({ key, kind: "state" as const })),
-    ...[...model.sortDependencies(), ...model.sortReadoutDependencies()].map(
-      (key) => ({ key, kind: "derived" as const }),
-    ),
-  ]);
+  let candidateKeys = $derived(candidateTargets(model));
 
-  function autoMapColumns() {
-    if (!csv) return;
-    if (isSteadyState) {
-      timeColumn = undefined;
-    } else if (timeColumn === undefined) {
-      const guess = csv.headers.find((h) => /^t(ime)?$/i.test(h));
-      timeColumn = guess ?? csv.headers[0];
-    }
-    const displayNames = model.getDisplayNames();
-    const matches = (key: string, header: string) =>
-      key.toLowerCase() === header.toLowerCase() ||
-      (displayNames.get(key) ?? "").toLowerCase() === header.toLowerCase();
-    const mapped: FitTargetMapping[] = [];
-    const conditions: FitConditionMapping[] = [];
-    for (const header of csv.headers) {
-      if (header === timeColumn) continue;
-      const match = candidateKeys.find(({ key }) => matches(key, header));
-      if (match) {
-        mapped.push({ column: header, key: match.key, kind: match.kind });
-        continue;
-      }
-      // Only a steady-state row has per-row parameter values; in a time
-      // course a parameter-named column is just unmapped.
-      const parameter = isSteadyState
-        ? parameterNames.find((id) => matches(id, header))
-        : undefined;
-      if (parameter) conditions.push({ column: header, parameter });
-    }
-    targets = mapped;
-    conditionColumns = conditions;
+  function setMapping(mapping: ColumnMapping) {
+    ({ timeColumn, targets, conditionColumns } = mapping);
+  }
+
+  function autoMap() {
+    if (csv) setMapping(autoMapColumns(csv, model, isSteadyState, timeColumn));
   }
 
   function setDataKind(kind: FitDataKind) {
     dataKind = kind;
     trajectory = { time: [], values: [] };
     predictions = null;
-    autoMapColumns();
+    autoMap();
   }
 
   function setTargetColumn(column: string, key: string) {
     const match = candidateKeys.find((c) => c.key === key);
-    if (!match) return;
-    // A key can only be mapped from one column at a time — remapping it here
-    // implicitly un-maps whichever other column previously used it, rather
-    // than silently duplicating a residual row for the same model quantity.
-    const rest = targets.filter((t) => t.column !== column && t.key !== key);
-    targets = [...rest, { column, key, kind: match.kind }];
-    conditionColumns = conditionColumns.filter((c) => c.column !== column);
+    if (match)
+      setMapping(
+        mapTarget({ timeColumn, targets, conditionColumns }, column, match),
+      );
   }
 
   function setConditionColumn(column: string, parameter: string) {
-    const rest = conditionColumns.filter(
-      (c) => c.column !== column && c.parameter !== parameter,
+    setMapping(
+      mapCondition(
+        { timeColumn, targets, conditionColumns },
+        column,
+        parameter,
+      ),
     );
-    conditionColumns = [...rest, { column, parameter }];
-    targets = targets.filter((t) => t.column !== column);
   }
 
-  function unmapColumn(column: string) {
-    targets = targets.filter((t) => t.column !== column);
-    conditionColumns = conditionColumns.filter((c) => c.column !== column);
+  function unmap(column: string) {
+    setMapping(unmapColumn({ timeColumn, targets, conditionColumns }, column));
   }
 
   // Overrides win over fitted values (FitExperiment's doc comment) — so a
@@ -304,7 +278,7 @@
     if (!file) return;
     try {
       csv = await parseCsvFile(file);
-      autoMapColumns();
+      autoMap();
     } catch (e) {
       fileError = e instanceof Error ? e.message : "Failed to parse file";
     }
@@ -496,7 +470,7 @@
     if (!preset) return;
     dataKind = preset.dataKind ?? "timeCourse";
     csv = preset.csv;
-    autoMapColumns();
+    autoMap();
     for (const id of preset.fit ?? []) updateParamRow(id, { fit: true });
   });
 
@@ -1980,7 +1954,7 @@
                           : ""}
                       onchange={(e) => {
                         const value = (e.target as HTMLSelectElement).value;
-                        if (value === "") unmapColumn(header);
+                        if (value === "") unmap(header);
                         else if (value.startsWith("param:"))
                           setConditionColumn(header, value.slice(6));
                         else setTargetColumn(header, value.slice(7));
@@ -2007,7 +1981,7 @@
                       value={mapping?.key ?? ""}
                       onchange={(e) => {
                         const value = (e.target as HTMLSelectElement).value;
-                        if (value === "") unmapColumn(header);
+                        if (value === "") unmap(header);
                         else setTargetColumn(header, value);
                       }}
                     >

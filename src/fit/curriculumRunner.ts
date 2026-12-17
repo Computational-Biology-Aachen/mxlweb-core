@@ -95,6 +95,19 @@ export type CurriculumRunHandlers = {
 
 export type CurriculumRunHandle = { cancel: () => void };
 
+/** What the chunk / retry loop fits: how to start a session at `pars`. */
+export type FitSource = {
+  /** The data's time range, which stage cutoffs resolve against. */
+  tStart: number;
+  tEnd: number;
+  /** The FIT_INIT payload from `pars`, on the data up to `cutoffT`. */
+  init: (
+    pars: number[],
+    settings: CurriculumRunSettings,
+    cutoffT: number,
+  ) => Parameters<FitSession["init"]>[0];
+};
+
 export function runCurriculumFit(
   config: FitConfig,
   initialPars: number[],
@@ -102,9 +115,30 @@ export function runCurriculumFit(
   getSettings: () => CurriculumRunSettings,
   handlers: CurriculumRunHandlers,
 ): CurriculumRunHandle {
-  // A steady-state fit has no time axis: every stage covers all the data.
-  const tEnd = config.sortedT[config.sortedT.length - 1] ?? Infinity;
-  const minT = config.sortedT[0] ?? 0;
+  return runFitSource(
+    {
+      // A steady-state fit has no time axis: every stage covers all the data.
+      tStart: config.sortedT[0] ?? 0,
+      tEnd: config.sortedT[config.sortedT.length - 1] ?? Infinity,
+      init: (pars, settings, cutoffT) =>
+        truncatedFitInitPayload(config, pars, settings, cutoffT),
+    },
+    initialPars,
+    stages,
+    getSettings,
+    handlers,
+  );
+}
+
+/** {@link runCurriculumFit} over any {@link FitSource}. */
+export function runFitSource(
+  source: FitSource,
+  initialPars: number[],
+  stages: CurriculumStage[],
+  getSettings: () => CurriculumRunSettings,
+  handlers: CurriculumRunHandlers,
+): CurriculumRunHandle {
+  const { tStart: minT, tEnd } = source;
   const rng = mulberry32(Math.floor(Math.random() * 2 ** 31));
 
   const session = new FitSession();
@@ -149,7 +183,7 @@ export function runCurriculumFit(
   ) {
     lastGoodPars = pars;
     const cutoffT = resolveCutoffT(stages[index], tEnd, minT);
-    const payload = truncatedFitInitPayload(config, pars, settings, cutoffT);
+    const payload = source.init(pars, settings, cutoffT);
     if (!first) session.free();
     session.init(payload);
   }
