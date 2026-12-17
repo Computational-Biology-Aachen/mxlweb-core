@@ -70,7 +70,10 @@ export interface SensitivityOptions {
     tMax: number;
     criterion?: "windows" | "rhs";
   };
-  /** Forward: the derived values the rows carry (`TreeResult.rowDerived`), in every structure that has them. */
+  /**
+   * The derived values the rows carry (forward: `TreeResult.rowDerived`) or
+   * cotangents weight (adjoint), in every structure that has them.
+   */
   derived?: string[];
 }
 

@@ -79,9 +79,10 @@ export interface TreeModel {
   /** Forward sensitivities (op_tree.h `OtModel`); the op-tree fit needs them. */
   sens?: TreeModelSens;
   /**
-   * Derived fit targets: `buildWatDerived(names)`, its gradient [d/dx, d/dp]
-   * per output and (`buildWatDerivedDt`; a taped run with moving output
-   * offsets) its ∂/∂time, left out if none reads time.
+   * Derived values of the recorded rows (a fit's targets, forward rows, what
+   * cotangents weight): `buildWatDerived(names)`, its gradient [d/dx, d/dp]
+   * per output and (`buildWatDerivedDt`; forward and taped runs, whose output
+   * offsets may move) its ∂/∂time, left out if none reads time.
    */
   derived?: { n: number; wat: string; gradWat: string; dtWat?: string };
   /** What taped runs (treeAdjoint.ts) need besides; derived values there need `derived` too. */

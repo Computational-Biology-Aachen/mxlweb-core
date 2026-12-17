@@ -358,6 +358,8 @@ export function buildTreeFit(
   // moving conditions: host experiments, after the tree's
   const hosts: TreeFitHost[] = [];
   const hostConditions: number[] = [];
+  // the models their edits make: no C model of the tree, but θ may feed them
+  const hostModels: ModelBuilderBase[] = [];
 
   conditions.forEach((c, ci) => {
     const name = c.name ?? c.scenario;
@@ -373,14 +375,16 @@ export function buildTreeFit(
       );
       const reads = durationReads(chainScenarios, options.simulate);
       if ([...reads].some((k) => fitted.has(k))) {
-        // its structures join the tree's models: jacobian_init_tree needs a
-        // model handle, also for a fit of moving conditions alone, and a
-        // fitted name may be a parameter only an edit adds
+        // jacobian_init_tree needs a model handle, also for a fit of moving
+        // conditions alone
         structureFor(c)([]);
+        // a fitted name may be a parameter only an edit adds; the host
+        // compiles the edited models itself
         for (const s of Object.values(chainScenarios)) {
-          const own = s.edits ?? [];
           for (const stage of s.stages ?? [{ edits: [] }]) {
-            structureFor(c)([...own, ...(stage.edits ?? [])]);
+            const edits = [...(s.edits ?? []), ...(stage.edits ?? [])];
+            if (edits.length === 0) continue;
+            hostModels.push(editedModel(c.model, edits, c.modelData));
           }
         }
         const file = c.model.buildDataFile();
@@ -555,10 +559,12 @@ export function buildTreeFit(
       if (!c) {
         // only an edit adds it: that structure's default
         const s = structures.find((x) => x.defaults.parameters.has(k));
-        return s?.defaults.parameters.get(k) ?? NaN;
+        if (s) return s.defaults.parameters.get(k)!;
       }
-      const names = c.model.getParameterNames();
-      return c.model.resolveParameters()[names.indexOf(k)];
+      const model =
+        c?.model ?? hostModels.find((x) => x.getParameterNames().includes(k));
+      if (!model) return NaN;
+      return model.resolveParameters()[model.getParameterNames().indexOf(k)];
     });
   // each host's lowering at θ0, before its forward runs
   for (const [i, h] of hosts.entries()) {
@@ -656,7 +662,11 @@ export function buildTreeFit(
     wrt: theta,
   };
   const feeds = wrtFeeds(segment);
-  const unfed = theta.filter((_, r) => feeds.every((f) => f[r] === null));
+  const unfed = theta.filter(
+    (k, r) =>
+      feeds.every((f) => f[r] === null) &&
+      !hostModels.some((m) => m.getParameterNames().includes(k)),
+  );
   if (unfed.length > 0) {
     throw new Error(`Fitted names no model has: ${unfed.join(", ")}`);
   }

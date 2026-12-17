@@ -24,6 +24,7 @@ import {
   compileModelNode,
   loadRadauNode,
 } from "../../src/backends/wasm/nodeLoader.js";
+import { runTree } from "../../src/backends/wasm/opTree.js";
 import { runTreeAdjoint } from "../../src/backends/wasm/treeAdjoint.js";
 import type { EmscriptenModule } from "../../src/backends/wasm/wasmLoader.js";
 import type { WorkerPool } from "../../src/workers/workerPool.js";
@@ -287,6 +288,37 @@ describe("adjointGradient", () => {
       Math.max(...gradient.map((g, i) => Math.abs(g - fd[i]))) /
       Math.max(...fd.map(Math.abs));
     expect(err).toBeLessThan(1e-6);
+  });
+
+  it("takes the rows of a root's sets at the parameters before them, forward", async () => {
+    // z(0) = k, and k doubles: dz(0)/dk is 1, not 2
+    const model = buildModel({
+      variables: { z: { rhs: "-0.3 * k * z", initial: 0.3 } },
+      parameters: { k: 1.5 },
+      fns: {},
+    });
+    const [{ result }] = await forwardChain(
+      {
+        s: {
+          initial: { z: "param.k" },
+          parameters: { k: "2 * param.k" },
+          simulate: { kind: "timeCourse", tEval: [0, 1] },
+        },
+      },
+      "s",
+      ["k"],
+      {
+        modelFor: (edits: ModelEdit[]) => editedModel(model, edits, undefined),
+        solver: { method: "radau5", rtol: 1e-11, atol: 1e-13 },
+        runTree: (req) =>
+          runTree(mod, req, (wat) => compileModelNode(wat, mod)),
+      },
+    );
+    // z(t) = k exp(-0.6 k t)
+    const want = [1, (1 - 0.6 * 1.5) * Math.exp(-0.6 * 1.5)];
+    want.forEach((w, i) => {
+      expect(Math.abs(result.rowS![i] - w) / Math.abs(w)).toBeLessThan(1e-6);
+    });
   });
 
   it("sums the roots' pullbacks", async () => {
