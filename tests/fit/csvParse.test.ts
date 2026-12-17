@@ -9,6 +9,11 @@ describe("parseCsvFile", () => {
     expect(csv.rowCount).toBe(2);
   });
 
+  it("reads an empty cell as missing, not as 0", async () => {
+    const csv = await parseCsvFile("time,A\n0,1\n1,\n2, \n3,0\n");
+    expect(csv.columns.A).toEqual([1, NaN, NaN, 0]);
+  });
+
   it("keeps ordinary headers untouched", async () => {
     const csv = await parseCsvFile("time,A\n0,1\n");
     expect(csv.headers).toEqual(["time", "A"]);
