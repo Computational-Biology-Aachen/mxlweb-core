@@ -209,6 +209,29 @@ describe("buildFitConfig: protocols", () => {
     expect(payload.parNames).toEqual(["k", "u"]);
   });
 
+  it("keeps a value a later segment leaves out, as the simulations do", () => {
+    const result = build({
+      dataKind: "protocol",
+      protocol: [
+        { t_end: 1, u: 3 },
+        { t_end: 2, k: 2 },
+        { t_end: 3, u: 0 },
+      ],
+    });
+    if (!result.ok) throw new Error(result.error);
+    const [experiment] = fitInitPayload(result.config, [0.5, 1], {
+      targetResidualNorm: 0,
+      progressUpdateInterval: 5,
+    }).experiments;
+    expect(experiment).toMatchObject({
+      protocol: [
+        { t_end: 1, u: 3 },
+        { t_end: 2, u: 3, k: 2 },
+        { t_end: 3, u: 0, k: 2 },
+      ],
+    });
+  });
+
   it("rejects data past the protocol's end, unknown keys, and a missing protocol", () => {
     expect(
       build({ dataKind: "protocol", protocol: [{ t_end: 1, u: 1 }] }).ok,

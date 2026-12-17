@@ -432,6 +432,18 @@ export function truncateProtocol(
   return out;
 }
 
+/** `protocol` with every segment carrying the parameters set so far: the C fit
+ * resets a parameter its segment doesn't set to the trial value, while the
+ * simulations (and so the preview) keep the previous segment's. */
+function carriedProtocol(protocol: ProtocolStep[]): ProtocolStep[] {
+  let carried = {};
+  return protocol.map((step) => {
+    const next = { ...carried, ...step };
+    carried = next;
+    return next;
+  });
+}
+
 /** Per-kind experiment list for {@link FlatFitInitRequest.experiments}. */
 function experimentsOf(config: FitConfig): FitExperiment[] {
   if (config.kind === "steadyState") {
@@ -446,7 +458,10 @@ function experimentsOf(config: FitConfig): FitExperiment[] {
       kind: "timeCourse",
       dataT: config.sortedT,
       dataY: config.fitTargetsList.flatMap((t) => t.values),
-      protocol: config.kind === "protocol" ? config.protocol : undefined,
+      protocol:
+        config.kind === "protocol" && config.protocol
+          ? carriedProtocol(config.protocol)
+          : undefined,
     },
   ];
 }
