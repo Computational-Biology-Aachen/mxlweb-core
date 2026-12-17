@@ -373,9 +373,16 @@ export function buildTreeFit(
       );
       const reads = durationReads(chainScenarios, options.simulate);
       if ([...reads].some((k) => fitted.has(k))) {
-        // its base structure joins the tree's models: jacobian_init_tree
-        // needs a model handle, also for a fit of moving conditions alone
+        // its structures join the tree's models: jacobian_init_tree needs a
+        // model handle, also for a fit of moving conditions alone, and a
+        // fitted name may be a parameter only an edit adds
         structureFor(c)([]);
+        for (const s of Object.values(chainScenarios)) {
+          const own = s.edits ?? [];
+          for (const stage of s.stages ?? [{ edits: [] }]) {
+            structureFor(c)([...own, ...(stage.edits ?? [])]);
+          }
+        }
         const file = c.model.buildDataFile();
         hostConditions.push(ci);
         hosts.push({

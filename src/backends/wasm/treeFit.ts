@@ -199,13 +199,19 @@ async function startHosts(
     for (const h of models.values()) h.release();
     models.clear();
   };
-  const handlesOf = (req: TreeRequest) =>
-    req.models.map((m) => {
+  const run = (req: TreeRequest) => {
+    const own = req.models.map((m) => {
       const h = models.get(JSON.stringify(m));
       if (!h) throw new Error("a model its start didn't compile");
-      return h.handles[0];
+      return h;
     });
-  const run = (req: TreeRequest) => runTreeOn(mod, req, handlesOf(req));
+    return runTreeOn(
+      mod,
+      req,
+      own.map((h) => h.handles[0]),
+      own.map((h) => h.derived[0]),
+    );
+  };
   const conditions = (wire.hosts ?? []).map(
     (h) => new HostCondition(h, wire.thetaNames),
   );

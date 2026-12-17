@@ -13,7 +13,10 @@
  * - a host evaluation throwing mid-fit is a rejected step (the fit still
  *   converges), a trap in its nested run fails the fit;
  * - a steady pre-run solved with the fit's ssTol / ssTMax / ssCriterion, as a
- *   tree node.
+ *   tree node;
+ * - derived targets (also after a moving end and across a switch) and a
+ *   fitted parameter only an edit adds: their Jacobian against central
+ *   differences and MxlPy's, and a fit.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -457,5 +460,254 @@ describe("moving conditions as host experiments", () => {
     const c = await rows({ ...settings, ssCriterion: "rhs" });
     expect(maxRelative(c.host, windows.host)).toBeGreaterThan(1e-4);
     expect(maxRelative(c.host, c.tree)).toBeLessThan(1e-8);
+  });
+
+  describe("derived targets and parameters an edit adds", () => {
+    /** The pulse with its outflow and an output of the model's time as derived values. */
+    const rich = () =>
+      new KineticModelBuilder()
+        .addParameter("k", { value: TRUTH.k })
+        .addParameter("u", { value: 0 })
+        .addParameter("tau", { value: TRUTH.tau })
+        .addVariable("x", { value: 4 })
+        .addAssignment("loss", { fn: parseExpression("k * x") })
+        .addAssignment("wave", {
+          fn: parseExpression("x * sin(3 * time) + k * u"),
+        })
+        .addReaction("inflow", {
+          fn: new Name("u"),
+          stoichiometry: [{ name: "x", value: new Num(1) }],
+        })
+        .addReaction("outflow", {
+          fn: new Name("loss"),
+          stoichiometry: [{ name: "x", value: new Num(-1) }],
+        });
+    const COLUMNS = ["x", "loss", "wave"];
+    const zeros = (time: number[], columns = COLUMNS) => ({
+      time,
+      values: Object.fromEntries(columns.map((c) => [c, time.map(() => 0)])),
+    });
+    const lead: Record<string, Scenario> = {
+      lead: {
+        simulate: {
+          kind: "protocol",
+          steps: [{ duration: "param.tau", set: { u: 1 } }],
+        },
+      },
+      after: {
+        from: "lead",
+        parameters: { u: 0.3 },
+        simulate: { kind: "timeCourse", tEval: [0, 1] },
+      },
+    };
+    // the switch moves within the first stage, whose end is fixed at 2; the
+    // second stage's edit adds `leak`
+    const staged: Record<string, Scenario> = {
+      staged: {
+        stages: [
+          {
+            simulate: {
+              kind: "protocol",
+              tEval: [0.5, 1, 1.75, 2],
+              steps: [
+                { duration: "param.tau", set: { u: 1 } },
+                { duration: "2 - param.tau", set: { u: 0 } },
+              ],
+            },
+          },
+          {
+            edits: [
+              { addParameter: "leak", value: 0.4 },
+              { setAssignment: "loss", to: "(k + leak) * x" },
+            ],
+            simulate: { kind: "timeCourse", tEval: [0, 0.5, 1] },
+          },
+        ],
+      },
+    };
+    const cases: Array<{
+      name: string;
+      scenario: string;
+      scenarios: Record<string, Scenario>;
+      time: number[];
+      names: string[];
+      theta: number[];
+    }> = [
+      {
+        name: "in a moving run",
+        scenario: "pulse",
+        scenarios: { pulse: protocol("param.tau") },
+        time: TIMES,
+        names: ["k", "tau"],
+        theta: [0.7, 1.45],
+      },
+      {
+        name: "in a `from` child after a moving end (reads time)",
+        scenario: "after",
+        scenarios: lead,
+        time: [2.3, 2.6, 3.1, 4],
+        names: ["k", "tau"],
+        theta: [0.7, 1.45],
+      },
+      {
+        name: "across a switch whose edit adds a fitted parameter",
+        scenario: "staged",
+        scenarios: staged,
+        time: [0.5, 1, 1.75, 2, 2.5, 3],
+        names: ["k", "tau", "leak"],
+        theta: [0.7, 1.45, 0.55],
+      },
+    ];
+    const wireOf = (c: (typeof cases)[number]) =>
+      build(
+        [
+          {
+            name: c.name,
+            model: rich(),
+            scenario: c.scenario,
+            scenarios: c.scenarios,
+            data: zeros(c.time),
+          },
+        ],
+        { theta: c.names },
+      );
+
+    it.each(cases)("gives their Jacobian $name", async (c) => {
+      const wire = wireOf(c);
+      const host = new HostCondition(wire.hosts![0], wire.thetaNames);
+      const { res, jac } = await hostRowsAt(host, c.theta);
+      const n = c.time.length;
+      const m = n * COLUMNS.length;
+      // the data are 0: the rows are the values, loss = k x (+ leak x)
+      c.time.forEach((t, j) => {
+        const k = c.theta[0] + (c.theta.length > 2 && t > 2 ? c.theta[2] : 0);
+        expect(Math.abs(res[n + j] / (k * res[j]) - 1)).toBeLessThan(1e-12);
+      });
+      // fourth-order central differences: solver noise and truncation ~1e-7
+      const h = 5e-3;
+      for (let r = 0; r < c.theta.length; r++) {
+        const at = async (d: number) => {
+          const theta = c.theta.map((t, q) => (q === r ? t + d : t));
+          return (await hostRowsAt(host, theta)).res;
+        };
+        const [a, b] = [await at(h), await at(-h)];
+        const [a2, b2] = [await at(2 * h), await at(-2 * h)];
+        COLUMNS.forEach((col, i) => {
+          const fd = c.time.map((_, j) => {
+            const q = i * n + j;
+            return (8 * (a[q] - b[q]) - (a2[q] - b2[q])) / (12 * h);
+          });
+          const own = fd.map((d, j) => Math.abs(jac[r * m + i * n + j] - d));
+          // max |jac - fd| / max |fd|, per parameter and column
+          expect(
+            Math.max(...own) / Math.max(...fd.map(Math.abs)),
+            `d ${col} / d ${c.names[r]}`,
+          ).toBeLessThan(1e-6);
+        });
+      }
+    });
+
+    it("gives MxlPy's derivatives of derived values after a moving end", async () => {
+      // MxlPy _conditions.sensitivities (Native Radau, rtol 1e-10, atol 1e-12)
+      const mxlpy = {
+        loss: {
+          value: [
+            1.0458915019482742, 0.9046079001089695, 0.7260599859281966,
+            0.5269160554293616,
+          ],
+          k: [
+            -0.3561639900219249, -0.47008329231688784, -0.544292091367393,
+            -0.49410995426169735,
+          ],
+          tau: [
+            0.27026565745769104, 0.21907308395423483, 0.1543781929577259,
+            0.08222055989126309,
+          ],
+        },
+        wave: {
+          value: [
+            1.0432523725637228, -0.18226578629581766, -0.7980856127049389,
+            0.9471313103743854,
+          ],
+          k: [
+            -1.1741131864572993, 1.064222257063778, 2.4958353813657776,
+            -1.4442818138391678,
+          ],
+          tau: [
+            3.9359436750402343, 3.598975539388608, -0.9467768300887469,
+            -0.3424231853709303,
+          ],
+        },
+      };
+      const wire = wireOf(cases[1]);
+      const host = new HostCondition(wire.hosts![0], wire.thetaNames);
+      const { res, jac } = await hostRowsAt(host, cases[1].theta);
+      const close = (got: number[], want: number[]) =>
+        expect(
+          Math.max(...got.map((g, i) => Math.abs(g - want[i]))) /
+            Math.max(...want.map(Math.abs)),
+        ).toBeLessThan(1e-7);
+      const m = 4 * COLUMNS.length;
+      for (const [i, col] of [
+        [1, "loss"],
+        [2, "wave"],
+      ] as const) {
+        close(res.slice(4 * i, 4 * i + 4), mxlpy[col].value);
+        close(jac.slice(4 * i, 4 * i + 4), mxlpy[col].k);
+        close(jac.slice(m + 4 * i, m + 4 * i + 4), mxlpy[col].tau);
+      }
+    });
+
+    it("fits them in the C session", async () => {
+      const c = cases[2];
+      const truth = [TRUTH.k, TRUTH.tau, 0.4];
+      const wire = wireOf(c);
+      // θ0 defaults to the models' values, of `leak` the edit's
+      expect(wire.theta0).toEqual(truth);
+      const host = new HostCondition(wire.hosts![0], wire.thetaNames);
+      const { res } = await hostRowsAt(host, truth);
+      const n = c.time.length;
+      const data = {
+        time: c.time,
+        values: {
+          loss: res.slice(n, 2 * n),
+          wave: res.slice(2 * n, 3 * n),
+        },
+      };
+      const started = build(
+        [
+          {
+            name: "staged",
+            model: rich(),
+            scenario: "staged",
+            scenarios: staged,
+            data,
+          },
+        ],
+        { theta: c.names, theta0: [0.6, 1.2, 0.7] },
+      );
+      const { info, theta } = await fit(started);
+      expect(info).toBeGreaterThanOrEqual(1);
+      expect(info).toBeLessThanOrEqual(4);
+      expect(maxRelative(theta, truth)).toBeLessThan(1e-6);
+    });
+
+    it("rejects data of a column no recorded structure has", () => {
+      const b = buildTreeFit(
+        [
+          {
+            name: "moving",
+            model: rich(),
+            scenario: "pulse",
+            scenarios: { pulse: protocol("param.tau") },
+            data: { time: [1], values: { nope: [1] } },
+          },
+        ],
+        { theta: ["k", "tau"], solver: SOLVER },
+      );
+      expect(b.ok).toBe(false);
+      if (b.ok) return;
+      expect(b.rejected[0].reason).toBe(`the run's model has no "nope"`);
+    });
   });
 });

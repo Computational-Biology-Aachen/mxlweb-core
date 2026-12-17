@@ -118,9 +118,30 @@ export interface TreeModelSens {
   fnGradWats: string[];
 }
 
+/** A compiled function in op_tree.h's `DerivedFn` convention. */
+type DerivedFn = (
+  n: number,
+  t: number,
+  xPtr: number,
+  outPtr: number,
+  pPtr: number,
+) => void;
+
+/** A model's derived values, callable from the host ({@link runTreeOn}'s `rowDerived`). */
+export interface TreeDerivedFns {
+  n: number;
+  value: DerivedFn;
+  /** Per output [d/dx, d/dp]. */
+  grad: DerivedFn;
+  /** Their ∂/∂time; absent if none reads time. */
+  dt?: DerivedFn;
+}
+
 /** Registered model handles and their table slots; `release` frees both. */
 export interface TreeModelHandles {
   handles: number[];
+  /** Per model its derived values' functions, if it has any. */
+  derived: Array<TreeDerivedFns | undefined>;
   release(): void;
 }
 
@@ -136,19 +157,20 @@ export async function addTreeModels(
 ): Promise<TreeModelHandles> {
   const fnIdxs: number[] = [];
   const handles: number[] = [];
+  const derivedFns: TreeModelHandles["derived"] = [];
   const release = () => {
     for (const handle of handles.splice(0)) mod._ot_model_remove(handle);
     for (const idx of fnIdxs.splice(0)) mod.removeFunction(idx);
   };
-  const register = async (wat: string, sig = "vidiii") => {
+  const add = async (wat: string, sig = "vidiii") => {
     const instance = await compile(wat);
-    const idx = mod.addFunction(
-      instance.exports.fcn as (...args: unknown[]) => unknown,
-      sig,
-    );
+    const fn = instance.exports.fcn;
+    const idx = mod.addFunction(fn as (...args: unknown[]) => unknown, sig);
     fnIdxs.push(idx);
-    return idx;
+    return { idx, fn: fn as DerivedFn };
   };
+  const register = async (wat: string, sig?: string) =>
+    (await add(wat, sig)).idx;
   const { i32, f64, free } = heapArgs(mod);
   try {
     for (const m of models) {
@@ -162,8 +184,8 @@ export async function addTreeModels(
       const jac = m.adjoint ? await register(m.adjoint.jacWat) : 0;
       const direct = sens?.augDirectWat ? await register(sens.augDirectWat) : 0;
       const general = sens ? await register(sens.augGeneralWat) : 0;
-      const derived = m.derived ? await register(m.derived.wat) : 0;
-      const derivedGrad = m.derived ? await register(m.derived.gradWat) : 0;
+      const derived = m.derived ? await add(m.derived.wat) : undefined;
+      const derivedGrad = m.derived ? await add(m.derived.gradWat) : undefined;
       const link = sens?.link ?? m.adjoint?.link ?? [];
       const handle = mod._ot_model_add(
         m.nY,
@@ -180,16 +202,25 @@ export async function addTreeModels(
         i32(fns),
         gradWats ? i32(grads) : 0,
         m.derived?.n ?? 0,
-        derived,
-        derivedGrad,
+        derived?.idx ?? 0,
+        derivedGrad?.idx ?? 0,
       );
       if (handle < 0) {
         throw new Error(`ot_model_add refused the model (code ${handle})`);
       }
       handles.push(handle);
-      if (m.derived?.dtWat) {
-        mod._ot_model_set_derived_dt(handle, await register(m.derived.dtWat));
-      }
+      const dt = m.derived?.dtWat ? await add(m.derived.dtWat) : undefined;
+      if (dt) mod._ot_model_set_derived_dt(handle, dt.idx);
+      derivedFns.push(
+        m.derived && derived && derivedGrad
+          ? {
+              n: m.derived.n,
+              value: derived.fn,
+              grad: derivedGrad.fn,
+              ...(dt ? { dt: dt.fn } : {}),
+            }
+          : undefined,
+      );
       if (m.adjoint) {
         mod._ot_model_set_vjp(
           handle,
@@ -203,7 +234,7 @@ export async function addTreeModels(
   } finally {
     free();
   }
-  return { handles, release };
+  return { handles, derived: derivedFns, release };
 }
 
 /** One `ot_run_tree` call: a tree over `models` as op_tree.h's flat arrays. */
@@ -259,6 +290,16 @@ export interface TreeResult {
   p: number[];
   /** With sensitivities (`runTree`): each row's dx/dθ, nWrt rows of its nY (S[r nY + i]), concatenated. */
   rowS?: number[];
+  /** Each row's dp/dθ, nWrt rows of its nPars (P[r nPars + q]), concatenated; only on request (`readTreeResult`). */
+  rowP?: number[];
+  /**
+   * With sensitivities, per row of a model with derived values (`runTree`):
+   * the values, their gradients [d/dx, d/dp] per value, and their ∂/∂time
+   * (absent if none reads time), at the row's x, p and local time.
+   */
+  rowDerived?: Array<
+    { values: number[]; grads: number[]; dt?: number[] } | undefined
+  >;
   /** OT_OK, OT_SKIPPED or a negative failure code, per node. */
   status: number[];
   /**
@@ -312,23 +353,30 @@ export async function runTree(
   req: TreeRequest,
   compile: (wat: string) => Promise<WebAssembly.Instance>,
 ): Promise<TreeResult> {
-  const { handles, release } = await addTreeModels(mod, req.models, compile);
+  const { handles, derived, release } = await addTreeModels(
+    mod,
+    req.models,
+    compile,
+  );
   try {
-    return runTreeOn(mod, req, handles);
+    return runTreeOn(mod, req, handles, derived);
   } finally {
     release();
   }
 }
 
 /**
- * {@link runTree} on registered model handles (`handles[i]`: `req.models[i]`),
- * synchronously: a fit's host experiment runs it inside a C callback. The
- * result also carries each row's S (`rowS`) with `req.nWrt > 0`.
+ * {@link runTree} on registered model handles (`handles[i]`: `req.models[i]`,
+ * `derived[i]` its derived values), synchronously: a fit's host experiment
+ * runs it inside a C callback. With `req.nWrt > 0` the result also carries
+ * each row's S (`rowS`), and for models with derived values each row's P
+ * (`rowP`) and derived values (`rowDerived`).
  */
 export function runTreeOn(
   mod: EmscriptenModule,
   req: TreeRequest,
   handles: number[],
+  derived: TreeModelHandles["derived"] = [],
 ): TreeResult {
   const { i32, f64, free } = heapArgs(mod);
   try {
@@ -368,21 +416,67 @@ export function runTreeOn(
         `the op-tree executor refused the tree (${opTreeStatus(rc)})`,
       );
     }
-    return readTreeResult(mod, req, { sens: true });
+    const own = (req.nWrt ?? 0) > 0 && derived.some((d) => d !== undefined);
+    const result = readTreeResult(mod, req, { sens: true, rowP: own });
+    if (own) result.rowDerived = derivedRows(mod, req, result, derived);
+    return result;
   } finally {
     mod._ot_result_free();
     free();
   }
 }
 
+/** `TreeResult.rowDerived`: every row's derived values, evaluated on `mod`. */
+function derivedRows(
+  mod: EmscriptenModule,
+  req: TreeRequest,
+  result: TreeResult,
+  derived: TreeModelHandles["derived"],
+): NonNullable<TreeResult["rowDerived"]> {
+  const { f64, out, doubles, free } = heapArgs(mod);
+  try {
+    const { opModel } = modelsOf(req);
+    let xAt = 0;
+    let pAt = 0;
+    const xAll = f64(result.x);
+    const pAll = f64(result.p);
+    const size = Math.max(
+      ...req.models.map((m, i) => (derived[i]?.n ?? 0) * (m.nY + m.nPars)),
+    );
+    const ptr = out(size, 8);
+    return result.op.map((o, r) => {
+      const m = opModel[o];
+      const { nY, nPars } = req.models[m];
+      const x = xAll + 8 * xAt;
+      const p = pAll + 8 * pAt;
+      xAt += nY;
+      pAt += nPars;
+      const d = derived[m];
+      if (!d) return undefined;
+      const call = (fn: DerivedFn, n: number) => {
+        fn(nY, result.tLocal[r], x, ptr, p);
+        return doubles(ptr, n);
+      };
+      return {
+        values: call(d.value, d.n),
+        grads: call(d.grad, d.n * (nY + nPars)),
+        ...(d.dt ? { dt: call(d.dt, d.n) } : {}),
+      };
+    });
+  } finally {
+    free();
+  }
+}
+
 /**
  * The rows, statuses and checkpoints of the last `ot_run_tree` /
- * `ot_run_tree_taped` call of `req` on `mod`, copied out of its result buffer.
+ * `ot_run_tree_taped` call of `req` on `mod`, copied out of its result buffer
+ * (`sens`: with the rows' S, `rowP`: and their P).
  */
 export function readTreeResult(
   mod: EmscriptenModule,
   req: TreeRequest,
-  { sens = false }: { sens?: boolean } = {},
+  { sens = false, rowP = false }: { sens?: boolean; rowP?: boolean } = {},
 ): TreeResult {
   const { out, ints, doubles, free } = heapArgs(mod);
   try {
@@ -398,7 +492,17 @@ export function readTreeResult(
     const pPtr = out(np, 8);
     const nWrt = sens ? (req.nWrt ?? 0) : 0;
     const sPtr = nWrt > 0 ? out(nWrt * nx, 8) : 0;
-    mod._ot_result_get_rows(nodePtr, opPtr, tOutPtr, tPtr, xPtr, pPtr, sPtr, 0);
+    const PPtr = nWrt > 0 && rowP ? out(nWrt * np, 8) : 0;
+    mod._ot_result_get_rows(
+      nodePtr,
+      opPtr,
+      tOutPtr,
+      tPtr,
+      xPtr,
+      pPtr,
+      sPtr,
+      PPtr,
+    );
     const statusPtr = out(nNodes, 4);
     mod._ot_result_get_status(statusPtr);
     const checkpoints: TreeResult["checkpoints"] = {};
@@ -437,6 +541,7 @@ export function readTreeResult(
       x: doubles(xPtr, nx),
       p: doubles(pPtr, np),
       ...(nWrt > 0 ? { rowS: doubles(sPtr, nWrt * nx) } : {}),
+      ...(PPtr ? { rowP: doubles(PPtr, nWrt * np) } : {}),
       status: ints(statusPtr, nNodes),
       checkpoints,
     };

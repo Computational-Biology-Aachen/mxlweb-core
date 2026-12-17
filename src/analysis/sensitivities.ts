@@ -70,6 +70,26 @@ export interface SensitivityOptions {
     tMax: number;
     criterion?: "windows" | "rhs";
   };
+  /** Forward: the derived values the rows carry (`TreeResult.rowDerived`), in every structure that has them. */
+  derived?: string[];
+}
+
+/** The derived values of `names` that `model` has, in `names`' order. */
+export function ownDerived(model: ModelBuilderBase, names: string[]): string[] {
+  const own = new Set(model.derivedNames());
+  return names.filter((k) => own.has(k));
+}
+
+/** The structures of a chain's pieces: each piece's start and its switches' targets. */
+export function structuresOn(path: Piece[], byId: Structure[]): Structure[] {
+  return [
+    ...new Set(
+      path.flatMap((p) => [
+        p.structure,
+        ...p.ops.flatMap((o) => (o.op === "switch" ? [byId[o.model]] : [])),
+      ]),
+    ),
+  ];
 }
 
 /** The scenarios lowered with sensitivity grids and moving boundaries. */
@@ -125,15 +145,12 @@ export interface AdjointTree {
  */
 export function adjointTree(
   scenarios: Record<string, Scenario>,
-  opts: SensitivityOptions & { derived?: string[]; requestId?: string },
+  opts: SensitivityOptions & { requestId?: string },
 ): AdjointTree {
   const { rootPieces, structures } = sensitivityPieces(scenarios, opts);
   for (const p of rootPieces) p.start = rootStart(p);
   const { segment, order } = segmentOf(rootPieces, structures);
-  const derived = segment.models.map((m) => {
-    const own = new Set(m.derivedNames());
-    return (opts.derived ?? []).filter((k) => own.has(k));
-  });
+  const derived = segment.models.map((m) => ownDerived(m, opts.derived ?? []));
   const req = lowerSegment(segment, opts.requestId ?? "adjoint", {
     mode: "adjoint",
     derived,
@@ -414,7 +431,9 @@ function setWithRows(
  * per node of its `from` chain, each continuing from the previous call's
  * end (x, p, S, dp/dθ and the output offset's row). Only the last node is
  * recorded. The directions are θ's parameters and those the chain sets;
- * moving step boundaries are `opTau` rows. Throws where MxlPy runs the
+ * moving step boundaries are `opTau` rows. A parameter only an edit of the
+ * chain adds has zero seeds at the root and its unit row from the switch on.
+ * Throws where MxlPy runs the
  * scenario in Python (named), or for a failed node.
  */
 export async function forwardChain(
@@ -450,8 +469,12 @@ export function* forwardCalls(
     path.push(p);
   }
   const s0 = path[0].structure;
+  const reached = structuresOn(path, structures);
   for (const k of wrt) {
-    if (!s0.parNames.includes(k) && !s0.varNames.includes(k)) {
+    if (
+      !s0.varNames.includes(k) &&
+      !reached.some((s) => s.parNames.includes(k))
+    ) {
       throw new Error(`"${k}" is neither a parameter nor a variable`);
     }
   }
@@ -532,6 +555,7 @@ export function* forwardCalls(
     segment.directions = directions;
     const req = lowerSegment(segment, `forward-${p.node.id}`, {
       mode: "forward",
+      derived: segment.models.map((m) => ownDerived(m, opts.derived ?? [])),
     });
     const result = yield req;
     if (result.err) throw new Error(result.err.message);

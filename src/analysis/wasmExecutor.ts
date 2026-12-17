@@ -503,8 +503,10 @@ export function lowerSegment(
     const zero = new Array<number>(nWrt).fill(0);
     req.dargs.push(...(start ?? zero), ...(end ?? zero), ...(offset ?? zero));
   }
-  if (shifted) {
+  if (shifted || forward) {
     // derived values that read time: ∂h/∂t of rows whose run's start moves
+    // (always in a forward wire: a fit's host compiles its models once, so
+    // they must not depend on θ)
     models.forEach(({ model, wire }, m) => {
       const dtWat = wire.derived && model.buildWatDerivedDt(derived[m]);
       if (wire.derived && dtWat) wire.derived.dtWat = dtWat;

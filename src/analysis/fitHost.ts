@@ -7,7 +7,8 @@
  * bound (step ends, the observations' partition into ops, dτ/dθ rows) and run
  * as a forward-sensitivity analysis (`forwardCalls`) on the same wasm
  * instance, giving its residual rows and their Jacobian w.r.t. natural θ.
- * MxlPy's native host experiments are the reference.
+ * Targets are variables or derived values; θ may be parameters only an edit
+ * adds. MxlPy's native host experiments are the reference.
  *
  * {@link TreeFitHost} is the wire (structured-cloneable: the model travels as
  * `.mxl.json`), {@link HostCondition} its evaluator; backends/wasm/treeFit.ts
@@ -30,7 +31,12 @@ import {
   type StructureTable,
 } from "./pieces.js";
 import { editedModel } from "./run.js";
-import { forwardCalls } from "./sensitivities.js";
+import {
+  type ForwardCall,
+  forwardCalls,
+  ownDerived,
+  structuresOn,
+} from "./sensitivities.js";
 import { bindDurations, lower, type TreeNode } from "./tree.js";
 import type { ModelEdit, Scenario, Simulation } from "./types.js";
 
@@ -121,6 +127,9 @@ function memoCodegen<M extends ModelBuilderBase>(model: M): M {
     "buildJacobianWat",
     "buildWatValues",
     "buildWatValuesGrad",
+    "buildWatDerived",
+    "buildWatDerivedGrad",
+    "buildWatDerivedDt",
     "conservationLaws",
   ] as const;
   const key = (args: unknown[]) =>
@@ -184,9 +193,14 @@ export class HostCondition {
   private readonly order: number[];
   private readonly times: number[];
   private readonly columns: string[];
-  /** θ's names the model has (the forward runs' directions), and their θ index. */
-  private readonly wrt: string[];
-  private readonly wrtIndex: number[];
+  /** What the chain's structures give, the same at every θ ({@link reads}). */
+  private found?: {
+    /** θ's names a structure of the chain has (the forward runs' directions), and their θ index. */
+    wrt: string[];
+    wrtIndex: number[];
+    /** The observed columns that are derived values of the recorded run. */
+    derived: string[];
+  };
 
   constructor(spec: TreeFitHost, theta: string[]) {
     this.spec = spec;
@@ -203,25 +217,42 @@ export class HostCondition {
     this.order = timeOrder(spec.data);
     this.times = this.order.map((i) => spec.data.time[i]);
     this.columns = Object.keys(spec.data.values);
-    const variables = new Set(this.base.getNames());
-    const derived = new Set(this.base.derivedNames());
     for (const col of this.columns) {
-      const values = spec.data.values[col];
-      if (values.length !== spec.data.time.length) {
+      const { length } = spec.data.values[col];
+      if (length !== spec.data.time.length) {
         throw new Error(
-          `column "${col}" has ${values.length} rows, time ${spec.data.time.length}`,
+          `column "${col}" has ${length} rows, time ${spec.data.time.length}`,
         );
       }
-      if (variables.has(col) || !values.some(Number.isFinite)) continue;
-      throw new Error(
-        derived.has(col)
-          ? `"${col}" is a derived value: a moving condition fits variables only`
-          : `the run's model has no "${col}"`,
-      );
     }
-    const parameters = new Set(this.base.getParameterNames());
-    this.wrt = theta.filter((k) => parameters.has(k));
-    this.wrtIndex = this.wrt.map((k) => theta.indexOf(k));
+  }
+
+  /**
+   * θ's directions and the derived columns, from the pieces of the chain
+   * (`path`, its last one recorded). A column is a variable where one of the
+   * recorded rows' structures has it as one, else a derived value; data of a
+   * column none of them has throws.
+   */
+  private reads(path: Piece[]): NonNullable<HostCondition["found"]> {
+    const structures = structuresOn(path, this.table.byId);
+    const wrt = this.theta.filter((k) =>
+      structures.some((s) => s.parNames.includes(k)),
+    );
+    const recorded = path[path.length - 1].emits.map((e) => e.structure);
+    const derived: string[] = [];
+    for (const col of this.columns) {
+      if (recorded.some((s) => s.varNames.includes(col))) continue;
+      if (recorded.some((s) => s.derivedNames.includes(col))) {
+        derived.push(col);
+      } else if (this.spec.data.values[col].some(Number.isFinite)) {
+        throw new Error(`the run's model has no "${col}"`);
+      }
+    }
+    return {
+      wrt,
+      wrtIndex: wrt.map((k) => this.theta.indexOf(k)),
+      derived,
+    };
   }
 
   private modelFor(edits: ModelEdit[]): ModelBuilderBase {
@@ -259,11 +290,12 @@ export class HostCondition {
     const { pieces } = lowerPieces(trees, this.table.structureFor, () => ({
       ...spec.solver,
     }));
-    let last: Piece | undefined;
+    const path: Piece[] = [];
     for (let n: TreeNode | undefined = trees[0]; n; n = n.children[0]) {
-      last = pieces.get(n);
+      path.push(pieces.get(n)!);
     }
-    const start = last!.startOffset;
+    const found = (this.found ??= this.reads(path));
+    const start = path[path.length - 1].startOffset;
     if (this.times.length > 0 && this.times[0] < start) {
       if (!sameTime(this.times[0], start)) {
         throw new Error(
@@ -279,39 +311,78 @@ export class HostCondition {
         spec.simulate,
       ),
     };
-    const calls = yield* forwardCalls(scenarios, spec.scenario, this.wrt, {
+    const calls = yield* forwardCalls(scenarios, spec.scenario, found.wrt, {
       modelFor: (edits) => this.modelFor(edits),
       solver: spec.solver,
       ...(spec.simulate ? { simulate: spec.simulate } : {}),
       table: this.table,
       bind,
+      derived: found.derived,
       steady: {
         tol: spec.ssTol,
         tMax: spec.ssTMax,
         criterion: spec.ssCriterion,
       },
     });
-    return this.residuals(calls[calls.length - 1]);
+    return this.residuals(calls[calls.length - 1], found);
   }
 
-  /** The residual rows from the recorded call's rows (the first at each data time: a left limit). */
-  private residuals(call: {
-    segment: { models: ModelBuilderBase[] };
-    req: TreeRequest;
-    result: TreeResult;
-  }): HostRows {
+  /**
+   * The residual rows from the recorded call's rows (the first at each data
+   * time: a left limit). A derived value h(t, x, p) has the derivative
+   * (∂h/∂x) S_row + (∂h/∂p) P_row - (∂h/∂t) dO: S_row already holds the
+   * output offset's -f dO (op_tree.h `op_tau`), h's own time doesn't.
+   */
+  private residuals(
+    call: ForwardCall,
+    { wrtIndex, derived }: NonNullable<HostCondition["found"]>,
+  ): HostRows {
     const { req, result } = call;
-    const nWrt = this.wrt.length;
+    const nWrt = wrtIndex.length;
     const { opModel } = modelsOf(req);
     const tOut = result.tOut!;
     const rowS = result.rowS ?? [];
-    const rows: Array<{ model: number; x: number; s: number }> = [];
+    const rowP = result.rowP ?? [];
+    const rows: Array<{ model: number; x: number; p: number }> = [];
     let x = 0;
+    let p = 0;
     for (let r = 0; r < result.node.length; r++) {
       const model = opModel[result.op[r]];
-      rows.push({ model, x, s: x * nWrt });
+      rows.push({ model, x, p });
       x += req.models[model].nY;
+      p += req.models[model].nPars;
     }
+    /** Row r's value of `col` and its derivatives, undefined where its structure has none. */
+    const columnAt = (col: string, r: number) => {
+      const { model, x: xAt, p: pAt } = rows[r];
+      const { nY, nPars } = req.models[model];
+      const S = (w: number, i: number) => rowS[xAt * nWrt + w * nY + i];
+      if (!derived.includes(col)) {
+        const i = varNames[model].indexOf(col);
+        if (i < 0) return undefined;
+        return { value: result.x[xAt + i], d: (w: number) => S(w, i) };
+      }
+      const h = derivedNames[model].indexOf(col);
+      if (h < 0) return undefined;
+      const { values, grads, dt } = result.rowDerived![r]!;
+      const g = grads.slice(h * (nY + nPars), (h + 1) * (nY + nPars));
+      const tau = req.opTau?.[result.op[r]] ?? -1;
+      return {
+        value: values[h],
+        d: (w: number) => {
+          let d = 0;
+          for (let i = 0; i < nY; i++) d += g[i] * S(w, i);
+          for (let q = 0; q < nPars; q++) {
+            if (g[nY + q] !== 0) {
+              d += g[nY + q] * rowP[pAt * nWrt + w * nPars + q];
+            }
+          }
+          const dO = tau < 0 ? 0 : req.dargs[tau + 2 * nWrt + w];
+          if (dt && dO !== 0) d -= dt[h] * dO;
+          return d;
+        },
+      };
+    };
     const at = this.times.map((t) => {
       const r = tOut.findIndex((u) => sameTime(u, t));
       if (r < 0) {
@@ -324,20 +395,19 @@ export class HostCondition {
     const res = new Array<number>(m).fill(0);
     const jac = new Array<number>(m * this.theta.length).fill(0);
     const varNames = call.segment.models.map((model) => model.getNames());
+    const derivedNames = call.segment.models.map((model) =>
+      ownDerived(model, derived),
+    );
     this.columns.forEach((col, c) => {
       const scale = this.spec.data.scale?.[col] ?? 1;
       const column = this.spec.data.values[col];
       at.forEach((r, j) => {
         const data = column[this.order[j]];
-        const { model, x: xAt, s: sAt } = rows[r];
-        const idx = varNames[model].indexOf(col);
-        if (Number.isNaN(data) || idx < 0) return;
-        const nY = req.models[model].nY;
+        const own = Number.isNaN(data) ? undefined : columnAt(col, r);
+        if (!own) return;
         const i = c * nT + j;
-        res[i] = (result.x[xAt + idx] - data) / scale;
-        this.wrtIndex.forEach((q, w) => {
-          jac[q * m + i] = rowS[sAt + w * nY + idx] / scale;
-        });
+        res[i] = (own.value - data) / scale;
+        wrtIndex.forEach((q, w) => (jac[q * m + i] = own.d(w) / scale));
       });
     });
     return { res, jac };
