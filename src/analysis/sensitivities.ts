@@ -62,10 +62,14 @@ export interface SensitivityOptions {
    */
   bind?: ReadonlyMap<string, number>;
   /**
-   * Every steady state's tolerance and maximum integration time, winning
-   * over the scenarios' (a tree fit's `ssTol` / `ssTMax`, as its nodes).
+   * Every steady state's tolerance, maximum integration time and criterion,
+   * winning over the scenarios' (a tree fit's, as its nodes).
    */
-  steady?: { tol: number; tMax: number };
+  steady?: {
+    tol: number;
+    tMax: number;
+    criterion?: "windows" | "rhs";
+  };
 }
 
 /** The scenarios lowered with sensitivity grids and moving boundaries. */
@@ -490,7 +494,7 @@ export function* forwardCalls(
     const steady = opts.steady;
     ops = ops.map((o): SegmentOp => {
       if (o.op === "steady" && steady) {
-        return { op: "steady", tol: steady.tol, tMax: steady.tMax };
+        return { op: "steady", ...steady };
       }
       return o.op === "integrate" && o.moving?.seeded
         ? {

@@ -10,6 +10,7 @@ import type {
   ModelBuilderBase,
   NNBlockConfig,
 } from "../index";
+import { sameTime } from "../analysis/fitHost";
 import type { ProtocolStep } from "../pam";
 import type { ParsedCsv } from "./csvParse";
 import type {
@@ -424,7 +425,8 @@ export function truncateProtocol(
 ): ProtocolStep[] {
   const out: ProtocolStep[] = [];
   for (const step of protocol) {
-    if (step.t_end >= tEnd) {
+    // a step ending at tEnd but for rounding is the last one
+    if (step.t_end >= tEnd || sameTime(step.t_end, tEnd)) {
       out.push({ ...step, t_end: tEnd });
       break;
     }

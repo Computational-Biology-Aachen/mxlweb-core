@@ -1078,7 +1078,11 @@
     stopCurves();
   }
 
-  $effect(() => stopCurves);
+  $effect(() => () => {
+    session?.cancel();
+    session = null;
+    stopCurves();
+  });
 
   export function cancelFit() {
     if (!session) return;

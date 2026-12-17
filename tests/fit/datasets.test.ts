@@ -455,7 +455,7 @@ describe("a pre-run", () => {
     expect(s.message).toMatch(/fails at the start values.*Wild type/);
     expect(startFailures(fit, s.failedNode!)).toEqual({
       trace: "The model fails at the start values.",
-      b: 'Shares the pre-run of "Wild type", where the model fails at the start values.',
+      b: 'The model fails at the start values in "Wild type", maybe in the pre-run it shares with this dataset.',
     });
   });
 });
@@ -589,6 +589,56 @@ describe("a fitted parameter the datasets set", () => {
   });
 });
 
+describe("the steady-state settings", () => {
+  it("are the flat fit's: a slow one fails by its maximum time", async () => {
+    const b = buildDatasetFit({
+      model: model(),
+      datasets: [doses([1], [1.6])],
+      fitParameters: FIT,
+      ssTMax: 1,
+    });
+    if (!b.ok) throw new Error(JSON.stringify(b));
+    expect((await initTreeFit(radau, b.fit.wire, compile)).ok).toBe(false);
+  });
+
+  it("are the dense curve's too, for a slow pre-run", async () => {
+    const [vin, kout] = [1e-5, 1e-5];
+    const time = [0, 50, 100];
+    const fit = built(
+      [trace(time, [1, 1, 1], { preRun: { kind: "steadyState" } })],
+      { m: model(vin, kout) },
+    );
+    const { values } = await run(fit);
+    const curve = (await datasetCurve(fit, 0, [vin, kout], runTree))!;
+    const at = time.map((x) => curve.columns.Y[curve.time.indexOf(x)]);
+    expect(relative(at, values[0].Y)).toBeLessThan(1e-5);
+  });
+});
+
+describe("a protocol whose step ends are sums", () => {
+  it("takes data at its ends, the last one included", async () => {
+    let end = 0;
+    const protocol = Array.from({ length: 6 }, () => ({
+      t_end: (end += 0.7),
+      u: 2,
+    }));
+    for (const n of [3, 6]) {
+      const time = Array.from({ length: n + 1 }, (_, i) => (7 * i) / 10);
+      const { values } = await run(
+        built([
+          trace(
+            time,
+            time.map(() => 1),
+            { kind: "protocol", protocol },
+          ),
+        ]),
+      );
+      const want = time.map((x) => Y(x, 2));
+      expect(relative(values[0].Y, want)).toBeLessThan(1e-6);
+    }
+  });
+});
+
 describe("problems of a dataset", () => {
   const good = trace([0, 1], [1, 1]);
   const cases: Array<[string, FitDataset, RegExp]> = [
@@ -598,6 +648,14 @@ describe("problems of a dataset", () => {
       "a stale mapping",
       { ...good, targets: [{ column: "Y", key: "gone", kind: "state" }] },
       /"gone" is no longer a valid target/,
+    ],
+    [
+      "one quantity from two columns",
+      {
+        ...good,
+        targets: [...observesY, { column: "time", key: "Y", kind: "state" }],
+      },
+      /"Y" is mapped from two columns/,
     ],
     ["data before 0", trace([-1, 1], [1, 1]), /starts at t=-1/],
     ["data at 0 only", trace([0, 0], [1, 1]), /no time after 0/],

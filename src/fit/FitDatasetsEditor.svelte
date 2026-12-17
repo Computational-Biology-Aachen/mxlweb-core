@@ -65,6 +65,11 @@
     ]);
   }
 
+  function remove(d: FitDataset) {
+    delete fileErrors[d.id];
+    onchange(datasets.filter((x) => x !== d));
+  }
+
   function duplicate(d: FitDataset) {
     const at = datasets.indexOf(d) + 1;
     onchange(
@@ -184,7 +189,7 @@
 
 <div class="datasets">
   {#each datasets as d (d.id)}
-    {@const error = fileErrors[d.id] ?? errors[d.id]}
+    {@const error = [fileErrors[d.id], errors[d.id]].filter(Boolean).join(" ")}
     {@const preRun = d.preRun}
     <section
       class={["card", error && "invalid"]}
@@ -225,7 +230,7 @@
             type="button"
             class="link"
             disabled={disabled}
-            onclick={() => onchange(datasets.filter((x) => x !== d))}
+            onclick={() => remove(d)}
             >remove</button
           >
         </span>

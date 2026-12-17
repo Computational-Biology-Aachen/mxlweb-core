@@ -100,6 +100,13 @@ export interface TreeFitOptions {
    */
   ssTol?: number;
   ssTMax?: number;
+  /**
+   * When a steady state is reached. "windows" (default, as simulations and
+   * MxlPy): the state moves by less than `ssTol` over a window of `ssTMax`.
+   * "rhs" (as the flat fit): ‖dy/dt‖ / max(‖y‖, 1) < `ssTol`, checked at
+   * growing times up to `ssTMax`.
+   */
+  ssCriterion?: "windows" | "rhs";
   /** The default simulation of scenarios without one. */
   simulate?: Simulation;
 }
@@ -294,6 +301,7 @@ export function buildTreeFit(
   }
   const ssTol = options.ssTol ?? DEFAULT_SS_TOL;
   const ssTMax = options.ssTMax ?? DEFAULT_SS_T_MAX;
+  const ssCriterion = options.ssCriterion ?? "windows";
   const rejected: RejectedCondition[] = [];
 
   // structures, deduplicated by content: the compiled RHS and the defaults
@@ -380,6 +388,7 @@ export function buildTreeFit(
           solver: { ...solver },
           ssTol,
           ssTMax,
+          ssCriterion,
           rows: hostRows(c.data),
         });
         return;
@@ -455,7 +464,12 @@ export function buildTreeFit(
           : [];
         return [...head, ...ops].map((o) =>
           o.op === "steady"
-            ? { op: "steady" as const, tol: ssTol, tMax: ssTMax }
+            ? {
+                op: "steady" as const,
+                tol: ssTol,
+                tMax: ssTMax,
+                criterion: ssCriterion,
+              }
             : o,
         );
       };

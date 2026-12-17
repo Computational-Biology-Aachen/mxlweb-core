@@ -10,6 +10,7 @@ import {
   treeFitPredictions,
   treeFitUnsupported,
   wasmExecutor,
+  type Executor,
   type FitCondition,
   type PreRun,
   type RunTree,
@@ -17,6 +18,7 @@ import {
   type TreeFitLayout,
   type ValidationModel,
 } from "../analysis/index";
+import { sameTime } from "../analysis/fitHost";
 import type { TreeFitWire } from "../backends/wasm/treeFit";
 import type { ProtocolStep } from "../pam";
 import { candidateTargets } from "./columnMapping";
@@ -84,6 +86,7 @@ export type DatasetFit = {
   /** What the user should know about, though the fit runs. */
   notes: string[];
   ssTol: number;
+  ssTMax: number;
   wire: TreeFitWire;
   layout: TreeFitLayout;
 };
@@ -136,7 +139,10 @@ function datasetError(
   const candidates = new Set(candidateTargets(model).map((c) => c.key));
   const parameters = new Set(model.getParameterNames());
   const variables = new Set(model.getNames());
-  for (const { column, key } of d.targets) {
+  for (const [i, { column, key }] of d.targets.entries()) {
+    const other = d.targets.findIndex((t) => t.key === key);
+    if (other < i)
+      return `"${key}" is mapped from two columns, "${d.targets[other].column}" and "${column}".`;
     if (!candidates.has(key))
       return `"${key}" is no longer a valid target — re-map column "${column}".`;
     if (!csv.columns[column]) return `The data has no column "${column}".`;
@@ -188,9 +194,14 @@ function datasetError(
   if (sorted[0] < 0)
     return `The data starts at t=${sorted[0]}: measured time starts at 0, after the pre-run.`;
   if (sorted[sorted.length - 1] <= 0) return "The data has no time after 0.";
-  return d.kind === "protocol"
-    ? validateProtocol(d.protocol, sorted, [...parameters])
-    : undefined;
+  if (d.kind !== "protocol") return undefined;
+  // data at the protocol's end but for rounding isn't past it
+  const end = d.protocol?.at(-1)?.t_end ?? 0;
+  return validateProtocol(
+    d.protocol,
+    sorted.map((t) => (sameTime(t, end) ? end : t)),
+    [...parameters],
+  );
 }
 
 type Run = { name: string; scenario: Scenario; rows: number[] };
@@ -263,7 +274,6 @@ function chainOf(
   holdId: string,
   d: FitDataset,
   run: Scenario,
-  ssTol: number,
 ): Record<string, Scenario> {
   const parameters = nonEmpty(run.parameters);
   const initial = nonEmpty(d.initial);
@@ -279,7 +289,7 @@ function chainOf(
   }
   const preRun: PreRun = {
     ...(pre.kind === "steadyState"
-      ? { kind: "steadyState", tol: ssTol }
+      ? { kind: "steadyState" }
       : { kind: "timeCourse", tEval: [pre.duration] }),
     ...(nonEmpty(pre.parameters) ? { set: pre.parameters } : {}),
   };
@@ -384,7 +394,7 @@ export function buildDatasetFit({
       const id = many ? `d${i}_${r}` : `d${i}`;
       // the id shows in a failed pre-run's message
       const hold = `pre-run ${i + 1}${many ? `.${r + 1}` : ""}`;
-      Object.assign(scenarios, chainOf(id, hold, d, run.scenario, ssTol));
+      Object.assign(scenarios, chainOf(id, hold, d, run.scenario));
       at.push({ dataset: i, scenario: id });
       conditions.push({
         name: run.name,
@@ -435,6 +445,7 @@ export function buildDatasetFit({
       solver: { method: "radau5", rtol: RTOL, atol: ATOL },
       ssTol,
       ssTMax,
+      ssCriterion: "rhs",
     });
   } catch (e) {
     return fail(e instanceof Error ? e.message : String(e));
@@ -466,6 +477,7 @@ export function buildDatasetFit({
           : [],
       ),
       ssTol,
+      ssTMax,
       wire: built.wire,
       layout: built.layout,
     },
@@ -490,8 +502,9 @@ export function datasetFitSource(fit: DatasetFit): FitSource {
 
 /**
  * What to say on which dataset when the model fails at the start values in
- * the tree's node `failedNode`, by dataset id. A failing pre-run only shows
- * in the first dataset run from it, so the ones sharing it are named too.
+ * the tree's node `failedNode`, by dataset id. A failing pre-run looks like
+ * a failure of the first dataset run from it, so the ones sharing it are
+ * named too.
  */
 export function startFailures(
   fit: DatasetFit,
@@ -511,7 +524,7 @@ export function startFailures(
   for (const u of users) {
     if (prefix >= 0 && parent[u.node] === prefix) {
       errors[u.id] ??=
-        `Shares the pre-run of "${first.name}", where the model fails at the start values.`;
+        `The model fails at the start values in "${first.name}", maybe in the pre-run it shares with this dataset.`;
     }
   }
   return errors;
@@ -539,6 +552,29 @@ export type DatasetCurve = {
   time: number[];
   columns: Record<string, number[]>;
 };
+
+/** The wasm executor with the steady-state settings of `fit`, not a simulation's. */
+function fitExecutor(
+  { ssTol, ssTMax }: DatasetFit,
+  runTree: RunTree,
+): Executor {
+  const executor = wasmExecutor(runTree);
+  return {
+    ...executor,
+    run: (segment) =>
+      executor.run({
+        ...segment,
+        nodes: segment.nodes.map((node) => ({
+          ...node,
+          ops: node.ops.map((o) =>
+            o.op === "steady"
+              ? { ...o, tol: ssTol, tMax: ssTMax, criterion: "rhs" }
+              : o,
+          ),
+        })),
+      }),
+  };
+}
 
 /**
  * The model's dense time course of dataset `index` at the fitted values
@@ -584,7 +620,7 @@ export async function datasetCurve(
       plots: [],
     },
     model as ValidationModel,
-    wasmExecutor(runTree),
+    fitExecutor(fit, runTree),
   );
   return {
     time: result.column(`${id}.time`),

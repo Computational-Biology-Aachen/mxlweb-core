@@ -53,6 +53,15 @@ describe("column mapping", () => {
     });
   });
 
+  it("takes the first of several columns for one quantity", () => {
+    const { targets } = autoMapColumns(
+      csv(["time", "substrate", "S", "s"]),
+      model,
+      false,
+    );
+    expect(targets.map((t) => t.column)).toEqual(["substrate"]);
+  });
+
   it("moves a quantity between columns and a column between roles", () => {
     const start = autoMapColumns(csv(["k", "S", "P"]), model, true);
     const moved = mapTarget(start, "k", { key: "S", kind: "state" });

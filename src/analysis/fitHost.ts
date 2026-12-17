@@ -52,6 +52,7 @@ export interface TreeFitHost {
   /** The fit's steady-state tolerance and maximum integration time, as its tree nodes'. */
   ssTol: number;
   ssTMax: number;
+  ssCriterion: "windows" | "rhs";
   /** Its residual rows: per data column (in `data.values` order), one per data row in time order. */
   rows: number;
 }
@@ -284,7 +285,11 @@ export class HostCondition {
       ...(spec.simulate ? { simulate: spec.simulate } : {}),
       table: this.table,
       bind,
-      steady: { tol: spec.ssTol, tMax: spec.ssTMax },
+      steady: {
+        tol: spec.ssTol,
+        tMax: spec.ssTMax,
+        criterion: spec.ssCriterion,
+      },
     });
     return this.residuals(calls[calls.length - 1]);
   }

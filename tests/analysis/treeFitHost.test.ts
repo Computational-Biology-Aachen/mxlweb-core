@@ -12,7 +12,8 @@
  *   naming the condition from `jacobian_init_tree`;
  * - a host evaluation throwing mid-fit is a rejected step (the fit still
  *   converges), a trap in its nested run fails the fit;
- * - a steady pre-run solved with the fit's ssTol / ssTMax, as a tree node.
+ * - a steady pre-run solved with the fit's ssTol / ssTMax / ssCriterion, as a
+ *   tree node.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -318,6 +319,7 @@ describe("moving conditions as host experiments", () => {
     expect(b.rejected).toEqual([
       {
         condition: "moving",
+        index: 0,
         reason: expect.stringMatching(/step duration of -0\.39/),
       },
     ]);
@@ -391,14 +393,16 @@ describe("moving conditions as host experiments", () => {
     }
   });
 
-  it("solves a host's steady states with the fit's ssTol / ssTMax, as tree nodes", async () => {
+  it("solves a host's steady states with the fit's ssTol / ssTMax / ssCriterion, as tree nodes", async () => {
     // a steady pre-run (u = 1: x = 1 / k), loose enough to stop early
     const pre = (first: number | string): Scenario => ({
       ...protocol(first),
       pre: [{ kind: "steadyState", set: { u: 1 } }],
     });
     const loose = { ssTol: 0.1, ssTMax: 0.5 };
-    const rows = async (ss: { ssTol?: number; ssTMax?: number }) => {
+    const rows = async (
+      ss: Pick<TreeFitOptions, "ssTol" | "ssTMax" | "ssCriterion">,
+    ) => {
       // the host (data 0: its residuals are x)
       const wire = build(
         [
@@ -447,5 +451,11 @@ describe("moving conditions as host experiments", () => {
     expect(moved).toBeGreaterThan(1e-3);
     expect(maxRelative(a.host, a.tree)).toBeLessThan(1e-8);
     expect(maxRelative(b.host, b.tree)).toBeLessThan(1e-8);
+    // a window of 1e6 settles completely, ‖dy/dt‖ < 0.1 stops before that
+    const settings = { ssTol: 0.1, ssTMax: 1e6 };
+    const windows = await rows(settings);
+    const c = await rows({ ...settings, ssCriterion: "rhs" });
+    expect(maxRelative(c.host, windows.host)).toBeGreaterThan(1e-4);
+    expect(maxRelative(c.host, c.tree)).toBeLessThan(1e-8);
   });
 });

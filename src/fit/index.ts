@@ -17,9 +17,6 @@ export {
   type PhaseRegion,
 } from "./FitLineChart.svelte";
 export { default as CurriculumStagesEditor } from "./CurriculumStagesEditor.svelte";
-export { default as FitDatasetsChart } from "./FitDatasetsChart.svelte";
-export { default as FitDatasetsEditor } from "./FitDatasetsEditor.svelte";
-export { default as FitMappingTable } from "./FitMappingTable.svelte";
 export {
   default as FitProtocolEditor,
   type ProtocolPreset,

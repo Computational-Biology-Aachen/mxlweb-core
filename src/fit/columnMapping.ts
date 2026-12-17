@@ -34,7 +34,8 @@ export function conditionParameters(model: ModelBuilderBase): string[] {
 }
 
 /**
- * Maps every column by its header (an id or a display name, ignoring case).
+ * Maps every column by its header (an id or a display name, ignoring case),
+ * the first one where several match a quantity.
  * A `timeColumn` already chosen is kept; parameter columns only count for
  * steady states, since a time course has no per-row parameter values.
  */
@@ -61,11 +62,13 @@ export function autoMapColumns(
     if (header === time) continue;
     const match = candidates.find(({ key }) => matches(key, header));
     if (match) {
+      if (targets.some((t) => t.key === match.key)) continue;
       targets.push({ column: header, key: match.key, kind: match.kind });
       continue;
     }
     const parameter = parameters.find((id) => matches(id, header));
-    if (parameter) conditionColumns.push({ column: header, parameter });
+    if (parameter && !conditionColumns.some((c) => c.parameter === parameter))
+      conditionColumns.push({ column: header, parameter });
   }
   return { timeColumn: time, targets, conditionColumns };
 }
