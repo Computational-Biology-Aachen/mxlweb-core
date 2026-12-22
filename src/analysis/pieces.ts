@@ -541,6 +541,10 @@ export function segmentOf(
                     ...t,
                     model: modelOf(t.model),
                   })),
+                  offset: o.moving.offset.map((t) => ({
+                    ...t,
+                    model: modelOf(t.model),
+                  })),
                 },
               }
             : o,

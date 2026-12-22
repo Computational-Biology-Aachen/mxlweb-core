@@ -41,10 +41,17 @@ import {
   type Structure,
   structureTable,
   type StructureTable,
+  zip,
 } from "./pieces.js";
 import { bindDurations, lower, type SetOp } from "./tree.js";
 import type { ModelEdit, Scenario, Simulation } from "./types.js";
-import { lowerSegment, type RunTree } from "./wasmExecutor.js";
+import {
+  initialRow,
+  lowerSegment,
+  parameterRow,
+  type RunTree,
+  switchedDirections,
+} from "./wasmExecutor.js";
 
 export interface SensitivityOptions {
   /** The model with these edits applied (a fresh copy). */
@@ -337,8 +344,9 @@ export interface ForwardCall {
   result: TreeResult;
 }
 
-/** dx/dθ (θ rows of the variables) and dp/dθ by direction name, at a state. */
+/** dx/dθ (θ rows of the variables) and dp/dθ by direction name, at a state of `structure`. */
 interface Carried {
+  structure: Structure;
   state: State;
   s: number[][];
   chain: Map<string, number[]>;
@@ -396,18 +404,72 @@ function valueRow(
 }
 
 /**
+ * A leading switch to structure `to` on the host with its chain rule (MxlPy
+ * `Executor._edit`, `ForwardCarrier._switch`): kept names keep their values
+ * and rows, added ones take `to`'s defaults and their rows.
+ */
+function switchWithRows(
+  carried: Carried,
+  to: Structure,
+  wrt: string[],
+  wrtVariables: ReadonlySet<string>,
+): Carried {
+  const from = carried.structure;
+  const { variables, parameters } = carried.state;
+  const added = to.varNames.map((k) =>
+    from.varNames.includes(k)
+      ? undefined
+      : initialRow(to.model, k, wrt, wrtVariables),
+  );
+  const directions = switchedDirections(
+    wrt,
+    wrtVariables,
+    [...carried.chain.keys()],
+    from.parNames,
+    to.parNames,
+  );
+  return {
+    structure: to,
+    state: {
+      variables: new Map(
+        to.varNames.map((k) => [
+          k,
+          variables.get(k) ?? to.defaults.variables.get(k)!,
+        ]),
+      ),
+      parameters: new Map(
+        to.parNames.map((k) => [
+          k,
+          parameters.get(k) ?? to.defaults.parameters.get(k)!,
+        ]),
+      ),
+    },
+    s: wrt.map((_, r) =>
+      to.varNames.map(
+        (k, i) => added[i]?.[r] ?? carried.s[r][from.varNames.indexOf(k)],
+      ),
+    ),
+    chain: new Map(
+      directions.map((k) => [
+        k,
+        carried.chain.get(k) ??
+          (parameters.has(k)
+            ? wrt.map(() => 0)
+            : parameterRow(k, wrt, wrtVariables)),
+      ]),
+    ),
+  };
+}
+
+/**
  * A leading SET on the host with its chain rule (MxlPy
  * `ForwardCarrier.set_values`): parameters it sets get their values' rows
  * (a constant cuts the dependence), `initialise` resets S to the initial
  * values' (a fitted initial value 1), variables get their values' rows.
  */
-function setWithRows(
-  s: Structure,
-  carried: Carried,
-  op: SetOp,
-  wrt: string[],
-): Carried {
+function setWithRows(carried: Carried, op: SetOp, wrt: string[]): Carried {
   if (op.post) throw new Error("A leading set with post values");
+  const s = carried.structure;
   const before = carried.state;
   const nWrt = wrt.length;
   const rows = new Map(
@@ -426,6 +488,7 @@ function setWithRows(
       );
     }
     next = {
+      structure: s,
       state: before,
       s: wrt.map((k) => s.varNames.map((x) => (x === k ? 1 : 0))),
       chain: new Map(
@@ -451,7 +514,7 @@ function setWithRows(
     row.forEach((d, r) => (sens[r][i] = d));
   }
   const state = applySet(before, op, (pars) => initialValuesAt(s, pars));
-  return { state, s: sens, chain };
+  return { structure: s, state, s: sens, chain };
 }
 
 /**
@@ -461,8 +524,10 @@ function setWithRows(
  * per node of its `from` chain, each continuing from the previous call's
  * end (x, p, S, dp/dθ and the output offset's row). Only the last node is
  * recorded. The directions are θ's parameters and those the chain sets;
- * moving step boundaries are `opTau` rows. A parameter only an edit of the
- * chain adds has zero seeds at the root and its unit row from the switch on.
+ * moving step boundaries are `opTau` rows. A node starts in the structure
+ * its parent ends in; its leading edit runs on the host ({@link switchWithRows}),
+ * later ones are switches of its call. A parameter only an edit of the chain
+ * adds has zero seeds at the root and its unit row from the switch on.
  * Throws where MxlPy runs the
  * scenario in Python (named), or for a failed node.
  */
@@ -524,7 +589,9 @@ export function* forwardCalls(
       .filter((k) => s0.parNames.includes(k) && !own.includes(k))
       .sort(),
   ];
+  const wrtVariables = new Set(wrt.filter((k) => s0.varNames.includes(k)));
   let carried: Carried = {
+    structure: s0,
     state: s0.defaults,
     s: wrt.map(() => s0.varNames.map(() => 0)),
     chain: new Map(
@@ -535,17 +602,19 @@ export function* forwardCalls(
   let offsetSens: number[] | undefined;
   const calls: ForwardCall[] = [];
   for (const [i, p] of path.entries()) {
-    if (p.structure !== s0) {
-      throw new Error(
-        `${p.node.id}: continues in another structure than its chain's root: MxlPy runs its sensitivities`,
-      );
-    }
     let ops = p.ops;
+    // MxlPy's `_lead`: a node's first edit, then a set
+    if (i > 0 && ops[0]?.op === "switch") {
+      const to = structures[ops[0].model];
+      carried = switchWithRows(carried, to, wrt, wrtVariables);
+      ops = ops.slice(1);
+    }
+    const st = carried.structure;
     const lead =
       i === 0 ? p.rootSet : ops[0]?.op === "set" ? ops[0] : undefined;
     if (i > 0 && lead) ops = ops.slice(1);
     checkForwardEligible(p.node.id, ops);
-    if (lead) carried = setWithRows(s0, carried, lead as SetOp, wrt);
+    if (lead) carried = setWithRows(carried, lead as SetOp, wrt);
     // the parent's output-offset terms are the root's offsetSens here
     const inherited = p.parent ? p.parent.endTerms.length : 0;
     const own = (terms: DurationTerm[]) => terms.slice(inherited);
@@ -565,24 +634,25 @@ export function* forwardCalls(
         : o;
     });
     const pSens = wrt.map((_, r) =>
-      s0.parNames.map((q) => carried.chain.get(q)?.[r] ?? 0),
+      st.parNames.map((q) => carried.chain.get(q)?.[r] ?? 0),
     );
     const start = {
-      x: s0.varNames.map((k) => carried.state.variables.get(k)!),
-      p: s0.parNames.map((k) => carried.state.parameters.get(k)!),
+      x: st.varNames.map((k) => carried.state.variables.get(k)!),
+      p: st.parNames.map((k) => carried.state.parameters.get(k)!),
       offset,
       xSens: carried.s,
       pSens,
       ...(offsetSens ? { offsetSens } : {}),
     };
     const { segment } = segmentOf(
-      [{ ...p, ops, start, children: [] }],
+      [{ ...p, structure: st, ops, start, children: [] }],
       structures,
     );
     segment.nodes[0].checkpoint = true;
     segment.nodes[0].record = i === path.length - 1;
     segment.wrt = wrt;
-    segment.directions = directions;
+    segment.directions = [...carried.chain.keys()];
+    segment.wrtVariables = [...wrtVariables];
     const req = lowerSegment(segment, `forward-${p.node.id}`, {
       mode: "forward",
       derived: segment.models.map((m) => ownDerived(m, opts.derived ?? [])),
@@ -595,24 +665,25 @@ export function* forwardCalls(
     calls.push({ piece: p, segment, req, result });
     const cp = result.checkpoints[0];
     if (i === path.length - 1) break;
-    if (!cp?.s || !cp.pSens || p.end !== s0) {
-      throw new Error(
-        `${p.node.id}: ends in another structure than it starts: MxlPy runs its continuations' sensitivities`,
-      );
+    if (!cp?.s || !cp.pSens) {
+      throw new Error(`${p.node.id}: no end state to continue from`);
     }
-    const nY = s0.varNames.length;
-    const nP = s0.parNames.length;
+    const end = p.end;
+    const nY = end.varNames.length;
+    const nP = end.parNames.length;
+    const { dirPar } = req.models[segment.models.indexOf(end.model)].sens!;
     carried = {
+      structure: end,
       state: {
-        variables: new Map(s0.varNames.map((k, j) => [k, cp.x[j]])),
-        parameters: new Map(s0.parNames.map((k, j) => [k, cp.p[j]])),
+        variables: zip(end.varNames, cp.x),
+        parameters: zip(end.parNames, cp.p),
       },
       s: wrt.map((_, r) => cp.s!.slice(r * nY, (r + 1) * nY)),
       chain: new Map(
-        directions.map((k) => {
-          const q = s0.parNames.indexOf(k);
-          return [k, wrt.map((_, r) => cp.pSens![r * nP + q])];
-        }),
+        dirPar.map((q) => [
+          end.parNames[q],
+          wrt.map((_, r) => cp.pSens![r * nP + q]),
+        ]),
       ),
     };
     // the output offset moves on by the node's moving run ends
@@ -620,7 +691,7 @@ export function* forwardCalls(
     if (moved.length > 0) {
       const row = durationRow(
         moved,
-        { model: s0.id, parNames: s0.parNames, p: start.p, fixed: sets },
+        { model: st.id, parNames: st.parNames, p: start.p, fixed: sets },
         pSens,
       );
       const prev = offsetSens;

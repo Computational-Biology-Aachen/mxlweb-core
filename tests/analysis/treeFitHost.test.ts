@@ -23,6 +23,7 @@ import {
   buildTreeFit,
   type FitCondition,
   type Scenario,
+  type Simulation,
   type TreeFitOptions,
 } from "../../src/analysis/index.js";
 import { HostCondition } from "../../src/analysis/fitHost.js";
@@ -525,6 +526,27 @@ describe("moving conditions as host experiments", () => {
         ],
       },
     };
+    // after `staged`, whose last stage has the edits: a child without stages
+    // continues in its structure, a stage without edits goes back to the base
+    const moved: Simulation = {
+      kind: "protocol",
+      steps: [
+        { duration: "param.tau", set: { u: 1 } },
+        { duration: 1.5, set: { u: 0 } },
+      ],
+    };
+    const chains: Record<string, Scenario> = {
+      ...staged,
+      edited: { from: "staged", parameters: { u: 0.3 }, simulate: moved },
+      last: {
+        from: "edited",
+        simulate: { kind: "timeCourse", tEval: [0, 1] },
+      },
+      base: {
+        from: "staged",
+        stages: [{ simulate: { ...moved, tEval: [0.5, 1, 2, 2.75] } }],
+      },
+    };
     const cases: Array<{
       name: string;
       scenario: string;
@@ -532,6 +554,8 @@ describe("moving conditions as host experiments", () => {
       time: number[];
       names: string[];
       theta: number[];
+      /** Whether the edits hold at an output time (default never). */
+      leaks?: (t: number) => boolean;
     }> = [
       {
         name: "in a moving run",
@@ -554,6 +578,33 @@ describe("moving conditions as host experiments", () => {
         scenario: "staged",
         scenarios: staged,
         time: [0.5, 1, 1.75, 2, 2.5, 3],
+        names: ["k", "tau", "leak"],
+        theta: [0.7, 1.45, 0.55],
+        leaks: (t) => t > 2,
+      },
+      {
+        name: "in a `from` child continuing in an edited structure",
+        scenario: "edited",
+        scenarios: chains,
+        time: [3.5, 4, 5, 5.75],
+        names: ["k", "tau", "leak"],
+        theta: [0.7, 1.45, 0.55],
+        leaks: () => true,
+      },
+      {
+        name: "after a moving end in an edited structure",
+        scenario: "last",
+        scenarios: chains,
+        time: [6.1, 6.4, 6.9],
+        names: ["k", "tau", "leak"],
+        theta: [0.7, 1.45, 0.55],
+        leaks: () => true,
+      },
+      {
+        name: "in a `from` child going back to the base structure",
+        scenario: "base",
+        scenarios: chains,
+        time: [3.5, 4, 5, 5.75],
         names: ["k", "tau", "leak"],
         theta: [0.7, 1.45, 0.55],
       },
@@ -580,7 +631,7 @@ describe("moving conditions as host experiments", () => {
       const m = n * COLUMNS.length;
       // the data are 0: the rows are the values, loss = k x (+ leak x)
       c.time.forEach((t, j) => {
-        const k = c.theta[0] + (c.theta.length > 2 && t > 2 ? c.theta[2] : 0);
+        const k = c.theta[0] + (c.leaks?.(t) ? c.theta[2] : 0);
         expect(Math.abs(res[n + j] / (k * res[j]) - 1)).toBeLessThan(1e-12);
       });
       // fourth-order central differences: solver noise and truncation ~1e-7

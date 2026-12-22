@@ -136,6 +136,12 @@ export interface Segment {
    * default θ's). Models a switch reaches get MxlPy's `switched_wrt`.
    */
   directions?: string[];
+  /**
+   * Forward analyses: the names of `wrt` that are fitted initial values
+   * (default: the root model's variables). Another structure may have a
+   * parameter of that name (a clamp), which θ doesn't feed.
+   */
+  wrtVariables?: string[];
 }
 
 /** Node status, as op_tree.h: OK, SKIPPED (an ancestor failed), or < 0 failed. */

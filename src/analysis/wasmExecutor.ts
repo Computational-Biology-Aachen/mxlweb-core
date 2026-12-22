@@ -184,6 +184,7 @@ export function lowerSegment(
     return row;
   };
 
+  const wrtVariables = fittedVariables(segment, varNames);
   // parameter directions per model
   const feeds = fit ? wrtFeeds(segment) : [];
   const dirs: string[][] = fit
@@ -451,12 +452,10 @@ export function lowerSegment(
             ];
           } else if (forward) {
             rows = [
-              ...addedX.map((x) => initialRow(target.model, x, wrt)),
-              ...addedP.map((q) =>
-                dirs[o.model].includes(q) && wrt.includes(q)
-                  ? unit(wrt.indexOf(q))
-                  : new Array<number>(nWrt).fill(0),
+              ...addedX.map((x) =>
+                initialRow(target.model, x, wrt, wrtVariables),
               ),
+              ...addedP.map((q) => parameterRow(q, wrt, wrtVariables)),
             ];
           } else if (adjoint) {
             const block = rootOf[k] * names.length;
@@ -566,11 +565,7 @@ function forwardDirections(
     }
     dirs[m] = d;
   };
-  const first = segment.nodes.find((n) => n.parent < 0);
-  // fitted initial values, by the root's structure (a clamp may make one a parameter)
-  const wrtVariables = new Set(
-    first ? wrt.filter((k) => varNames[first.model].includes(k)) : [],
-  );
+  const wrtVariables = fittedVariables(segment, varNames);
   const end: number[] = [];
   segment.nodes.forEach((node) => {
     let current = node.model;
@@ -591,15 +586,16 @@ function forwardDirections(
     }
     for (const o of node.ops) {
       if (o.op !== "switch") continue;
-      const free = parNames[o.model];
-      const before = new Set(parNames[current]);
-      reach(o.model, [
-        ...new Set([
-          ...wrt.filter((k) => free.includes(k) && !wrtVariables.has(k)),
-          ...dirs[current]!.filter((k) => free.includes(k)),
-          ...free.filter((k) => !before.has(k)),
-        ]),
-      ]);
+      reach(
+        o.model,
+        switchedDirections(
+          wrt,
+          wrtVariables,
+          dirs[current]!,
+          parNames[current],
+          parNames[o.model],
+        ),
+      );
       current = o.model;
     }
     end.push(current);
@@ -607,15 +603,59 @@ function forwardDirections(
   return dirs.map((d) => d ?? []);
 }
 
+/** The names of `segment.wrt` that are fitted initial values (`Segment.wrtVariables`). */
+function fittedVariables(segment: Segment, varNames: string[][]): Set<string> {
+  if (segment.wrtVariables) return new Set(segment.wrtVariables);
+  const first = segment.nodes.find((n) => n.parent < 0);
+  return new Set(
+    first
+      ? (segment.wrt ?? []).filter((k) => varNames[first.model].includes(k))
+      : [],
+  );
+}
+
+/**
+ * The directions of a switch's target with parameters `free` (MxlPy
+ * `ForwardCarrier.switched_wrt`): its fitted parameters, the source's
+ * directions `from` it still has, then those it adds to the source's
+ * parameters `before`.
+ */
+export function switchedDirections(
+  wrt: string[],
+  wrtVariables: ReadonlySet<string>,
+  from: string[],
+  before: string[],
+  free: string[],
+): string[] {
+  const had = new Set(before);
+  return [
+    ...new Set([
+      ...wrt.filter((k) => free.includes(k) && !wrtVariables.has(k)),
+      ...from.filter((k) => free.includes(k)),
+      ...free.filter((k) => !had.has(k)),
+    ]),
+  ];
+}
+
+/** D (a parameter's default) / dθ, of a parameter a switch adds: fitted 1, else 0. */
+export function parameterRow(
+  name: string,
+  wrt: string[],
+  wrtVariables: ReadonlySet<string>,
+): number[] {
+  return wrt.map((k) => (k === name && !wrtVariables.has(k) ? 1 : 0));
+}
+
 /**
  * D (a variable's default initial value) / dθ, of a variable a switch adds
  * (MxlPy `ForwardCarrier._default_rows`): a fitted initial value 1, a
  * constant 0. MxlPy runs initial assignments (finite differences).
  */
-function initialRow(
+export function initialRow(
   model: ModelBuilderBase,
   name: string,
   wrt: string[],
+  wrtVariables: ReadonlySet<string>,
 ): number[] {
   const value = model.variables.get(name)?.value;
   if (value instanceof Base) {
@@ -623,7 +663,7 @@ function initialRow(
       `An edit adds the variable "${name}" with an initial assignment: its sensitivities need MxlPy`,
     );
   }
-  return wrt.map((k) => (k === name ? 1 : 0));
+  return wrt.map((k) => (k === name && wrtVariables.has(k) ? 1 : 0));
 }
 
 /** The executor running each segment as one {@link RunTree} call. */
