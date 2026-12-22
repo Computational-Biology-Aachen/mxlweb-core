@@ -77,6 +77,25 @@ int da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n
                DaTape **out_tape);
 
 /*
+ * da_forward for a caller that picks the points on the way: one IVP from (t0, y) with fixed
+ * parameters to t_end > t0, or to where solver_common.h's step hook (which must be set) stops it.
+ * The hook sees every accepted step and may call da_point(t) for times t in it, the last call
+ * before stopping being the time the solve ends at; without a stop the end is t_end. The end is
+ * the tape's last point and its state is left in y. The targets of da_backward's cotangent are
+ * the states at the points, in the order they were asked for.
+ * The same calls give the same steps, so a tape can be recorded again from the same start with
+ * a hook that asks for the same times (da_point_time).
+ * Returns 0, MXS_HOOK_STOP if the hook stopped it, else as da_forward (and then no tape).
+ */
+int da_steps(intptr_t model, intptr_t jac, int method, int n_y, double t0, double t_end, double *y,
+             int n_pars, const double *pars, double rtol, double atol, int nmax, int options,
+             double max_tape_bytes, DaTape **out_tape);
+/* Only inside da_steps' hook: a point at t, its index or a negative code. */
+int da_point(double t);
+int da_n_points(const DaTape *tape);
+double da_point_time(const DaTape *tape, int j);
+
+/*
  * Gradient of sum(cotangent * prediction) (cotangent laid out like
  * out_pred) w.r.t. the n_theta parameters adjoint was generated for, into
  * out_grad, and w.r.t. the initial state into out_lambda0 (n_y).

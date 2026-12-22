@@ -496,13 +496,15 @@ static void jacobian_point(void *vctx, int e, int seg, int j, double t, const do
 }
 
 /* Fills fjac (session_m x n_theta, column-major: the data rows, then the
- * prior rows) at x / pars_full, the point being feasible. Returns 0, or -1 on
- * allocation failure. */
+ * prior rows) at x / pars_full, the point being feasible. *failed: the experiment
+ * whose Jacobian failed as tree_jacobian reports it, -1 if none. Returns 0, or -1
+ * on allocation failure. */
 static int compute_jacobian(const JacobianSession *s, const double *x, const double *pars_full,
-                            double *fjac, int ldfjac) {
+                            double *fjac, int ldfjac, int *failed) {
+  *failed = -1;
   if (s->tree) {
     memset(fjac, 0, (size_t)ldfjac * (size_t)s->n_theta * sizeof(double));
-    if (tree_jacobian(s->tree, pars_full, s->log_flags, fjac, ldfjac) != 0) return -1;
+    if (tree_jacobian(s->tree, pars_full, s->log_flags, fjac, ldfjac, failed) != 0) return -1;
     prior_rows(s, x, NULL, fjac, ldfjac);
     return 0;
   }
@@ -628,9 +630,14 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
 
   /* iflag == 2: analytic Jacobian via one augmented (forward-sensitivity)
    * walk per experiment — see this file's own doc comment. */
-  int rc = compute_jacobian(s, x, pars_full, fjac, ldfjac);
+  int no_jac = -1;
+  int rc = compute_jacobian(s, x, pars_full, fjac, ldfjac, &no_jac);
   free(pars_full);
   if (rc < 0) return -1;
+  if (no_jac >= 0) { /* no way on from the accepted point */
+    s->rej.failed_exp = no_jac;
+    return EXP_EVAL_FAILED;
+  }
   report_jacobian_progress(s, m, fvec);
   if (g_cancel_fn && g_cancel_fn()) return FIT_CANCELLED;
   return 1;
@@ -891,8 +898,9 @@ int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, in
  * FIT_TARGET_REACHED = -2; -1 = allocation failure), plus FIT_CANCELLED = -3
  * when the registered cancel function asked to stop (jacobian_set_cancel_fn;
  * the parameters stay at the last accepted point), and EXP_EVAL_FAILED = -4 after
- * EXP_MAX_REJECTED failed evaluations in a row (jacobian_failed_experiment names
- * the experiment; the parameters stay at the last accepted point).
+ * EXP_MAX_REJECTED failed evaluations in a row, or if a Jacobian at an accepted
+ * point fails (tree_jacobian; jacobian_failed_experiment names the experiment; the
+ * parameters stay at the last accepted point).
  */
 int jacobian_chunk(int maxfev) {
   JacobianSession *s = g_jac;
@@ -1014,7 +1022,8 @@ int jacobian_chunk(int maxfev) {
 int jacobian_get_nfev(void) { return g_jac ? g_jac->total_nfev : 0; }
 
 /* The experiment whose failed evaluation ended the last jacobian_chunk with
- * EXP_EVAL_FAILED (the last of the failed evaluations in a row), or that failed
+ * EXP_EVAL_FAILED (the last of the failed evaluations in a row, or the one whose
+ * Jacobian failed), or that failed
  * jacobian_init's start (-9); -1 if none. */
 int jacobian_failed_experiment(void) {
   return g_jac ? g_jac->rej.failed_exp : g_init_failed_exp;
@@ -1033,16 +1042,22 @@ void jacobian_get_params(double *out) {
 /* Writes the analytic Jacobian of the residual at the current estimate
  * (m x n_theta, column-major, in x's possibly-log space; m = the data rows,
  * then the prior rows) into out — mainly
- * for tests/debugging, like adjoint_get_grad. Returns 0, or -1 without a
- * session / on allocation failure. */
+ * for tests/debugging, like adjoint_get_grad. Returns 0, -1 without a
+ * session / on allocation failure, or EXP_EVAL_FAILED if an experiment's failed
+ * (jacobian_failed_experiment; its rows are 0). */
 int jacobian_get_jacobian(double *out) {
   JacobianSession *s = g_jac;
   if (!s) return -1;
   double *pars_full = (double *)malloc((size_t)(s->n_pars > 0 ? s->n_pars : 1) * sizeof(double));
   if (!pars_full) return -1;
   build_pars_full(s, s->x, pars_full);
-  int rc = compute_jacobian(s, s->x, pars_full, out, session_m(s));
+  int failed = -1;
+  int rc = compute_jacobian(s, s->x, pars_full, out, session_m(s), &failed);
   free(pars_full);
+  if (rc == 0 && failed >= 0) {
+    s->rej.failed_exp = failed;
+    return EXP_EVAL_FAILED;
+  }
   return rc;
 }
 

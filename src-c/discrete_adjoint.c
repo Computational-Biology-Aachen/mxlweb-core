@@ -45,6 +45,7 @@
 #include "f2c.h"
 #include "lsoda.h"
 #include "nordsieck_tape.h"
+#include "solver_common.h"
 #ifndef MXS_NO_CVODES
 #include "sundials/src/cvodes/cvodes_impl.h"
 #include <cvodes/cvodes.h>
@@ -53,6 +54,7 @@
 #include <sunmatrix/sunmatrix_dense.h>
 #include <sunnonlinsol/sunnonlinsol_fixedpoint.h>
 #endif
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,6 +144,7 @@ struct DaTape {
   int *target_kind, *target_index;
 
   int n_points;
+  size_t cap_points, cap_states; /* da_steps: grown with every da_point */
   DaPoint *points;
   double *pt_states; /* n_points * n: the state at every data point */
 
@@ -284,6 +287,11 @@ static struct {
   int n_points, next; /* next data point to record */
   double *y_prev;     /* RADAU5: state at the start of the step SOLOUT reports */
   int status;
+  int steps;                    /* da_steps: points come from da_point */
+  double t_step;                /* the end of the step the hook looks at */
+  double nt_t, nt_h;            /* Nordsieck solvers: tn and h of Z there */
+  int nt_q;
+  const double *nt_Z;
 } R;
 
 static void add_point(DaTape *T, int step, int kind, double t, const double *y) {
@@ -295,6 +303,63 @@ static void add_point(DaTape *T, int step, int kind, double t, const double *y) 
   double *dst = T->pt_states + (size_t)R.next * (size_t)T->n;
   if (dst != y) memcpy(dst, y, (size_t)T->n * sizeof(double));
   R.next++;
+}
+
+/* ------------------------------------------------------------------ */
+/* da_steps: the step hook and the points it asks for                  */
+/* ------------------------------------------------------------------ */
+
+static void nordsieck_dense(double t, double *out, void *ctx) {
+  (void)ctx;
+  nordsieck_eval(R.T->n, R.nt_Z, R.nt_q, (t - R.nt_t) / R.nt_h, out);
+}
+
+/* Shows the step hook a Nordsieck solver's step (Z: its array after the step). 1: stop. */
+static int nordsieck_hook(double t_old, double t, const double *y, const double *Z, int q,
+                          double tn, double h) {
+  R.t_step = t;
+  R.nt_Z = Z;
+  R.nt_q = q;
+  R.nt_t = tn;
+  R.nt_h = h;
+  return call_step_hook(t_old, t, y, nordsieck_dense, NULL) || R.status != 0;
+}
+
+static void rd_dense(int n, const double *rec, double t, double *out);
+
+static void rd_hook_dense(double t, double *out, void *ctx) {
+  rd_dense(R.T->n, (const double *)ctx, t, out);
+}
+
+int da_point(double t) {
+  DaTape *T = R.T;
+  if (!T || !R.steps) return DA_BAD_INPUT;
+  if (R.status != 0) return R.status;
+  const size_t n = (size_t)T->n, need = (size_t)T->n_points + 1;
+  int st = grow(T, (void **)&T->points, &T->cap_points, need, sizeof(DaPoint));
+  if (st == 0) st = grow(T, (void **)&T->pt_states, &T->cap_states, need * n, sizeof(double));
+  if (st != 0) return R.status = st;
+  double *state = T->pt_states + (need - 1) * n;
+  int step = -1, kind = 0;
+  if (T->method == DA_METHOD_RADAU5) {
+    step = T->n_steps - 1;
+    kind = t == R.t_step ? PT_STEP_END : PT_DENSE;
+    const double *rec = T->steps + (size_t)step * (size_t)T->rec;
+    if (kind == PT_DENSE) rd_dense(T->n, rec, t, state);
+    else
+      for (size_t i = 0; i < n; i++) state[i] = rec[2 + i] + rec[2 + 3 * n + i];
+  } else {
+    const double s = (t - R.nt_t) / R.nt_h;
+    double *op = push_op(T, NT_OUTPUT, 3, &R.status);
+    if (!op) return R.status;
+    op[0] = T->n_points;
+    op[1] = s;
+    op[2] = R.nt_q;
+    nordsieck_eval(T->n, R.nt_Z, R.nt_q, s, state);
+  }
+  R.next = T->n_points;
+  add_point(T, step, kind, t, state);
+  return T->n_points++;
 }
 
 /* ------------------------------------------------------------------ */
@@ -423,6 +488,10 @@ static int rd_solout(integer *nr, doublereal *xold, doublereal *x, doublereal *y
       rd_dense(n, s, t, state);
       add_point(T, step, PT_DENSE, t, state);
     }
+  }
+  if (R.steps) {
+    R.t_step = *x;
+    if (call_step_hook(*xold, *x, y, rd_hook_dense, s) || R.status != 0) *irtrn = -1;
   }
   memcpy(R.y_prev, y, (size_t)n * sizeof(double));
   return 0;
@@ -698,6 +767,49 @@ static int ls_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
   return status;
 }
 
+/* da_steps with LSODA: as run_lsoda (radau5_wrapper.c), one step per call (ITASK = 5). */
+static int ls_steps(DaTape *T, double *y, double t_end, double rtol, double atol, int nmax,
+                    int options) {
+  const int n = T->n;
+  const int lrn = 20 + n * 13 + 3 * n, lrs = 20 + n * 6 + 3 * n + n * n + 2;
+  const int lrw = lrn > lrs ? lrn : lrs, liw = 20 + n;
+  double *rwork = (double *)calloc((size_t)lrw, sizeof(double));
+  int *iwork = (int *)calloc((size_t)liw, sizeof(int));
+  if (!rwork || !iwork) {
+    free(rwork);
+    free(iwork);
+    return DA_NO_MEMORY;
+  }
+  lsoda_common_struct_t S;
+  memset(&S, 0, sizeof(S));
+  S.tape = &NT_HOOKS;
+  S.conit_scale = 1.0;
+  S.interrupt = &mxs_interrupt;
+  int itask = 5, istate = 1, iopt = 1;
+  rwork[0] = t_end; /* RWORK(1): TCRIT */
+  iwork[5] = nmax;
+  double t = T->t0;
+  while (t < t_end && istate > 0) {
+    double tout = t_end;
+    const double t_old = t;
+    lsoda(ls_fcn, n, y, &t, &tout, 1, &rtol, &atol, &itask, &istate, &iopt, rwork, lrw, iwork, liw,
+          (options & DA_FORWARD_JAC) ? ls_jac : NULL, (options & DA_FORWARD_JAC) ? 1 : 2, &S);
+    if (mxs_interrupt) istate = MXS_INTERRUPTED;
+    if (istate < 0 || R.status != 0) break;
+    if (nordsieck_hook(t_old, t, y, rwork + S.lyh, S.nq, S.tn, S.h)) break;
+    if (iwork[10] > nmax) istate = -1;
+    else if (S.nhnil >= 10) istate = -7;
+  }
+  if (istate > 0 && R.status == 0 && !hook_stopped()) {
+    R.nt_Z = rwork + S.lyh; /* da_point(t_end) */
+    da_point(t_end);
+  }
+  free(rwork);
+  free(iwork);
+  if (R.status != 0) return R.status;
+  return istate < 0 ? istate : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* CVODE forward                                                       */
 /* ------------------------------------------------------------------ */
@@ -784,7 +896,28 @@ static int cv_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
       flag = CVodeSetNonlinConvCoef(mem, 0.1 * newton_scale); /* CVODE's default is 0.1 */
     }
     if (flag == CV_SUCCESS) flag = CVodeSetNordsieckTape(mem, &NT_HOOKS);
-    while (flag >= 0 && R.status == 0) {
+    int tiny_steps = 0;
+    while (R.steps && flag >= 0 && R.status == 0 && t < end) {
+      /* da_steps: one step at a time, as cvodes_wrapper.c */
+      const double t_old = t;
+      long int steps = 0;
+      CVodeGetNumSteps(mem, &steps);
+      if (steps >= nmax) {
+        flag = CV_TOO_MUCH_WORK;
+        break;
+      }
+      flag = CVode(mem, end, v, &t, CV_ONE_STEP);
+      if (mxs_interrupt) flag = MXS_INTERRUPTED;
+      if (flag < 0) break;
+      CVodeMem cm = (CVodeMem)mem;
+      cv_columns(cm, n, Z);
+      if (nordsieck_hook(t_old, t, y, Z, cm->cv_q, cm->cv_tn, cm->cv_h)) break;
+      double h = 0;
+      CVodeGetLastStep(mem, &h);
+      if (fabs(h) <= 4 * DBL_EPSILON * fabs(t) && ++tiny_steps >= 10) flag = CV_CONV_FAILURE;
+    }
+    if (R.steps && flag >= 0 && R.status == 0 && !hook_stopped()) da_point(end);
+    while (!R.steps && flag >= 0 && R.status == 0) {
       int is_point = R.next < R.n_points && R.t_points[R.next] <= end;
       double tout = is_point ? R.t_points[R.next] : end, tret = t;
       if (tout != t) {
@@ -952,6 +1085,90 @@ int da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n
   *out_tape = T;
   return 0;
 }
+
+/* Gives back what an array of cap elements doesn't use (a run with events has many short tapes). */
+static void trim(DaTape *T, void **buf, size_t cap, size_t used, size_t size) {
+  if (used == 0) used = 1;
+  if (used >= cap) return;
+  void *p = realloc(*buf, used * size);
+  if (!p) return;
+  *buf = p;
+  T->bytes -= (double)(cap - used) * (double)size;
+}
+
+int da_steps(intptr_t model, intptr_t jac, int method, int n_y, double t0, double t_end, double *y,
+             int n_pars, const double *pars, double rtol, double atol, int nmax, int options,
+             double max_tape_bytes, DaTape **out_tape) {
+  *out_tape = NULL;
+  if (method < DA_METHOD_RADAU5 || method > DA_METHOD_CVODE_ADAMS || n_y < 1 || !model || !jac ||
+      !isfinite(t0) || !(t_end > t0) || !step_hook)
+    return DA_BAD_INPUT;
+  DaTape *T = (DaTape *)calloc(1, sizeof(DaTape));
+  if (!T) return DA_NO_MEMORY;
+  T->method = method;
+  T->t0 = t0;
+  T->n = T->n_targets = n_y; /* the targets are the states */
+  T->n_pars = n_pars;
+  T->n_seg = 1;
+  T->model = (DaModelFn)model;
+  T->jac = (DaModelFn)jac;
+  T->seg_pars = dup_doubles(pars, (size_t)n_pars);
+  T->y0 = dup_doubles(y, (size_t)n_y);
+  T->target_kind = (int *)calloc((size_t)n_y, sizeof(int));
+  T->target_index = (int *)malloc((size_t)n_y * sizeof(int));
+  T->rec = 2 + 4 * n_y;
+  T->max_bytes = max_tape_bytes > 0 ? max_tape_bytes : INFINITY;
+  if (!T->seg_pars || !T->y0 || !T->target_kind || !T->target_index) {
+    da_free(T);
+    return DA_NO_MEMORY;
+  }
+  for (int i = 0; i < n_y; i++) T->target_index[i] = i;
+  memset(&R, 0, sizeof(R));
+  R.T = T;
+  R.pars = T->seg_pars;
+  R.steps = 1;
+  reset_hook_stopped();
+  int status;
+  switch (method) {
+  case DA_METHOD_RADAU5:
+    status = rd_forward(T, y, &t_end, rtol, atol, nmax, options, 1.0);
+    if (status == 0 && !hook_stopped()) {
+      R.t_step = t_end; /* RADAU5 may end an ulp short */
+      da_point(t_end);
+      status = R.status;
+    }
+    break;
+  case DA_METHOD_LSODA:
+    status = ls_steps(T, y, t_end, rtol, atol, nmax, options);
+    break;
+  default:
+    status = cv_forward(T, y, &t_end, rtol, atol, nmax, options, 1.0,
+                        method == DA_METHOD_CVODE_ADAMS);
+  }
+  memset(&R, 0, sizeof(R));
+  if (status == 0 && T->n_points == 0) status = DA_BAD_INPUT; /* the hook marked no end */
+  if (status == 0) {
+    memcpy(y, T->pt_states + (size_t)(T->n_points - 1) * (size_t)n_y, (size_t)n_y * sizeof(double));
+    for (int i = 0; i < n_y; i++)
+      if (!isfinite(y[i])) status = DA_NOT_FINITE;
+  }
+  if (status != 0) {
+    da_free(T);
+    return status;
+  }
+  const size_t ns = (size_t)T->n_steps, np = (size_t)T->n_points;
+  trim(T, (void **)&T->steps, (size_t)T->cap_steps, ns, (size_t)T->rec * sizeof(double));
+  trim(T, (void **)&T->step_seg, (size_t)T->cap_steps, ns, sizeof(int));
+  trim(T, (void **)&T->ops, T->cap_ops_d, T->n_ops_d, sizeof(double));
+  trim(T, (void **)&T->op_off, (size_t)T->cap_ops, (size_t)T->n_ops, sizeof(int));
+  trim(T, (void **)&T->points, T->cap_points, np, sizeof(DaPoint));
+  trim(T, (void **)&T->pt_states, T->cap_states, np * (size_t)n_y, sizeof(double));
+  *out_tape = T;
+  return hook_stopped() ? MXS_HOOK_STOP : 0;
+}
+
+int da_n_points(const DaTape *T) { return T ? T->n_points : 0; }
+double da_point_time(const DaTape *T, int j) { return T->points[j].t; }
 
 /* ------------------------------------------------------------------ */
 /* Backward                                                            */

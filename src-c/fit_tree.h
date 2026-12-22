@@ -75,15 +75,18 @@ int tree_m(const TreeProblem *Q);
  * fails or it is skipped (an ancestor failed), its row count isn't obs_n, or a model value
  * behind non-NaN data isn't finite; a host experiment if fn returns nonzero or a
  * non-finite residual. *failed receives the first such node (host experiment h:
- * n_nodes + h), -1 if none. Returns 0, or -1 out of memory. */
+ * n_nodes + h), -1 if none. If a model has events, a call without model_out runs the
+ * sensitivities too: a θ where an event has no derivative fails here (a rejected step), and
+ * tree_jacobian at the same θ costs nothing for the nodes. Returns 0, or -1 out of memory. */
 int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *model_out,
                    int *failed);
 
 /* The residuals' Jacobian w.r.t. x (θ = exp(x) where log_flags): fjac column-major with
  * ldfjac rows, the data and host rows only (the others untouched); a failed node's or
- * host experiment's rows are 0.
- * Returns 0, or -1 out of memory. */
+ * host experiment's rows are 0. *failed receives the first host experiment (n_nodes + h), or
+ * node of a problem with events, whose Jacobian failed, -1 if none: zero rows would let the
+ * fit stop there as if converged. Returns 0, or -1 out of memory. */
 int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, double *fjac,
-                  int ldfjac);
+                  int ldfjac, int *failed);
 
 #endif

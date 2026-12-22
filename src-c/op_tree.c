@@ -11,6 +11,7 @@
 #include "discrete_adjoint.h"
 #include "events.h"
 #include "finite_jacobian.h"
+#include "solver_common.h"
 
 /* radau5_wrapper.c / solver_common.c / cvodes_wrapper.c, called in-process. */
 extern void set_model_fn_ptr(ModelFn fn);
@@ -228,7 +229,8 @@ static int check_tree(const OtModel *models, int n_models, const OtTree *T, cons
     if (M->events && M->events->n_events > 0) {
       const int erc = ot_check_events(M->events, M->n_y, M->n_pars);
       if (erc != 0) return erc;
-      if (taped || opt->n_wrt > 0) return OT_UNSUPPORTED; /* values only so far */
+      if ((taped || opt->n_wrt > 0) && !ot_events_differentiable(M)) return OT_UNSUPPORTED;
+      if (!taped && opt->n_wrt > 0 && !M->aug_general) return OT_UNSUPPORTED;
     }
     if (taped && (!M->vjp || !M->jac)) return OT_UNSUPPORTED;
     if (opt->n_wrt > 0 && !taped) {
@@ -302,6 +304,7 @@ int ot_check(const OtModel *models, int n_models, const OtTree *T, const OtOptio
 typedef struct {
   int n_y, n_pars, n_wrt;
   double *x, *p, *S, *P;
+  unsigned char *moves; /* a taped run: the parameters that may depend on theta */
   double offset, clock;
 } State;
 
@@ -310,6 +313,7 @@ static void state_free(State *s) {
   free(s->p);
   free(s->S);
   free(s->P);
+  free(s->moves);
   memset(s, 0, sizeof *s);
 }
 
@@ -320,11 +324,12 @@ static int state_alloc(State *s, int n_y, int n_pars, int n_wrt) {
   s->n_wrt = n_wrt;
   s->x = (double *)malloc(nz(n_y) * sizeof(double));
   s->p = (double *)malloc(nz(n_pars) * sizeof(double));
+  s->moves = (unsigned char *)calloc(nz(n_pars), 1);
   if (n_wrt > 0) {
     s->S = (double *)calloc(nz(n_y * n_wrt), sizeof(double));
     s->P = (double *)calloc(nz(n_pars * n_wrt), sizeof(double));
   }
-  if (!s->x || !s->p || (n_wrt > 0 && (!s->S || !s->P))) {
+  if (!s->x || !s->p || !s->moves || (n_wrt > 0 && (!s->S || !s->P))) {
     state_free(s);
     return -1;
   }
@@ -334,6 +339,7 @@ static int state_alloc(State *s, int n_y, int n_pars, int n_wrt) {
 static void state_copy(State *dst, const State *src) {
   memcpy(dst->x, src->x, (size_t)src->n_y * sizeof(double));
   memcpy(dst->p, src->p, (size_t)src->n_pars * sizeof(double));
+  memcpy(dst->moves, src->moves, (size_t)src->n_pars);
   if (src->n_wrt > 0) {
     memcpy(dst->S, src->S, (size_t)src->n_y * src->n_wrt * sizeof(double));
     memcpy(dst->P, src->P, (size_t)src->n_pars * src->n_wrt * sizeof(double));
@@ -736,7 +742,24 @@ typedef struct {
   double *pts;
   double *pred;   /* the states at pts (n_pts x n_y) */
   DaTape *da;     /* NULL: zero length, or re-recorded by the backward (recompute mode) */
+  /* a model with events */
+  int *p_reg, *p_reg_mid; /* per parameter in p / p_mid the log's register of an event's value, -1:
+                             the caller's; NULL: all are */
+  int events;        /* an INTEGRATE through the event loop; n_pts are its rows then */
+  int log_from, log_to;
+  int reg_start, reg_end; /* the registers of dτ_start and dτ_end (0: they don't move) */
+  int *row_entry, *row_mark; /* OtEventRows' */
 } OpRec;
+
+/* One solve between events. */
+typedef struct {
+  double t0, t1;  /* t1: where the solver was sent, at or after the end */
+  double *x0, *p; /* the start; p follows x0 in one allocation */
+  int hit;        /* an event stopped it */
+  int n_pts;
+  double *pts;    /* its points' times, the end last */
+  DaTape *da;     /* NULL: re-recorded by the backward */
+} Stretch;
 
 struct OtTape {
   int n_models;
@@ -755,6 +778,9 @@ struct OtTape {
   int recompute;
   double held;     /* bytes of the INTEGRATE tapes held */
   double held_cap; /* above it: the recompute mode (INFINITY: no limit) */
+  OtEventLog log;  /* of the runs with events, and their solves */
+  int n_st, cap_st;
+  Stretch *st;
   /* the emitted rows, in order */
   int n_rows, cap_rows;
   int *row_op, *row_pt;
@@ -812,20 +838,37 @@ static int tape_row(OtTape *tp, int o, int pt, double t, const double *x, const 
   return 0;
 }
 
-/* The op's incoming state (x, p, clock); p_mid too for a SET. */
-static int tape_state(OtTape *tp, int o, const OtModel *M, const State *s, int mid) {
+/* The registers of the parameters the run's events set, or NULL if there are none. */
+static int tape_registers(const OtEventState *ev, int **out) {
+  int any = 0;
+  for (int q = 0; ev && q < ev->n_pars; q++) any |= ev->p_set[q];
+  if (!any) return 0;
+  int *r = *out = (int *)malloc(nz(ev->n_pars) * sizeof(int));
+  if (!r) return OT_NO_MEMORY;
+  for (int q = 0; q < ev->n_pars; q++) r[q] = ev->p_set[q] ? (int)ev->p_dp[q] : -1;
+  return 0;
+}
+
+/* The op's incoming state (x, clock, the parameters in force p); p_mid too for a SET. */
+static int tape_state(OtTape *tp, int o, const OtModel *M, const State *s, const double *p,
+                      const OtEventState *ev, int mid) {
   OpRec *R = &tp->rec[o];
   R->clock = s->clock;
   R->x_in = dup_d(s->x, M->n_y);
-  R->p = dup_d(s->p, M->n_pars);
-  if (mid) R->p_mid = dup_d(s->p, M->n_pars);
-  return R->x_in && R->p && (!mid || R->p_mid) ? 0 : OT_NO_MEMORY;
+  R->p = dup_d(p, M->n_pars);
+  if (mid) R->p_mid = dup_d(p, M->n_pars);
+  if (!R->x_in || !R->p || (mid && !R->p_mid)) return OT_NO_MEMORY;
+  return tape_registers(ev, &R->p_reg);
 }
 
 static void tape_drop_all(OtTape *tp) {
   for (int o = 0; o < tp->T.n_ops; o++) {
     da_free(tp->rec[o].da);
     tp->rec[o].da = NULL;
+  }
+  for (int i = 0; i < tp->n_st; i++) {
+    da_free(tp->st[i].da);
+    tp->st[i].da = NULL;
   }
   tp->held = 0.0;
 }
@@ -878,6 +921,89 @@ static int tape_record(const OtTape *tp, const OtModel *M, const OpRec *R, doubl
   return ot_of_da(rc);
 }
 
+/* A new tape counts against the budget: above it only the starts are kept. */
+static void tape_hold(OtTape *tp, DaTape **da) {
+  if (tp->recompute) {
+    da_free(*da);
+    *da = NULL;
+    return;
+  }
+  tp->held += da_tape_bytes(*da);
+  if (tp->held > tp->held_cap) {
+    tape_drop_all(tp);
+    tp->recompute = 1;
+  }
+}
+
+static int stretch_solve(const OtTape *tp, const OtModel *M, double t0, double t1, double *x,
+                         const double *p, DaTape **da) {
+  const int nmax = tp->opt.nmax > 0 ? tp->opt.nmax : OT_DEFAULT_NMAX;
+  return ot_of_da(da_steps((intptr_t)M->rhs, (intptr_t)M->jac, da_method_of(tp->opt.solver_id),
+                           M->n_y, t0, t1, x, M->n_pars, p, tp->opt.rtol, tp->opt.atol, nmax,
+                           DA_FORWARD_JAC, tp->opt.max_tape_bytes, da));
+}
+
+/* events.c's solve of a taped run (its step hook is set). */
+typedef struct {
+  OtTape *tp;
+  const OtModel *M;
+} TapedSolve;
+
+static int taped_solve(void *ctx, double t0, double t1, double *x, double *p) {
+  const TapedSolve *S = (const TapedSolve *)ctx;
+  OtTape *tp = S->tp;
+  const int n = S->M->n_y, np = S->M->n_pars;
+  if (tp->n_st == tp->cap_st) {
+    const int cap = tp->cap_st ? 2 * tp->cap_st : 8;
+    if (grow((void **)&tp->st, sizeof(Stretch), cap)) return OT_NO_MEMORY;
+    tp->cap_st = cap;
+  }
+  Stretch *st = &tp->st[tp->n_st++];
+  memset(st, 0, sizeof *st);
+  st->t0 = t0;
+  st->t1 = t1;
+  if (!(st->x0 = (double *)malloc(nz(n + np) * sizeof(double)))) return OT_NO_MEMORY;
+  st->p = st->x0 + n;
+  memcpy(st->x0, x, (size_t)n * sizeof(double));
+  memcpy(st->p, p, (size_t)np * sizeof(double));
+  const int rc = stretch_solve(tp, S->M, t0, t1, x, st->p, &st->da);
+  if (rc < 0) return rc;
+  st->hit = rc == MXS_HOOK_STOP;
+  st->n_pts = da_n_points(st->da);
+  if (!(st->pts = (double *)malloc(nz(st->n_pts) * sizeof(double)))) return OT_NO_MEMORY;
+  for (int j = 0; j < st->n_pts; j++) st->pts[j] = da_point_time(st->da, j);
+  tape_hold(tp, &st->da);
+  return rc;
+}
+
+/* The recompute mode: the stretch's tape again, stopping where its event was (not searched). */
+typedef struct {
+  const Stretch *st;
+  int k;
+} Replay;
+
+static int replay_step(void *ctx, double t_old, double t, const double *y, const MxsDense *dense) {
+  (void)t_old, (void)y, (void)dense;
+  Replay *r = (Replay *)ctx;
+  const Stretch *st = r->st;
+  const int asked = st->hit ? st->n_pts : st->n_pts - 1; /* without a stop the end is t1 */
+  while (r->k < asked && st->pts[r->k] <= t)
+    if (da_point(st->pts[r->k++]) < 0) return 1;
+  return st->hit && r->k == asked;
+}
+
+static int stretch_again(const OtTape *tp, const OtModel *M, const Stretch *st, DaTape **da) {
+  double *x = dup_d(st->x0, M->n_y);
+  if (!x) return OT_NO_MEMORY;
+  Replay r = {st, 0};
+  set_step_hook(replay_step, &r);
+  const int rc = stretch_solve(tp, M, st->t0, st->t1, x, st->p, da);
+  set_step_hook(NULL, NULL);
+  free(x);
+  if (rc < 0) return rc;
+  return da_n_points(*da) == st->n_pts ? 0 : OT_BAD_TREE;
+}
+
 /* ------------------------------------------------------------------ */
 /* The executor                                                        */
 /* ------------------------------------------------------------------ */
@@ -894,10 +1020,12 @@ typedef struct {
   /* PUSH stack of (p, P), stack_np parameters per entry */
   int depth, cap_depth, stack_np;
   double *stack_p, *stack_P;
+  unsigned char *stack_moves;
   int n_pars_max; /* length of is_dir */
   OtTape *tape;   /* ot_run_taped: the tape being recorded, else NULL */
   OtEventState *ev; /* the current run's events; NULL: the current model has none */
   double *p_ev;     /* the parameters in force with them (n_pars of the model) */
+  double *P_ev;     /* and their rows (n_pars per direction) */
 } Exec;
 
 /* The parameters in force: the SETs' (s->p) with those the run's events assigned over them. */
@@ -907,22 +1035,37 @@ static double *params_of(Exec *E, State *s) {
   return E->p_ev;
 }
 
+/* Their rows, n_pars per direction. */
+static double *dparams_of(Exec *E, State *s) {
+  if (!E->ev || s->n_wrt == 0) return s->P;
+  ot_event_state_dparams(E->ev, s->P, E->P_ev);
+  return E->P_ev;
+}
+
 /* A SET of parameter q: it wins over an event's value. p: params_of's. */
 static void set_param(Exec *E, State *s, double *p, int q, double v) {
   s->p[q] = p[q] = v;
   if (E->ev) E->ev->p_set[q] = 0;
 }
 
+/* Its row in direction r. P: dparams_of's. */
+static void set_dparam(State *s, double *P, int r, int q, double v) {
+  const size_t i = (size_t)r * s->n_pars + q;
+  s->P[i] = P[i] = v;
+}
+
 /* A fresh event state for model M (a node's start, a SWITCH). */
-static int events_for(Exec *E, const OtModel *M) {
+static int events_for(Exec *E, const OtModel *M, int n_wrt) {
   ot_event_state_free(E->ev);
   free(E->p_ev);
+  free(E->P_ev);
   E->ev = NULL;
-  E->p_ev = NULL;
+  E->p_ev = E->P_ev = NULL;
   if (!M->events || M->events->n_events == 0) return 0;
-  E->ev = ot_event_state_new(M);
+  E->ev = ot_event_state_new(M, n_wrt);
   E->p_ev = (double *)malloc(nz(M->n_pars) * sizeof(double));
-  return E->ev && E->p_ev ? 0 : OT_NO_MEMORY;
+  E->P_ev = (double *)malloc(nz(M->n_pars * n_wrt) * sizeof(double));
+  return E->ev && E->p_ev && E->P_ev ? 0 : OT_NO_MEMORY;
 }
 
 /* The run is over (or a new one starts): its events' state is dropped. */
@@ -951,7 +1094,7 @@ static int set_op(Exec *E, const OtModel *M, State *s, int o) {
   const double *consts = T->dargs + T->op_darg[o];
   const int n = M->n_y, np = M->n_pars, w = s->n_wrt, g = n + np;
   double *vals = E->vals, *grads = E->grads;
-  double *p = params_of(E, s); /* s->p itself without events */
+  double *p = params_of(E, s), *P = dparams_of(E, s); /* s->p and s->P without events */
   /* 1. pre_fn at the incoming state: values and their rows dθ */
   const int n_pre = L.n_fp + L.n_fx;
   double *pre_v = NULL, *pre_rows = NULL; /* n_pre values, w x n_pre rows */
@@ -978,7 +1121,7 @@ static int set_op(Exec *E, const OtModel *M, State *s, int o) {
         for (int i = 0; i < n; i++)
           if (gk[i] != 0.0) d += gk[i] * s->S[(size_t)r * n + i];
         for (int q = 0; q < np; q++)
-          if (gk[n + q] != 0.0) d += gk[n + q] * s->P[(size_t)r * np + q];
+          if (gk[n + q] != 0.0) d += gk[n + q] * P[(size_t)r * np + q];
         if (!isfinite(d)) {
           rc = OT_NONFINITE;
           goto done;
@@ -990,13 +1133,18 @@ static int set_op(Exec *E, const OtModel *M, State *s, int o) {
   /* 2. parameters: pre_fn's, then the constants (which cut the dependence on θ) */
   for (int k = 0; k < L.n_fp; k++) {
     set_param(E, s, p, L.fp[k], pre_v[k]);
-    for (int r = 0; r < w; r++) s->P[(size_t)r * np + L.fp[k]] = pre_rows[(size_t)r * n_pre + k];
+    s->moves[L.fp[k]] = 1;
+    for (int r = 0; r < w; r++) set_dparam(s, P, r, L.fp[k], pre_rows[(size_t)r * n_pre + k]);
   }
   for (int k = 0; k < L.n_cp; k++) {
     set_param(E, s, p, L.cp[k], consts[k]);
-    for (int r = 0; r < w; r++) s->P[(size_t)r * np + L.cp[k]] = 0.0;
+    s->moves[L.cp[k]] = 0;
+    for (int r = 0; r < w; r++) set_dparam(s, P, r, L.cp[k], 0.0);
   }
-  if (E->tape) memcpy(E->tape->rec[o].p_mid, s->p, (size_t)np * sizeof(double));
+  if (E->tape) {
+    memcpy(E->tape->rec[o].p_mid, p, (size_t)np * sizeof(double));
+    if ((rc = tape_registers(E->ev, &E->tape->rec[o].p_reg_mid)) != 0) goto done;
+  }
   /* 3. post_fn after the parameters: assigned parameters, then (initialise) the variables */
   const int n_post = L.n_qp + L.n_qx;
   if (n_post > 0) {
@@ -1015,7 +1163,7 @@ static int set_op(Exec *E, const OtModel *M, State *s, int o) {
         for (int i = 0; i < n; i++)
           if (gk[i] != 0.0) d += gk[i] * s->S[(size_t)r * n + i];
         for (int q = 0; q < np; q++)
-          if (gk[n + q] != 0.0) d += gk[n + q] * s->P[(size_t)r * np + q];
+          if (gk[n + q] != 0.0) d += gk[n + q] * P[(size_t)r * np + q];
         if (!isfinite(d)) {
           rc = OT_NONFINITE;
           goto done;
@@ -1026,7 +1174,8 @@ static int set_op(Exec *E, const OtModel *M, State *s, int o) {
     /* simultaneous: every row above read the state before any of these is set */
     for (int k = 0; k < L.n_qp; k++) {
       set_param(E, s, p, L.qp[k], vals[k]);
-      for (int r = 0; r < w; r++) s->P[(size_t)r * np + L.qp[k]] = rows[(size_t)r * n_post + k];
+      s->moves[L.qp[k]] = 1;
+      for (int r = 0; r < w; r++) set_dparam(s, P, r, L.qp[k], rows[(size_t)r * n_post + k]);
     }
     for (int k = 0; k < L.n_qx; k++) {
       s->x[L.qx[k]] = vals[L.n_qp + k];
@@ -1186,7 +1335,7 @@ static int integrate_taped(Exec *E, const OtModel *M, State *s, int o, int recor
   OtTape *tp = E->tape;
   OpRec *R = &tp->rec[o];
   const int n = M->n_y, ng = record ? n_grid : 0;
-  int rc = tape_state(tp, o, M, s, 0);
+  int rc = tape_state(tp, o, M, s, s->p, NULL, 0);
   if (rc != 0) return rc;
   R->t_end = t_end;
   R->n_pts = ng + 1;
@@ -1200,17 +1349,7 @@ static int integrate_taped(Exec *E, const OtModel *M, State *s, int o, int recor
     for (int k = 0; k < R->n_pts; k++) memcpy(R->pred + (size_t)k * n, s->x, (size_t)n * sizeof(double));
   } else {
     if ((rc = tape_record(tp, M, R, R->pred, &R->da)) != 0) return rc;
-    if (tp->recompute) {
-      da_free(R->da);
-      R->da = NULL;
-    } else {
-      tp->held += da_tape_bytes(R->da);
-      if (tp->held > tp->held_cap) {
-        /* together too large: keep only the start states, re-record per op backwards */
-        tape_drop_all(tp);
-        tp->recompute = 1;
-      }
-    }
+    tape_hold(tp, &R->da);
   }
   if (ng > 0) {
     const int snap = rows_snapshot(&E->rows, s, o);
@@ -1222,52 +1361,119 @@ static int integrate_taped(Exec *E, const OtModel *M, State *s, int o, int recor
   return 0;
 }
 
-/* One solve of the states for events.c. */
+/* One solve for events.c, of the states or the augmented state (L). */
 typedef struct {
   const OtModel *M;
   const OtOptions *opt;
+  Layout L;
 } EventSolve;
+
+static EventSolve event_solver(const OtModel *M, const OtOptions *opt, int w) {
+  EventSolve S = {M, opt, {M->rhs, 0, 0, M->n_y}};
+  if (w > 0) {
+    const Layout L = {M->aug_general, M->n_dir_p + w, 1, M->n_y * (1 + M->n_dir_p + w)};
+    S.L = L;
+  }
+  return S;
+}
 
 static int event_solve(void *ctx, double t0, double t1, double *x, double *p) {
   const EventSolve *S = (const EventSolve *)ctx;
-  const Layout L = {S->M->rhs, 0, 0, S->M->n_y};
-  init_output(0, L.n);
-  const int rc = solve(S->M, S->opt, &L, t0, t1, x, p);
+  init_output(0, S->L.n);
+  const int rc = solve(S->M, S->opt, &S->L, t0, t1, x, p);
   free_output();
   return rc;
 }
 
-/* integrate_op of a model with events (events.h); values only. */
+/* The rows of an INTEGRATE through the event loop, one snapshot per set of parameters. d_off:
+ * dO/dθ or NULL. Taped: a row's point is its number in the op. */
+static int push_event_rows(Exec *E, const OtModel *M, const State *s, int o, OtEventRows *got,
+                           const double *d_off) {
+  const int w = s->n_wrt;
+  int from = -1, snap = -1;
+  if (got->n > 0 && rows_reserve(&E->rows, got->n) != 0) return OT_NO_MEMORY;
+  for (int k = 0; k < got->n; k++) {
+    double *p = got->p + (size_t)got->snap[k] * M->n_pars;
+    if (got->snap[k] != from) {
+      State at = *s;
+      at.p = p;
+      if (w > 0) at.P = got->P + (size_t)got->snap[k] * M->n_pars * w;
+      from = got->snap[k];
+      if ((snap = rows_snapshot(&E->rows, &at, o)) < 0) return OT_NO_MEMORY;
+    }
+    double *x = got->x + (size_t)k * M->n_y;
+    double *Sr = w > 0 ? got->S + (size_t)k * M->n_y * w : NULL;
+    if (d_off) shift_rows(M, w, got->t[k], x, p, Sr, d_off, -1.0, E->vals);
+    rows_push(&E->rows, got->t[k], x, Sr, snap, E->tape ? k : got->pt[k]);
+  }
+  return 0;
+}
+
+/* A register for a boundary's dtau; 0 if it doesn't move. Negative: OT_NO_MEMORY. */
+static int boundary_register(OtEventLog *log, const double *dtau, int w) {
+  return dtau && any_nonzero(dtau, w) ? ot_event_log_register(log) : 0;
+}
+
+/* integrate_events of a taped run: values, and the log and tapes event_vjp transposes. */
+static int integrate_events_taped(Exec *E, const OtModel *M, State *s, int o, int record) {
+  const OtTree *T = E->T;
+  OtTape *tp = E->tape;
+  OpRec *R = &tp->rec[o];
+  const double *d = T->dargs + T->op_darg[o];
+  const int n_grid = T->iargs[T->op_iarg[o]], w = E->opt->n_wrt;
+  if (d[0] < s->clock || (n_grid > 0 && d[1] < s->clock)) return OT_BAD_TREE;
+  int rc = tape_state(tp, o, M, s, params_of(E, s), E->ev, 0);
+  if (rc != 0) return rc;
+  R->events = 1;
+  R->t_end = d[0];
+  R->log_from = tp->log.n;
+  const double *moved = T->op_tau && T->op_tau[o] >= 0 && w > 0 ? T->dargs + T->op_tau[o] : NULL;
+  if ((R->reg_start = boundary_register(&tp->log, moved, w)) < 0 ||
+      (R->reg_end = boundary_register(&tp->log, moved ? moved + w : NULL, w)) < 0)
+    return OT_NO_MEMORY;
+  if (ot_event_log_move(&tp->log, M, s->clock, s->x, R->p, R->reg_start, 0) != 0)
+    return OT_NO_MEMORY;
+  TapedSolve S = {tp, M};
+  OtEventSens sens = {.log = &tp->log, .start = R->reg_start, .n_stretch = tp->n_st, .moves = s->moves};
+  OtEventRows got;
+  memset(&got, 0, sizeof got);
+  rc = ot_integrate_events(M, E->ev, taped_solve, &S, E->opt->rtol, s->clock, d[0], s->x, s->p,
+                           record ? n_grid : 0, d + 1, record ? &got : NULL, &sens);
+  if (rc == 0) rc = push_event_rows(E, M, s, o, &got, NULL);
+  R->n_pts = got.n;
+  R->row_entry = got.entry;
+  R->row_mark = got.mark;
+  got.entry = got.mark = NULL;
+  ot_event_rows_free(&got);
+  if (rc != 0) return rc;
+  if (ot_event_log_move(&tp->log, M, d[0], s->x, params_of(E, s), 0, R->reg_end) != 0)
+    return OT_NO_MEMORY;
+  R->log_to = tp->log.n;
+  s->clock = d[0];
+  return 0;
+}
+
+/* integrate_shifted of a model with events (events.h). An event at the start has dτ_start. */
 static int integrate_events(Exec *E, const OtModel *M, State *s, int o, int record) {
   const OtTree *T = E->T;
   const double *d = T->dargs + T->op_darg[o];
   const int n_grid = T->iargs[T->op_iarg[o]];
   if (d[0] < s->clock || (n_grid > 0 && d[1] < s->clock)) return OT_BAD_TREE;
   if (record && E->sink->traj) return OT_UNSUPPORTED;
-  EventSolve S = {M, E->opt};
+  const int w = s->n_wrt, tau = T->op_tau && w > 0 ? T->op_tau[o] : -1;
+  const double *moved = tau < 0 ? NULL : T->dargs + tau; /* dτ_start, dτ_end, dO */
+  if (moved) shift_rows(M, w, s->clock, s->x, params_of(E, s), s->S, moved, -1.0, E->vals);
+  EventSolve S = event_solver(M, E->opt, w);
+  OtEventSens sens = {.S = s->S, .P = s->P, .dtau = moved};
   OtEventRows got;
   memset(&got, 0, sizeof got);
   int rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, s->clock, d[0], s->x, s->p,
-                               record ? n_grid : 0, d + 1, record ? &got : NULL);
-  if (rc == 0 && got.n > 0) {
-    /* one snapshot per set of parameters */
-    int from = -1, snap = -1;
-    if (rows_reserve(&E->rows, got.n) != 0) rc = OT_NO_MEMORY;
-    for (int k = 0; k < got.n && rc == 0; k++) {
-      if (got.snap[k] != from) {
-        State at = *s;
-        at.p = got.p + (size_t)got.snap[k] * M->n_pars;
-        from = got.snap[k];
-        if ((snap = rows_snapshot(&E->rows, &at, o)) < 0) {
-          rc = OT_NO_MEMORY;
-          break;
-        }
-      }
-      rows_push(&E->rows, got.t[k], got.x + (size_t)k * M->n_y, NULL, snap, got.pt[k]);
-    }
-  }
+                               record ? n_grid : 0, d + 1, record ? &got : NULL,
+                               w > 0 ? &sens : NULL);
+  if (rc == 0) rc = push_event_rows(E, M, s, o, &got, moved ? moved + 2 * (size_t)w : NULL);
   ot_event_rows_free(&got);
   if (rc != 0) return rc;
+  if (moved) shift_rows(M, w, d[0], s->x, params_of(E, s), s->S, moved + w, 1.0, E->vals);
   s->clock = d[0];
   return 0;
 }
@@ -1367,10 +1573,79 @@ static int steady_op(Exec *E, const OtModel *M, State *s, int node, int o, int r
   return 0;
 }
 
+/* Whether the state (and with with_S its sensitivities, as steady_op) changes slowly enough. */
+static int events_settled(Exec *E, const OtModel *M, State *s, const Layout *L, double t,
+                          double tol, int with_S) {
+  const Layout vals = {M->rhs, 0, 0, M->n_y};
+  double *p = params_of(E, s);
+  if (!rhs_small(&vals, t, s->x, p, E->z2, tol)) return 0;
+  if (!with_S) return 1;
+  State at = *s;
+  at.p = p;
+  at.P = dparams_of(E, s);
+  /* S' = J S + df/dp chain: the general layout's state directions and its parameter ones at 0 */
+  const int n = M->n_y;
+  chain_of(M, &at, E->chain);
+  pack(M, L, &at, E->z);
+  L->fn(L->n, t, E->z, E->z2, p);
+  const double *dp = E->z2 + n, *ds = E->z2 + (size_t)n * (1 + M->n_dir_p);
+  double f2 = 0.0, y2 = 0.0;
+  for (int i = 0; i < n; i++) {
+    f2 += E->z2[i] * E->z2[i];
+    y2 += s->x[i] * s->x[i];
+  }
+  for (int r = 0; r < s->n_wrt; r++) {
+    for (int i = 0; i < n; i++) {
+      double f = ds[(size_t)r * n + i];
+      for (int k = 0; k < M->n_dir_p; k++) {
+        const double c = E->chain[(size_t)r * M->n_dir_p + k];
+        if (c != 0.0) f += c * dp[(size_t)k * n + i];
+      }
+      const double v = s->S[(size_t)r * n + i];
+      f2 += f * f;
+      y2 += v * v;
+    }
+  }
+  if (!isfinite(f2)) return 0;
+  const double yn = sqrt(y2);
+  return sqrt(f2) / (yn > 1.0 ? yn : 1.0) < tol;
+}
+
+/* OT_SS_RHS of a model with events: from *t on, windows ending at 1, 10, 100, ... after it. */
+static int settle_events(Exec *E, const OtModel *M, State *s, EventSolve *S, OtEventSens *with,
+                         double *t, double t_max, double tol, int with_S) {
+  const double t0 = *t;
+  int rc = 0, converged = events_settled(E, M, s, &S->L, *t, tol, with_S);
+  for (double next = 1.0; !converged && *t - t0 < t_max; next *= 10.0) {
+    if (next > t_max) next = t_max;
+    int executed = E->ev->n_executed;
+    const double len = t0 + next - *t;
+    if ((rc = ot_integrate_events(M, E->ev, event_solve, S, E->opt->rtol, *t, *t + len, s->x, s->p,
+                                  0, NULL, NULL, with)) != 0)
+      return rc;
+    *t += len;
+    converged = events_settled(E, M, s, &S->L, *t, tol, with_S);
+    if (converged && E->ev->n_executed != executed) {
+      /* the same length again has to stay free of events (t_max doesn't limit this check) */
+      executed = E->ev->n_executed;
+      if ((rc = ot_integrate_events(M, E->ev, event_solve, S, E->opt->rtol, *t, *t + len, s->x,
+                                    s->p, 0, NULL, NULL, with)) != 0)
+        return rc;
+      *t += len;
+      converged = E->ev->n_executed == executed;
+    }
+  }
+  return converged ? 0 : OT_NOT_CONVERGED;
+}
+
 /* steady_op of a model with events: the same windows through the event loop. A window in which an
  * event executed doesn't count as converged (periodic events can bring the state back at every
  * window's end); an event later than the window that converges isn't waited for. A delayed one
- * could still be pending at the steady state, so those are refused. */
+ * could still be pending at the steady state, so those are refused.
+ *
+ * S is integrated along, through the events, whatever the op asks for: they can change the
+ * conserved totals and parameters. From the converged state on no event fires, so the implicit
+ * function theorem holds from there, with the integrated S for the totals (OT_SS_SENS_IFT). */
 static int steady_events(Exec *E, const OtModel *M, State *s, int o, int record) {
   const OtTree *T = E->T;
   const int *a = T->iargs + T->op_iarg[o];
@@ -1380,21 +1655,25 @@ static int steady_events(Exec *E, const OtModel *M, State *s, int o, int record)
   if (record && E->sink->traj) return OT_UNSUPPORTED;
   for (int e = 0; e < M->events->n_events; e++)
     if (M->events->flags[e] & OT_EV_DELAYED) return OT_UNSUPPORTED;
-  EventSolve S = {M, E->opt};
-  const Layout L = {M->rhs, 0, 0, n};
+  const int w = s->n_wrt, ift = w > 0 && a[2] == OT_SS_SENS_IFT;
+  EventSolve S = event_solver(M, E->opt, w);
+  OtEventSens sens = {.S = s->S, .P = s->P}, *with = w > 0 ? &sens : NULL;
   double t = s->clock;
-  int converged = 0;
+  const int before = E->ev->n_executed;
   /* the start's events, before any criterion looks at the state */
   int rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t, s->x, s->p, 0, NULL,
-                               NULL);
+                               NULL, with);
+  if (rc != 0) return rc;
   if (crit == OT_SS_WINDOWS) {
     const double win = d[1] > 0.0 ? d[1] : OT_SS_DEFAULT_WINDOW;
     double *y1 = E->z2;
-    for (int k = 0; k < OT_SS_MAX_WINDOWS && !converged && rc == 0; k++) {
+    int converged = 0;
+    for (int k = 0; k < OT_SS_MAX_WINDOWS && !converged; k++) {
       memcpy(y1, s->x, (size_t)n * sizeof(double));
       const int executed = E->ev->n_executed;
-      rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + win, s->x, s->p, 0,
-                               NULL, NULL);
+      if ((rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + win, s->x, s->p,
+                                    0, NULL, NULL, with)) != 0)
+        return rc;
       t += win;
       double s2 = 0.0;
       for (int i = 0; i < n; i++) {
@@ -1403,35 +1682,33 @@ static int steady_events(Exec *E, const OtModel *M, State *s, int o, int record)
       }
       converged = sqrt(s2) < tol && E->ev->n_executed == executed;
     }
-  } else {
-    const double t_max = d[1], t0 = t;
-    converged = rc == 0 && rhs_small(&L, t, s->x, params_of(E, s), E->z2, tol);
-    for (double next = 1.0; rc == 0 && !converged && t - t0 < t_max; next *= 10.0) {
-      if (next > t_max) next = t_max;
-      int executed = E->ev->n_executed;
-      const double len = t0 + next - t;
-      rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + len, s->x, s->p, 0,
-                               NULL, NULL);
-      t += len;
-      converged = rc == 0 && rhs_small(&L, t, s->x, params_of(E, s), E->z2, tol);
-      if (converged && E->ev->n_executed != executed) {
-        /* the same length again has to stay free of events (t_max doesn't limit this check) */
-        executed = E->ev->n_executed;
-        rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + len, s->x, s->p, 0,
-                                 NULL, NULL);
-        t += len;
-        converged = rc == 0 && E->ev->n_executed == executed;
-      }
-    }
+    if (!converged) return OT_NOT_CONVERGED;
+  } else if ((rc = settle_events(E, M, s, &S, with, &t, d[1], tol, w > 0 && !ift)) != 0) {
+    return rc;
   }
-  if (rc != 0 || !converged) return rc != 0 ? rc : OT_NOT_CONVERGED;
+  /* taped: only the steady state itself is differentiated, not the way to it */
+  if (E->tape && E->ev->n_executed != before) return OT_EVENT_STEADY;
+  if (ift) {
+    State at = *s;
+    at.p = params_of(E, s);
+    at.P = dparams_of(E, s);
+    if (!chain_covered(M, &at, E->is_dir)) return OT_CHAIN;
+    chain_of(M, &at, E->chain);
+    rc = steady_sensitivities(M, &at, E->chain, &S.L);
+    /* An event can leave a continuum of steady states (it switched the reaction off): only the
+     * way there says which one, and the integrated S has it once it has settled too. */
+    if (rc == OT_SINGULAR && E->ev->n_executed > 0)
+      rc = crit == OT_SS_RHS ? settle_events(E, M, s, &S, with, &t, d[1], tol, 1) : 0;
+    if (rc != 0) return rc;
+  }
   if (record && n_rows > 0) {
     State at = *s;
     at.p = params_of(E, s);
+    at.P = dparams_of(E, s);
     const int snap = rows_snapshot(&E->rows, &at, o);
     if (snap < 0 || rows_reserve(&E->rows, n_rows) != 0) return OT_NO_MEMORY;
     for (int k = 0; k < n_rows; k++)
-      rows_push(&E->rows, at_end ? t : s->clock, s->x, NULL, snap, -1);
+      rows_push(&E->rows, at_end ? t : s->clock, s->x, s->S, snap, -1);
   }
   /* the clock doesn't move: the run goes on from it */
   return ot_event_state_rebase(M, E->ev, s->clock, s->x, s->p);
@@ -1443,18 +1720,22 @@ static int push_op(Exec *E, State *s) {
     /* an empty stack in another model's size (an earlier node's, or before a SWITCH) */
     free(E->stack_p);
     free(E->stack_P);
+    free(E->stack_moves);
     E->stack_p = E->stack_P = NULL;
+    E->stack_moves = NULL;
     E->cap_depth = 0;
     E->stack_np = np;
   }
   if (E->depth == E->cap_depth) {
     int cap = E->cap_depth ? 2 * E->cap_depth : 2;
     if (grow((void **)&E->stack_p, (size_t)np * sizeof(double), cap) ||
+        grow((void **)&E->stack_moves, (size_t)np, cap) ||
         (w > 0 && grow((void **)&E->stack_P, (size_t)np * w * sizeof(double), cap)))
       return OT_NO_MEMORY;
     E->cap_depth = cap;
   }
   memcpy(E->stack_p + (size_t)E->depth * np, s->p, (size_t)np * sizeof(double));
+  memcpy(E->stack_moves + (size_t)E->depth * np, s->moves, (size_t)np);
   if (w > 0) memcpy(E->stack_P + (size_t)E->depth * np * w, s->P, (size_t)np * w * sizeof(double));
   E->depth++;
   return 0;
@@ -1465,6 +1746,7 @@ static int pop_op(Exec *E, State *s) {
   if (E->depth == 0) return OT_POP_EMPTY;
   E->depth--;
   memcpy(s->p, E->stack_p + (size_t)E->depth * np, (size_t)np * sizeof(double));
+  memcpy(s->moves, E->stack_moves + (size_t)E->depth * np, (size_t)np);
   if (w > 0) memcpy(s->P, E->stack_P + (size_t)E->depth * np * w, (size_t)np * w * sizeof(double));
   return 0;
 }
@@ -1497,9 +1779,12 @@ static int switch_op(Exec *E, const OtModel **Mp, State *s, int o) {
     const double *v0 = is_x ? s->x : s->p, *D0 = is_x ? s->S : s->P;
     if (j >= 0) {
       v[q] = v0[j];
+      if (!is_x) t.moves[q] = s->moves[j];
       for (int r = 0; r < w; r++) D[(size_t)r * n_new + q] = D0[(size_t)r * n_old + j];
     } else {
       v[q] = d[slot];
+      if (E->tape && !is_x)
+        t.moves[q] = (unsigned char)any_nonzero(rows + (size_t)slot * E->opt->n_wrt, E->opt->n_wrt);
       for (int r = 0; r < w; r++) D[(size_t)r * n_new + q] = rows[(size_t)slot * w + r];
       slot++;
     }
@@ -1511,7 +1796,7 @@ static int switch_op(Exec *E, const OtModel **Mp, State *s, int o) {
   *Mp = N;
   mark_directions(E, N, w);
   rows_shape(&E->rows, ny, np, w);
-  return events_for(E, N);
+  return events_for(E, N, E->tape ? 1 : w);
 }
 
 /* Hands the run's rows to the sink, at output times offset + local time. */
@@ -1546,13 +1831,13 @@ static int run_node(Exec *E, int k, State *s) {
   mark_directions(E, M, s->n_wrt);
   E->depth = 0;
   int simulated = 0;
-  int ev_rc = events_for(E, M);
+  int ev_rc = events_for(E, M, E->tape ? 1 : s->n_wrt); /* taped: its registers */
   if (ev_rc != 0) return ev_rc;
   for (int o = T->op_start[k]; o < T->op_start[k] + T->op_count[k]; o++) {
     int rc = 0;
     switch (T->op_code[o]) {
       case OT_SET:
-        if (E->tape && (rc = tape_state(E->tape, o, M, s, 1)) != 0) break;
+        if (E->tape && (rc = tape_state(E->tape, o, M, s, params_of(E, s), E->ev, 1)) != 0) break;
         rc = set_op(E, M, s, o);
         break;
       case OT_RESTART:
@@ -1562,15 +1847,16 @@ static int run_node(Exec *E, int k, State *s) {
         events_reset(E);
         break;
       case OT_INTEGRATE:
-        rc = E->ev     ? integrate_events(E, M, s, o, record)
-             : E->tape ? integrate_taped(E, M, s, o, record)
-                       : integrate_shifted(E, M, s, k, o, record);
+        if (E->ev)
+          rc = E->tape ? integrate_events_taped(E, M, s, o, record) : integrate_events(E, M, s, o, record);
+        else
+          rc = E->tape ? integrate_taped(E, M, s, o, record) : integrate_shifted(E, M, s, k, o, record);
         simulated = 1;
         break;
       case OT_STEADY:
         rc = E->ev ? steady_events(E, M, s, o, record) : steady_op(E, M, s, k, o, record);
         /* the steady state (x_in) and its parameters */
-        if (rc == 0 && E->tape) rc = tape_state(E->tape, o, M, s, 0);
+        if (rc == 0 && E->tape) rc = tape_state(E->tape, o, M, s, params_of(E, s), E->ev, 0);
         simulated = 1;
         break;
       case OT_PUSH:
@@ -1595,11 +1881,11 @@ static int run_node(Exec *E, int k, State *s) {
       }
       case OT_EMIT_STATE:
         if (E->tape) {
-          if ((rc = tape_state(E->tape, o, M, s, 0)) != 0) break;
-          if (record && (rc = tape_row(E->tape, o, -1, s->clock, s->x, s->p)) != 0) break;
+          if ((rc = tape_state(E->tape, o, M, s, params_of(E, s), E->ev, 0)) != 0) break;
+          if (record && (rc = tape_row(E->tape, o, -1, s->clock, s->x, params_of(E, s))) != 0) break;
         }
         if (record && E->sink->row) {
-          rc = E->sink->row(E->sink->ctx, k, o, s->offset, 0.0, s->x, s->S, params_of(E, s), s->P);
+          rc = E->sink->row(E->sink->ctx, k, o, s->offset, 0.0, s->x, s->S, params_of(E, s), dparams_of(E, s));
           if (rc != 0) {
             E->abort_rc = rc;
             return OT_ABORTED;
@@ -1678,7 +1964,11 @@ static int run_tree(const OtModel *models, int n_models, const OtTree *T, const 
     }
     int status;
     if (par < 0) {
-      state_from(&s, &start->states[root++]);
+      state_from(&s, &start->states[root]);
+      for (int q = 0; tape && q < M->n_pars; q++)
+        for (int r = 0; r < opt->n_wrt; r++)
+          s.moves[q] |= tape->root_P[tape->root_P_off[root] + (size_t)r * M->n_pars + q] != 0.0;
+      root++;
       status = OT_OK;
     } else if (top == 0 || !path_ok[top - 1]) {
       status = OT_SKIPPED;
@@ -1739,8 +2029,10 @@ done:
   rows_free(&E.rows);
   free(E.stack_p);
   free(E.stack_P);
+  free(E.stack_moves);
   ot_event_state_free(E.ev);
   free(E.p_ev);
+  free(E.P_ev);
   return rc;
 }
 
@@ -1763,7 +2055,18 @@ void ot_tape_free(OtTape *tp) {
     free(R->pts);
     free(R->pred);
     da_free(R->da);
+    free(R->p_reg);
+    free(R->p_reg_mid);
+    free(R->row_entry);
+    free(R->row_mark);
   }
+  for (int i = 0; i < tp->n_st; i++) {
+    free(tp->st[i].x0);
+    free(tp->st[i].pts);
+    da_free(tp->st[i].da);
+  }
+  free(tp->st);
+  ot_event_log_free(&tp->log);
   free(tp->rec);
   free(tp->models);
   for (size_t i = 0; i < sizeof tp->own_i / sizeof tp->own_i[0]; i++) free(tp->own_i[i]);
@@ -1971,7 +2274,9 @@ static int lstsq_t(int m, int n, double *A, const double *mu, double *v, int *pe
 typedef struct {
   OtTape *tp;
   double **cot;  /* per op: its rows' state cotangents (INTEGRATE: n_pts x n_y), or NULL */
-  double **cotp; /* per op: its rows' derived cotangents' d/dp (n_pars), or NULL */
+  double **cotp; /* per op: its rows' derived cotangents' d/dp (n_pars; through the event loop
+                    n_pars per row, as the parameters change on the way), or NULL */
+  double *reg;   /* the cotangents of the event log's registers */
   double *grad;  /* dθ */
   double *G, *f, *f2, *v, *v2, *work, *mat, *mat2;
   int *perm;
@@ -1985,6 +2290,17 @@ static double dot(const double *a, const double *b, int n) {
   double s = 0.0;
   for (int i = 0; i < n; i++) s += a[i] * b[i];
   return s;
+}
+
+/* The cotangents mu of the parameters in force onto the caller's (lp) and the registers of those
+ * an event set (p_reg: OpRec's). */
+static void add_params(Back *B, double *lp, const int *p_reg, const double *mu, int n_pars) {
+  for (int q = 0; mu && q < n_pars; q++) {
+    if (p_reg && p_reg[q] >= 0)
+      B->reg[p_reg[q]] += mu[q];
+    else
+      lp[q] += mu[q];
+  }
 }
 
 static int set_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
@@ -2014,7 +2330,8 @@ static int set_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
       if (wpost[k] == 0.0) continue;
       const double *gk = B->G + (size_t)k * g;
       for (int i = 0; i < n; i++) lx[i] += wpost[k] * gk[i];
-      for (int q = 0; q < np; q++) lp[q] += wpost[k] * gk[n + q];
+      for (int q = 0; q < np; q++) B->f2[q] = wpost[k] * gk[n + q];
+      add_params(B, lp, R->p_reg_mid, B->f2, np);
     }
   }
   /* 2. parameters: the constants cut, pre_fn's pass on (cp overrides fp) */
@@ -2030,7 +2347,8 @@ static int set_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
       if (wpre[k] == 0.0) continue;
       const double *gk = B->G + (size_t)k * g;
       for (int i = 0; i < n; i++) lx[i] += wpre[k] * gk[i];
-      for (int q = 0; q < np; q++) lp[q] += wpre[k] * gk[n + q];
+      for (int q = 0; q < np; q++) B->f2[q] = wpre[k] * gk[n + q];
+      add_params(B, lp, R->p_reg, B->f2, np);
     }
   }
   for (int i = 0; i < n; i++)
@@ -2114,6 +2432,80 @@ done:
   return rc;
 }
 
+/* An INTEGRATE through the event loop: its log transposed, with its rows and solves. */
+typedef struct {
+  Back *B;
+  const OtModel *M;
+  int o, row; /* row: the last one not added yet */
+} EventBack;
+
+static int event_vjp_at(void *ctx, int entry, int stretch, double *lam, double *mu) {
+  EventBack *V = (EventBack *)ctx;
+  Back *B = V->B;
+  const OtTape *tp = B->tp;
+  const OpRec *R = &tp->rec[V->o];
+  const OtModel *M = V->M;
+  const int n = M->n_y, np = M->n_pars;
+  const double *cot = B->cot[V->o], *cotp = B->cotp[V->o];
+  const Stretch *st = stretch >= 0 ? &tp->st[stretch] : NULL;
+  double *c = NULL, *lam0 = NULL;
+  DaTape *tmp = NULL;
+  int rc = 0;
+  if (st) {
+    c = (double *)calloc(nz(st->n_pts * n), sizeof(double));
+    lam0 = (double *)malloc(nz(n + np) * sizeof(double));
+    if (!c || !lam0) {
+      rc = OT_NO_MEMORY;
+      goto done;
+    }
+    add_to(c + (size_t)(st->n_pts - 1) * n, lam, n);
+  }
+  for (; V->row >= 0 && R->row_entry[V->row] == entry; V->row--) {
+    const size_t k = (size_t)V->row;
+    if (cot) add_to(st ? c + (size_t)R->row_mark[k] * n : lam, cot + k * n, n);
+    if (cotp) add_to(mu, cotp + k * np, np);
+  }
+  if (!st) goto done;
+  DaTape *da = st->da;
+  if (!da) {
+    if ((rc = stretch_again(tp, M, st, &tmp)) != 0) goto done;
+    da = tmp;
+  }
+  rc = ot_of_da(da_backward(da, (intptr_t)M->vjp, 0, np, c, lam0 + n, lam0));
+  if (rc != 0) goto done;
+  memcpy(lam, lam0, (size_t)n * sizeof(double));
+  add_to(mu, lam0 + n, np);
+done:
+  da_free(tmp);
+  free(c);
+  free(lam0);
+  return rc;
+}
+
+static int event_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) {
+  const OtTape *tp = B->tp;
+  const OpRec *R = &tp->rec[o];
+  const int n = M->n_y, np = M->n_pars, w = tp->opt.n_wrt;
+  double *mu = (double *)calloc(nz(np), sizeof(double));
+  if (!mu) return OT_NO_MEMORY;
+  EventBack V = {B, M, o, R->n_pts - 1};
+  int rc = ot_event_log_vjp(&tp->log, R->log_from, R->log_to, n, np, lx, mu, B->reg, event_vjp_at, &V);
+  if (rc == 0 && (R->reg_start > 0 || R->reg_end > 0)) {
+    const double *dtau = tp->T.dargs + tp->T.op_tau[o];
+    for (int r = 0; r < w; r++) {
+      if (R->reg_start > 0) B->grad[r] += B->reg[R->reg_start] * dtau[r];
+      if (R->reg_end > 0) B->grad[r] += B->reg[R->reg_end] * dtau[w + r];
+    }
+  }
+  for (int i = 0; i < n && rc == 0; i++)
+    if (!isfinite(lx[i])) rc = OT_NONFINITE;
+  for (int q = 0; q < np && rc == 0; q++)
+    if (!isfinite(mu[q])) rc = OT_NONFINITE;
+  add_params(B, lp, R->p_reg, mu, np);
+  free(mu);
+  return rc;
+}
+
 /* The transposed implicit function theorem: forward [J; L] S = [-df/dp dp; L S_in], so for
  * a cotangent mu of the steady state, v = [J; L]^+T mu gives λ_in = L^T v_L and
  * λ_p = -df/dp^T v_J (vjp). */
@@ -2135,11 +2527,10 @@ static int steady_vjp(Back *B, const OtModel *M, int o, double *lx, double *lp) 
     lx[i] = s;
   }
   M->vjp(n, R->clock, R->x_in, v, R->p, B->f2, B->v2);
-  for (int q = 0; q < M->n_pars; q++) {
+  for (int q = 0; q < M->n_pars; q++)
     if (!isfinite(B->v2[q])) return OT_NONFINITE;
-    lp[q] += B->v2[q];
-  }
-  add_to(lp, B->cotp[o], M->n_pars);
+  add_params(B, lp, R->p_reg, B->v2, M->n_pars);
+  add_params(B, lp, R->p_reg, B->cotp[o], M->n_pars);
   for (int i = 0; i < n; i++)
     if (!isfinite(lx[i])) return OT_NONFINITE;
   return 0;
@@ -2186,34 +2577,41 @@ static int scatter_rows(Back *B, const double *row_cot) {
     const int n = M->n_y, np = M->n_pars, nd = M->n_derived;
     const double *c = row_cot + off;
     off += (size_t)(n + nd);
-    const int pts = code == OT_INTEGRATE ? tp->rec[o].n_pts : 1;
+    const int events = tp->rec[o].events, pts = code == OT_INTEGRATE ? tp->rec[o].n_pts : 1;
     if (!B->cot[o] && !(B->cot[o] = (double *)calloc(nz(pts * n), sizeof(double))))
       return OT_NO_MEMORY;
     double *dst = B->cot[o] + (size_t)(code == OT_INTEGRATE ? tp->row_pt[r] : 0) * n;
-    add_to(dst, c, n);
-    if (!any_nonzero(c + n, nd)) continue;
-    /* derived cotangents: not of an EMIT_STATE (MxlPy: weight variables only there) */
-    if (code == OT_EMIT_STATE || !M->derived_grad) return OT_UNSUPPORTED;
-    if (!B->cotp[o] && !(B->cotp[o] = (double *)calloc(nz(np), sizeof(double))))
-      return OT_NO_MEMORY;
-    M->derived_grad(n, tp->row_t[r], tp->row_x + tp->row_x_off[r], B->G,
-                    tp->row_p + tp->row_p_off[r]);
-    for (int d = 0; d < nd; d++) {
-      const double cd = c[n + d];
-      if (cd == 0.0) continue;
-      const double *gd = B->G + (size_t)d * (n + np);
-      for (int i = 0; i < n; i++) dst[i] += cd * gd[i];
-      for (int q = 0; q < np; q++) B->cotp[o][q] += cd * gd[n + q];
-    }
+    double *x = tp->row_x + tp->row_x_off[r], *p = tp->row_p + tp->row_p_off[r];
     const int tau = tp->T.op_tau ? tp->T.op_tau[o] : -1, w = tp->opt.n_wrt;
     const double *d_off = tau >= 0 ? tp->T.dargs + tau + 2 * (size_t)w : NULL;
-    if (d_off && M->derived_dt && any_nonzero(d_off, w)) {
-      M->derived_dt(n, tp->row_t[r], tp->row_x + tp->row_x_off[r], B->G,
-                    tp->row_p + tp->row_p_off[r]);
-      double s = 0.0;
-      for (int d = 0; d < nd; d++)
-        if (c[n + d] != 0.0) s += c[n + d] * B->G[d];
-      sub_moved(B->grad, s, d_off, w);
+    const int moves = d_off && any_nonzero(d_off, w);
+    add_to(dst, c, n);
+    if (any_nonzero(c + n, nd)) {
+      /* derived cotangents: not of an EMIT_STATE (MxlPy: weight variables only there) */
+      if (code == OT_EMIT_STATE || !M->derived_grad) return OT_UNSUPPORTED;
+      if (!B->cotp[o] && !(B->cotp[o] = (double *)calloc(nz((events ? pts : 1) * np), sizeof(double))))
+        return OT_NO_MEMORY;
+      double *dst_p = B->cotp[o] + (size_t)(events ? tp->row_pt[r] : 0) * np;
+      M->derived_grad(n, tp->row_t[r], x, B->G, p);
+      for (int d = 0; d < nd; d++) {
+        const double cd = c[n + d];
+        if (cd == 0.0) continue;
+        const double *gd = B->G + (size_t)d * (n + np);
+        for (int i = 0; i < n; i++) dst[i] += cd * gd[i];
+        for (int q = 0; q < np; q++) dst_p[q] += cd * gd[n + q];
+      }
+      if (moves && M->derived_dt) {
+        M->derived_dt(n, tp->row_t[r], x, B->G, p);
+        double s = 0.0;
+        for (int d = 0; d < nd; d++)
+          if (c[n + d] != 0.0) s += c[n + d] * B->G[d];
+        sub_moved(B->grad, s, d_off, w);
+      }
+    }
+    if (events && moves && any_nonzero(dst, n)) {
+      /* the output offset, S - f(x_row, t_row) dO (integrate_vjp does it for the other ops) */
+      M->rhs(n, tp->row_t[r], x, B->f, p);
+      sub_moved(B->grad, dot(dst, B->f, n), d_off, w);
     }
   }
   return 0;
@@ -2240,6 +2638,7 @@ int ot_backward(OtTape *tp, const double *row_cot, double *out_grad, double *out
   B.cot = (double **)calloc(nz(T->n_ops), sizeof(double *));
   B.cotp = (double **)calloc(nz(T->n_ops), sizeof(double *));
   B.grad = (double *)calloc(nz(w), sizeof(double));
+  B.reg = (double *)calloc((size_t)tp->log.n_reg + 1, sizeof(double));
   B.G = (double *)malloc(nz(n_g) * sizeof(double));
   B.f = (double *)malloc(nz(big) * sizeof(double));
   B.f2 = (double *)malloc(nz(big) * sizeof(double));
@@ -2260,7 +2659,7 @@ int ot_backward(OtTape *tp, const double *row_cot, double *out_grad, double *out
   double *lp2 = (double *)malloc(nz(n_pars) * sizeof(double));
   double *stack = (double *)malloc(nz(n_pars * (T->n_ops > 0 ? T->n_ops : 1)) * sizeof(double));
   int rc = 0;
-  if (!B.cot || !B.cotp || !B.grad || !B.G || !B.f || !B.f2 || !B.v || !B.v2 || !B.work ||
+  if (!B.cot || !B.cotp || !B.grad || !B.reg || !B.G || !B.f || !B.f2 || !B.v || !B.v2 || !B.work ||
       !B.mat || !B.mat2 || !B.perm || !acc_x || !acc_p || !end_model || !lx || !lp || !lx2 ||
       !lp2 || !stack) {
     rc = OT_NO_MEMORY;
@@ -2291,7 +2690,7 @@ int ot_backward(OtTape *tp, const double *row_cot, double *out_grad, double *out
           rc = set_vjp(&B, Mo, o, lx, lp);
           break;
         case OT_INTEGRATE:
-          rc = integrate_vjp(&B, Mo, o, lx, lp);
+          rc = tp->rec[o].events ? event_vjp(&B, Mo, o, lx, lp) : integrate_vjp(&B, Mo, o, lx, lp);
           break;
         case OT_STEADY:
           rc = steady_vjp(&B, Mo, o, lx, lp);
@@ -2349,6 +2748,7 @@ done:
   free(B.cot);
   free(B.cotp);
   free(B.grad);
+  free(B.reg);
   free(B.G);
   free(B.f);
   free(B.f2);

@@ -283,10 +283,11 @@ function fitInitError(rc: number): string {
 }
 
 /** EXP_EVAL_FAILED (-4): the C driver rejects a failed evaluation as a step
- * and gives up after 8 in a row (fit_experiments.h). */
+ * and gives up after 8 in a row (fit_experiments.h), or if a Jacobian fails at the best
+ * parameters so far (fit_tree.h). */
 function lmChunkError(info: number): string {
   return info === -4
-    ? "Fit stopped: the model failed at 8 trial parameter sets in a row."
+    ? "Fit stopped: the model failed at 8 trial parameter sets in a row, or its sensitivities failed at the best one so far."
     : `Fit failed (code ${info}).`;
 }
 

@@ -48,6 +48,10 @@ struct TreeProblem {
   int *host_m, *host_off;
   HostExpFn host_fn;
   double *host_res, *host_jac;
+  /* models with events: the last evaluation's Jacobian (tree_residuals) */
+  int has_events;
+  double *cache, *cache_theta; /* (n_targets * n_points) x n_theta, natural θ */
+  int cached;
 };
 
 void tree_problem_free(TreeProblem *Q) {
@@ -91,6 +95,8 @@ void tree_problem_free(TreeProblem *Q) {
   free(Q->host_off);
   free(Q->host_res);
   free(Q->host_jac);
+  free(Q->cache);
+  free(Q->cache_theta);
   free(Q);
 }
 
@@ -389,6 +395,16 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
     tree_problem_free(Q);
     return -1;
   }
+  for (int m = 0; m < n_handles; m++) Q->has_events |= Q->models[m].events != NULL;
+  if (Q->has_events) {
+    const size_t rows = (size_t)n_targets * n_points;
+    Q->cache = (double *)calloc((rows > 0 ? rows : 1) * w, nd);
+    Q->cache_theta = (double *)malloc(w * nd);
+    if (!Q->cache || !Q->cache_theta) {
+      tree_problem_free(Q);
+      return -1;
+    }
+  }
   *out = Q;
   return 0;
 }
@@ -548,13 +564,26 @@ static void failed_nodes(const TreeProblem *Q, int *out) {
 
 int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *model_out,
                    int *failed) {
-  Ctx c = {Q, fvec, model_out, NULL, NULL, theta, 0, -1};
-  if (run(Q, &c, 0) != 0) return -1;
+  /* An event can have no derivative at a θ whose values are fine (OT_EVENT_TIED, _GRAZING):
+   * the fit must reject that θ before accepting it, so its evaluations run the sensitivities
+   * too, and tree_jacobian takes them from here. Model values alone don't need them. */
+  const int with = Q->has_events && !model_out && Q->n_theta > 0;
+  const int rows = Q->n_targets * Q->n_points;
+  if (with) {
+    Q->cached = 0;
+    memset(Q->cache, 0, (size_t)rows * Q->n_theta * sizeof(double));
+  }
+  Ctx c = {Q, fvec, model_out, with ? Q->cache : NULL, NULL, theta, rows, -1};
+  if (run(Q, &c, with) != 0) return -1;
   int *bad = (int *)malloc((size_t)(Q->n_nodes > 0 ? Q->n_nodes : 1) * sizeof(int));
   if (!bad) return -1;
   failed_nodes(Q, bad);
   clear_failed(Q, fvec, model_out, NULL, 0, bad);
   free(bad);
+  if (with && c.failed < 0) {
+    memcpy(Q->cache_theta, theta, (size_t)Q->n_theta * sizeof(double));
+    Q->cached = 1;
+  }
   if (c.failed >= 0 && fvec) {
     /* non-finite values: the node's residuals are 0 already where they were bad; zero the
      * rest of that node too, as a failed experiment */
@@ -571,15 +600,28 @@ int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *mo
 }
 
 int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, double *fjac,
-                  int ldfjac) {
-  Ctx c = {Q, NULL, NULL, fjac, log_flags, theta, ldfjac, -1};
-  if (run(Q, &c, 1) != 0) return -1;
-  int *bad = (int *)malloc((size_t)(Q->n_nodes > 0 ? Q->n_nodes : 1) * sizeof(int));
-  if (!bad) return -1;
-  failed_nodes(Q, bad);
-  if (c.failed >= 0) bad[c.failed] = 1;
-  clear_failed(Q, NULL, NULL, fjac, ldfjac, bad);
-  free(bad);
-  for (int h = 0; h < Q->n_host; h++) host_eval(Q, h, theta, NULL, log_flags, fjac, ldfjac);
+                  int ldfjac, int *failed) {
+  *failed = -1;
+  if (Q->cached && memcmp(Q->cache_theta, theta, (size_t)Q->n_theta * sizeof(double)) == 0) {
+    const int rows = Q->n_targets * Q->n_points;
+    for (int r = 0; r < Q->n_theta; r++) {
+      const double chain = log_flags && log_flags[r] ? theta[r] : 1.0;
+      for (int i = 0; i < rows; i++)
+        fjac[i + (size_t)r * ldfjac] = chain * Q->cache[i + (size_t)r * rows];
+    }
+  } else {
+    Ctx c = {Q, NULL, NULL, fjac, log_flags, theta, ldfjac, -1};
+    if (run(Q, &c, 1) != 0) return -1;
+    int *bad = (int *)malloc((size_t)(Q->n_nodes > 0 ? Q->n_nodes : 1) * sizeof(int));
+    if (!bad) return -1;
+    failed_nodes(Q, bad);
+    if (c.failed >= 0) bad[c.failed] = 1;
+    clear_failed(Q, NULL, NULL, fjac, ldfjac, bad);
+    free(bad);
+    *failed = c.failed;
+  }
+  for (int h = 0; h < Q->n_host; h++)
+    if (host_eval(Q, h, theta, NULL, log_flags, fjac, ldfjac) && *failed < 0)
+      *failed = Q->n_nodes + h;
   return 0;
 }
