@@ -150,6 +150,11 @@ export class OdeModelBuilder extends ModelBuilderBase {
   }
 
   protected mxlModel(): Record<string, Record<string, MxlEntity>> {
+    if (this.events.size > 0) {
+      throw new Error(
+        `buildMxlJson: the .mxl.json format has events only in kinetic models (${[...this.events.keys()].join(", ")})`,
+      );
+    }
     return {
       variables: this.mxlVariables((id) => ({
         fn: (this.differentials.get(id) ?? new Num(0)).toJson(),

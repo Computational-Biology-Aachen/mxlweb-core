@@ -29,8 +29,8 @@ export const kineticSchema: JsonSchema = {
     spec_version: {
       type: "string",
       description:
-        "Version of the .mxl.json format (pre-1.0: a minor bump may break, see ADR 0011). 0.2 adds units, 0.3 adds data (`data_ref`), 0.4 array-valued derived quantities that depend on parameters, variables or time (ADR 0015), 0.5 terms and hidden-state nn_blocks (ADR 0008 §6); earlier files remain valid.",
-      enum: ["0.1", "0.2", "0.3", "0.4", "0.5"],
+        "Version of the .mxl.json format (pre-1.0: a minor bump may break, see ADR 0011). 0.2 adds units, 0.3 adds data (`data_ref`), 0.4 array-valued derived quantities that depend on parameters, variables or time (ADR 0015), 0.5 terms and hidden-state nn_blocks (ADR 0008 §6), 0.6 events (ADR 0017); earlier files remain valid.",
+      enum: ["0.1", "0.2", "0.3", "0.4", "0.5", "0.6"],
     },
     kind: {
       type: "string",
@@ -117,6 +117,14 @@ export const kineticSchema: JsonSchema = {
             "Terms keyed by name, in composition order (spec_version 0.5). Like nn_blocks, a consumer must interpret them to simulate the model.",
           additionalProperties: {
             $ref: "#/$defs/term",
+          },
+        },
+        events: {
+          type: "object",
+          description:
+            "Events keyed by name, in declaration order (spec_version 0.6, ADR 0017). A consumer that can't run them must reject the document. The order decides between simultaneous events of equal priority.",
+          additionalProperties: {
+            $ref: "#/$defs/event",
           },
         },
       },
@@ -848,6 +856,86 @@ export const kineticSchema: JsonSchema = {
         texName: {
           type: "string",
           description: "LaTeX rendering of the symbol.",
+        },
+      },
+    },
+    event: {
+      type: "object",
+      description:
+        "A discontinuity: when `trigger` crosses zero in `direction`, the variables and parameters in `assignments` get new values (spec_version 0.6, ADR 0017). Expressions may read variables, parameters, derived quantities, reaction rates and `time`.",
+      required: ["trigger", "assignments"],
+      additionalProperties: false,
+      properties: {
+        trigger: {
+          $ref: "#/$defs/node",
+          description:
+            "Function whose zero crossing triggers the event. A boolean expression counts as -1 (false) and 1 (true).",
+        },
+        assignments: {
+          type: "array",
+          description:
+            "The new values, applied together but written in order: an entry that reads the target of an earlier one reads its new value. Derived quantities and rates have their values from before the event.",
+          items: {
+            type: "object",
+            required: ["target", "fn"],
+            additionalProperties: false,
+            properties: {
+              target: {
+                type: "string",
+                description:
+                  "Name of a variable or parameter; at most one entry per target.",
+              },
+              fn: {
+                $ref: "#/$defs/node",
+                description: "Its new value.",
+              },
+            },
+          },
+        },
+        direction: {
+          type: "string",
+          enum: ["rising", "falling", "both"],
+          description:
+            "Which crossings trigger: `rising` from negative to positive. Absent means `both`.",
+        },
+        once: {
+          type: "boolean",
+          description: "Fires at most once per run. Absent means false.",
+        },
+        delay: {
+          $ref: "#/$defs/node",
+          description:
+            "Time from the trigger to the assignments, evaluated at the trigger; must not be negative. Absent means 0.",
+        },
+        condition: {
+          $ref: "#/$defs/node",
+          description:
+            "Exact boolean form of the trigger, for state checks: at the initial time, after another event's assignments, and for `persistent_trigger`. A number is true unless it is 0. Absent means `trigger > 0`, `trigger < 0` for a falling event.",
+        },
+        priority: {
+          $ref: "#/$defs/node",
+          description:
+            "Among events executing at the same time the highest priority runs first, those without one last, ties in declaration order.",
+        },
+        fire_at_initial_time: {
+          type: "boolean",
+          description:
+            "Fires at the start of a run if the condition holds there. Absent means false.",
+        },
+        values_at: {
+          type: "string",
+          enum: ["trigger", "execution"],
+          description:
+            "Whether a delayed event's values are computed at the trigger or at the execution. Absent means `trigger`.",
+        },
+        persistent_trigger: {
+          type: "boolean",
+          description:
+            "False: a pending execution is cancelled if the condition turns false before it. Absent means true.",
+        },
+        displayName: {
+          type: "string",
+          description: "Human-readable label for UI and code generation.",
         },
       },
     },

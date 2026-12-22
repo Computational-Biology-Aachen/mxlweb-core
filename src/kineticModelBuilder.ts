@@ -27,7 +27,7 @@ import {
   nnBlockMxlpyImportNames,
   planNNBlockMxlpy,
 } from "./nnBlockMxlpy.js";
-import { eventCondition, eventTrigger } from "./events.js";
+import { asBase, eventCondition, eventTrigger } from "./events.js";
 import { pyFloat, pyMetaKwargs, usesSlider } from "./pyString.js";
 import type { Unit } from "./units/index.js";
 
@@ -402,7 +402,34 @@ export class KineticModelBuilder extends ModelBuilderBase {
       readouts: this.mxlReadouts(),
       nn_blocks: this.mxlNNBlocks(),
       ...this.mxlTermsSection(),
+      ...(this.events.size > 0 ? { events: this.mxlEvents() } : {}),
     };
+  }
+
+  private mxlEvents(): Record<string, MxlEntity> {
+    const node = (v: number | Base | undefined) =>
+      v === undefined ? undefined : asBase(v).toJson();
+    return Object.fromEntries(
+      [...this.events].map(([id, ev]): [string, MxlEntity] => [
+        id,
+        {
+          trigger: ev.trigger.toJson(),
+          assignments: Object.entries(ev.assignments).map(([target, fn]) => ({
+            target,
+            fn: fn.toJson(),
+          })),
+          direction: ev.direction,
+          once: ev.once,
+          delay: node(ev.delay),
+          condition: node(ev.condition),
+          priority: node(ev.priority),
+          fire_at_initial_time: ev.fireAtInitialTime,
+          values_at: ev.valuesAt,
+          persistent_trigger: ev.persistentTrigger,
+          displayName: ev.displayName,
+        },
+      ]),
+    );
   }
 
   private mxlReactions(): Record<string, MxlEntity> {

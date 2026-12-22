@@ -1,6 +1,13 @@
 /** Events through every export and import: the same tables and compiled functions, or a named error. */
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { JSDOM } from "jsdom";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  compileModelNode,
+  loadRadauNode,
+} from "../src/backends/wasm/nodeLoader.js";
+import { simulate } from "../src/backends/wasm/simulate.js";
 import type { ModelEvent } from "../src/events.js";
 import * as core from "../src/index.js";
 import { KineticModelBuilder } from "../src/kineticModelBuilder.js";
@@ -13,7 +20,11 @@ import {
   Num,
   parseExpression as e,
 } from "../src/mathml/index.js";
-import type { ModelBuilderBase } from "../src/modelBuilderBase.js";
+import type {
+  ModelBuilderBase,
+  MxlJsonDocument,
+} from "../src/modelBuilderBase.js";
+import { mxlJsonToModel } from "../src/mxl.js";
 import { OdeModelBuilder } from "../src/odeModelBuilder.js";
 import { modelToSbml, sbmlToModel } from "../src/sbml.js";
 
@@ -81,6 +92,82 @@ describe("model.ts", () => {
     );
     expect(again.events.get("dose")!.displayName).toBe("Dose #1");
     expect(again.buildMxlweb()).toBe(m.buildMxlweb());
+  });
+});
+
+describe(".mxl.json", () => {
+  it("keeps the events, as spec_version 0.6", () => {
+    const m = model();
+    const json = m.buildMxlJson("m");
+    expect(JSON.parse(json).spec_version).toBe("0.6");
+    const again = mxlJsonToModel(json);
+    expect(again.buildMxlJson("m")).toBe(json);
+    expect(again.buildWatEvents()).toEqual(m.buildWatEvents());
+    expect(JSON.parse(model({}).buildMxlJson("m")).spec_version).toBe("0.2");
+  });
+
+  it("has no events in ODE models", () => {
+    const m = new OdeModelBuilder()
+      .addVariable("x", { value: 1 })
+      .addEvent("ev", { trigger: e("x - 2"), assignments: { x: new Num(0) } });
+    expect(() => m.buildMxlJson("m")).toThrow(/events only in kinetic models/);
+  });
+});
+
+// absent in a standalone checkout
+const FIXTURES = resolve(
+  process.cwd(),
+  "../../misc/mxl-schemas/tests/events.fixtures.json",
+);
+describe.skipIf(!existsSync(FIXTURES))("the shared fixtures", () => {
+  const {
+    model: doc,
+    rows,
+    errors,
+  } = JSON.parse(existsSync(FIXTURES) ? readFileSync(FIXTURES, "utf8") : "{}");
+
+  it("have the same time course", async () => {
+    const m = mxlJsonToModel(doc);
+    const mod = await loadRadauNode();
+    const out = await simulate(
+      mod,
+      {
+        requestId: "t",
+        rhsWat: m.buildWat(),
+        events: m.buildWatEvents(),
+        allDerivedFn: "",
+        selectDerivedFn: "",
+        initialValues: m.resolveInitialValues(),
+        rhsNames: m.getNames(),
+        allDerivedNames: [],
+        selectDerivedNames: [],
+        tEnd: rows.at(-1).time,
+        nTimePoints: 1,
+        tEval: rows.map((r: { time: number }) => r.time),
+        pars: m.resolveAllAddressableValues(),
+        parNames: m.getAllAddressableNames(),
+        method: "radau5",
+        calculateDerived: false,
+        rtol: 1e-10,
+        atol: 1e-12,
+      },
+      (wat) => compileModelNode(wat, mod),
+    );
+    rows.forEach((row: Record<string, number>, k: number) =>
+      m.getNames().forEach((name, i) => {
+        // |a - b| <= 1e-6 |b|
+        expect(
+          Math.abs(out.values[k][i] - row[name]),
+          `${name} at ${row.time}`,
+        ).toBeLessThanOrEqual(1e-6 * Math.abs(row[name]));
+      }),
+    );
+  });
+
+  it.each(Object.entries(errors ?? {}))("%s is refused", (_, bad) => {
+    expect(() =>
+      mxlJsonToModel(bad as MxlJsonDocument).buildWatEvents(),
+    ).toThrow();
   });
 });
 

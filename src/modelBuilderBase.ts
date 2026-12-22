@@ -423,6 +423,17 @@ export type MxlEntity = {
   output_scales?: number[];
   /** `terms` entries only (with `fn`, `target_kind`, `mechanism`). */
   target?: string;
+  /** `events` entries only (with `displayName`) — see {@link ModelEvent}. */
+  trigger?: JsonNode;
+  assignments?: Array<{ target: string; fn: JsonNode }>;
+  direction?: ModelEvent["direction"];
+  once?: boolean;
+  delay?: JsonNode;
+  condition?: JsonNode;
+  priority?: JsonNode;
+  fire_at_initial_time?: boolean;
+  values_at?: ModelEvent["valuesAt"];
+  persistent_trigger?: boolean;
   /** `units` (custom unit) entries only — see {@link CustomUnit}. */
   symbol?: string;
   tex?: string;
@@ -432,7 +443,7 @@ export type MxlEntity = {
 /** A complete `.mxl.json` document, as emitted by {@link ModelBuilderBase.buildMxlJson}. */
 export type MxlJsonDocument = {
   $schema: string;
-  spec_version: "0.1" | "0.2" | "0.3" | "0.4" | "0.5";
+  spec_version: "0.1" | "0.2" | "0.3" | "0.4" | "0.5" | "0.6";
   kind: MxlKind;
   model_id: string;
   description?: string;
@@ -2029,13 +2040,17 @@ ${chains.join("\n")};
       // 0.3 adds `data_ref`; without data the document stays valid 0.2.
       // 0.4: arrays that depend on more than data (mxl-schemas ADR 0015).
       // 0.5: terms, hidden-state blocks, input/output scales (ADR 0008 §6).
-      spec_version: this.usesSpec05()
-        ? "0.5"
-        : this.data.size === 0
-          ? "0.2"
-          : this.hasDynamicArrays()
-            ? "0.4"
-            : "0.3",
+      // 0.6: events (ADR 0017).
+      spec_version:
+        this.events.size > 0
+          ? "0.6"
+          : this.usesSpec05()
+            ? "0.5"
+            : this.data.size === 0
+              ? "0.2"
+              : this.hasDynamicArrays()
+                ? "0.4"
+                : "0.3",
       kind,
       model_id: modelId,
       ...(description !== undefined ? { description } : {}),

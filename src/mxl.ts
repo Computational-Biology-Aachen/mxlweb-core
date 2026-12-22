@@ -299,6 +299,32 @@ function addTerms(
   }
 }
 
+/** Revive `events` (mxl-schemas 0.6). */
+function addEvents(builder: KineticModelBuilder, doc: MxlJsonDocument): void {
+  for (const [id, entry] of Object.entries(section(doc, "events"))) {
+    const assignments = entry.assignments!;
+    const targets = new Set(assignments.map((a) => a.target));
+    if (targets.size < assignments.length) {
+      throw new Error(`event "${id}" assigns a target twice`);
+    }
+    builder.addEvent(id, {
+      trigger: nodeFromJson(entry.trigger!),
+      assignments: Object.fromEntries(
+        assignments.map((a) => [a.target, nodeFromJson(a.fn)]),
+      ),
+      direction: entry.direction,
+      once: entry.once,
+      delay: entry.delay && valueFromNode(entry.delay),
+      condition: entry.condition && nodeFromJson(entry.condition),
+      priority: entry.priority && valueFromNode(entry.priority),
+      fireAtInitialTime: entry.fire_at_initial_time,
+      valuesAt: entry.values_at,
+      persistentTrigger: entry.persistent_trigger,
+      displayName: entry.displayName,
+    });
+  }
+}
+
 /**
  * Revive the data a document's `data_ref` names, from the already-parsed
  * sidecar `data` (the caller resolves and reads the file, as for
@@ -357,6 +383,7 @@ function buildKinetic(
   addTerms(builder, doc);
   addDerived(builder, doc);
   addReadouts(builder, doc);
+  addEvents(builder, doc);
   return builder;
 }
 
