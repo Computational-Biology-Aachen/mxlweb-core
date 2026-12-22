@@ -284,6 +284,9 @@ describe("Python and LaTeX", () => {
   it("lists the events in LaTeX", () => {
     expect(new KineticModelBuilder().buildTexEvents()).toBe("");
     const tex = model().buildTexEvents();
+    const [first] = model().eventTex();
+    expect(first.name).toBe("Dose #1");
+    expect(tex).toContain(first.when);
     expect(tex).toContain("\\text{Dose \\#1: } & \\text{when }");
     expect(tex).toContain("\\text{after a delay of }");
     expect(tex).toContain("& log \\leftarrow x + k");

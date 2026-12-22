@@ -452,6 +452,15 @@ export type MxlJsonDocument = {
   model: Record<string, Record<string, MxlEntity>>;
 };
 
+/** One event in LaTeX, see {@link ModelBuilderBase.eventTex}. */
+export type EventTex = {
+  id: string;
+  /** Display name or id, as plain text. */
+  name: string;
+  when: string;
+  assignments: string[];
+};
+
 /**
  * Shared state and code generation for every model builder.
  *
@@ -929,17 +938,11 @@ export abstract class ModelBuilderBase {
     this.events.set(key, event);
   }
 
-  /**
-   * The events as a LaTeX `align*` block (empty without any), apart from
-   * {@link buildTex}'s equations: when each one fires, then its assignments.
-   */
-  buildTexEvents(): string {
+  /** Each event in LaTeX (math mode), for a table: when it fires with its settings, and its assignments. */
+  eventTex(): EventTex[] {
     const texNames = this.texNames();
     const tex = (v: number | Base) => asBase(v).toTex(texNames);
-    const rows = [...this.events].flatMap(([id, ev]) => {
-      const title = (ev.displayName ?? id)
-        .replace(/[\\^~]/g, " ")
-        .replace(/[{}$&#_%]/g, "\\$&");
+    return [...this.events].map(([id, ev]) => {
       const when =
         (ev.direction ?? "both") === "both"
           ? `${tex(ev.trigger)} \\text{ changes its sign}`
@@ -958,11 +961,27 @@ export abstract class ModelBuilderBase {
           ? undefined
           : `\\text{priority } ${tex(ev.priority)}`,
       ].filter((n) => n !== undefined);
-      return [
-        `\\text{${title}: } & \\text{when } ${[when, ...notes].join(",\\ ")}`,
-        ...Object.entries(ev.assignments).map(
-          ([k, v]) => `& ${new Name(k).toTex(texNames)} \\leftarrow ${tex(v)}`,
+      return {
+        id,
+        name: ev.displayName ?? id,
+        when: [when, ...notes].join(",\\ "),
+        assignments: Object.entries(ev.assignments).map(
+          ([k, v]) => `${new Name(k).toTex(texNames)} \\leftarrow ${tex(v)}`,
         ),
+      };
+    });
+  }
+
+  /**
+   * The events as a LaTeX `align*` block (empty without any), apart from
+   * {@link buildTex}'s equations: when each one fires, then its assignments.
+   */
+  buildTexEvents(): string {
+    const rows = this.eventTex().flatMap(({ name, when, assignments }) => {
+      const title = name.replace(/[\\^~]/g, " ").replace(/[{}$&#_%]/g, "\\$&");
+      return [
+        `\\text{${title}: } & \\text{when } ${when}`,
+        ...assignments.map((a) => `& ${a}`),
       ];
     });
     if (rows.length === 0) return "";
