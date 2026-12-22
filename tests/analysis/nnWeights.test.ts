@@ -218,8 +218,12 @@ describe("NN weights in the analysis engine", () => {
     run: Scenario,
     time: number[],
     wrt: string[],
+    treeWrt?: string[],
   ) => {
-    const tree = adjointTree({ run }, optionsFor(model));
+    const tree = adjointTree(
+      { run },
+      { ...optionsFor(model), ...(treeWrt ? { wrt: treeWrt } : {}) },
+    );
     const { gradient } = await runAdjoint(
       mod,
       tree.req,
@@ -232,7 +236,7 @@ describe("NN weights in the analysis engine", () => {
       },
       compile,
     );
-    return adjointGradient(tree, gradient, wrt);
+    return { tree, grad: adjointGradient(tree, gradient, wrt) };
   };
 
   it.each<[string, Scenario, number]>([
@@ -249,11 +253,63 @@ describe("NN weights in the analysis engine", () => {
     ],
   ])("pulls %s back as with weights as parameters", async (_, run, t) => {
     const wrt = ["L", "k", "corr_scale", "x", WEIGHT, BIAS];
-    const got = await pullback(initModel(), run, [t], wrt);
-    const want = await pullback(asParameters(initModel()), run, [t], wrt);
+    const { grad: got } = await pullback(initModel(), run, [t], wrt);
+    const { grad: want } = await pullback(
+      asParameters(initModel()),
+      run,
+      [t],
+      wrt,
+    );
     expect(got).toHaveLength(wrt.length);
     expect(Math.abs(got[4])).toBeGreaterThan(0);
     expect(relative(got, want)).toBeLessThan(1e-12);
+  });
+
+  const addedParameter: Scenario = {
+    edits: [{ addParameter: "extra", value: 3 }],
+    parameters: { k: `param.${BIAS} + 0.7` },
+    simulate: { ...simulate, tEval: [4] },
+  };
+
+  it.each<[string, Scenario, number, string[]]>([
+    [
+      "a time course",
+      { simulate: { ...simulate, tEval: [4] } },
+      4,
+      ["L", BIAS],
+    ],
+    ["a steady state", scenarios.steady, NaN, ["L", BIAS]],
+    // the root sets k from the bias: k's cotangent reaches it
+    ["a root set", addedParameter, 4, ["L", BIAS, "k"]],
+  ])(
+    "an adjoint tree over wrt pulls %s back as the full one",
+    async (_, run, t, theta) => {
+      const wrt = ["L", "x", BIAS];
+      const full = await pullback(initModel(), run, [t], wrt);
+      const got = await pullback(initModel(), run, [t], wrt, wrt);
+      expect(got.tree.req.theta).toEqual(theta.toSorted().map((k) => `0:${k}`));
+      expect(full.tree.req.nWrt).toBeGreaterThan(got.tree.req.nWrt!);
+      expect(Math.abs(got.grad[2])).toBeGreaterThan(0);
+      expect(relative(got.grad, full.grad)).toBeLessThan(1e-12);
+    },
+  );
+
+  it("an adjoint tree over initial values alone has an empty θ", async () => {
+    const run = { simulate: { ...simulate, tEval: [4] } };
+    const full = await pullback(initModel(), run, [4], ["x", "y"]);
+    const got = await pullback(initModel(), run, [4], ["x", "y"], ["x", "y"]);
+    expect(got.tree.req.theta).toEqual([]);
+    expect(relative(got.grad, full.grad)).toBeLessThan(1e-12);
+  });
+
+  it("an adjoint tree over wrt refuses other names", async () => {
+    const run = { simulate: { ...simulate, tEval: [4] } };
+    await expect(pullback(initModel(), run, [4], ["k"], ["L"])).rejects.toThrow(
+      `"k" isn't in the adjoint tree's wrt`,
+    );
+    expect(() =>
+      adjointTree({ run }, { ...optionsFor(initModel()), wrt: ["nope"] }),
+    ).toThrow(`"nope" is neither a parameter nor a variable`);
   });
 
   it("gives forward sensitivities over the names asked for only", async () => {

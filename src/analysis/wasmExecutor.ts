@@ -97,6 +97,11 @@ export interface LowerOptions {
   mode?: LowerMode;
   /** Per model, derived values its rows carry (fit targets, cotangents). */
   derived?: string[][];
+  /**
+   * An adjoint's parameter names per root block (default every parameter of
+   * the segment's models): the others are constants of the taped run.
+   */
+  theta?: string[];
 }
 
 /**
@@ -119,7 +124,7 @@ export function lowerSegment(
 export function lowerSegment(
   segment: Segment,
   requestId = "",
-  { mode = "values", derived = [] }: LowerOptions = {},
+  { mode = "values", derived = [], theta: thetaNames }: LowerOptions = {},
 ): TreeRequest {
   const { nodes, solver } = segment;
   const solverId = OT_SOLVERS[solver.method];
@@ -139,6 +144,9 @@ export function lowerSegment(
         : `A ${mode} wire takes no Segment.wrt`,
     );
   }
+  if (thetaNames && !adjoint) {
+    throw new Error(`A ${mode} wire takes no theta (Segment.wrt)`);
+  }
   const varNames = segment.models.map((m) => m.getNames());
   const parNames = segment.models.map((m) => m.getAllAddressableNames());
 
@@ -156,8 +164,14 @@ export function lowerSegment(
   }
 
   // θ: the adjoint's (root, name) blocks, or wrt
+  const allNames = new Set(parNames.flat());
+  for (const k of thetaNames ?? []) {
+    if (!allNames.has(k)) throw new Error(`Unknown parameter "${k}" in theta`);
+  }
   const names = adjoint
-    ? [...new Set(parNames.flat())].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    ? [...new Set(thetaNames ?? allNames)].sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      )
     : [];
   const nameIdx = new Map(names.map((k, i) => [k, i]));
   const theta = adjoint
@@ -232,7 +246,10 @@ export function lowerSegment(
     const pars = parNames[m] ?? [];
     if (adjoint) {
       return theta.map((_, j) =>
-        pars.map((q) => (b * names.length + nameIdx.get(q)! === j ? 1 : 0)),
+        pars.map((q) => {
+          const i = nameIdx.get(q);
+          return i !== undefined && b * names.length + i === j ? 1 : 0;
+        }),
       );
     }
     if (!forward) return [];
@@ -445,7 +462,12 @@ export function lowerSegment(
             const block = rootOf[k] * names.length;
             rows = [
               ...addedX.map(() => new Array<number>(nWrt).fill(0)),
-              ...addedP.map((q) => unit(block + nameIdx.get(q)!)),
+              ...addedP.map((q) => {
+                const i = nameIdx.get(q);
+                return i === undefined
+                  ? new Array<number>(nWrt).fill(0)
+                  : unit(block + i);
+              }),
             ];
           }
           op(

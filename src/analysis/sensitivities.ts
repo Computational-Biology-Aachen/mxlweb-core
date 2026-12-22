@@ -135,6 +135,8 @@ export interface AdjointTree {
   order: Piece[];
   /** Per model of the wire, its row's observables: variables, then `derived`. */
   observables: string[][];
+  /** The names {@link adjointGradient} may ask for (`adjointTree`'s `wrt`); unset: every one. */
+  wrt?: string[];
 }
 
 /**
@@ -143,25 +145,48 @@ export interface AdjointTree {
  * θ every parameter name per root (`lowerSegment`'s adjoint). `derived`:
  * the derived values cotangents may weight, per model (those it has). The
  * roots' starts run on the host: {@link adjointGradient} pulls a backward
- * through them onto names.
+ * through them onto names. `wrt` (parameters, or variables for their initial
+ * values): the names the gradient may be taken over; θ then carries only its
+ * parameters and those a root's `set` assigns (their cotangents reach what
+ * the set values read), e.g. not an NN block's weights.
  */
 export function adjointTree(
   scenarios: Record<string, Scenario>,
-  opts: SensitivityOptions & { requestId?: string },
+  opts: SensitivityOptions & { requestId?: string; wrt?: string[] },
 ): AdjointTree {
   const { rootPieces, structures } = sensitivityPieces(scenarios, opts);
   for (const p of rootPieces) p.start = rootStart(p);
   const { segment, order } = segmentOf(rootPieces, structures);
   const derived = segment.models.map((m) => ownDerived(m, opts.derived ?? []));
+  let theta: string[] | undefined;
+  if (opts.wrt) {
+    const parameters = new Set(
+      segment.models.flatMap((m) => m.getAllAddressableNames()),
+    );
+    const variables = new Set(rootPieces.flatMap((p) => p.structure.varNames));
+    for (const k of opts.wrt) {
+      if (!parameters.has(k) && !variables.has(k)) {
+        throw new Error(`"${k}" is neither a parameter nor a variable`);
+      }
+    }
+    theta = [
+      ...new Set([
+        ...opts.wrt.filter((k) => parameters.has(k)),
+        ...rootPieces.flatMap((p) => Object.keys(p.rootSet?.parameters ?? {})),
+      ]),
+    ];
+  }
   const req = lowerSegment(segment, opts.requestId ?? "adjoint", {
     mode: "adjoint",
     derived,
+    ...(theta ? { theta } : {}),
   });
   return {
     segment,
     req,
     order,
     observables: segment.models.map((m, i) => [...m.getNames(), ...derived[i]]),
+    ...(opts.wrt ? { wrt: [...opts.wrt] } : {}),
   };
 }
 
@@ -184,6 +209,9 @@ export function adjointGradient(
     ...roots.flatMap((p) => p.structure.varNames),
   ]);
   for (const k of wrt) {
+    if (tree.wrt && !tree.wrt.includes(k)) {
+      throw new Error(`"${k}" isn't in the adjoint tree's wrt`);
+    }
     if (!known.has(k)) {
       throw new Error(`"${k}" is neither a parameter nor a variable`);
     }
