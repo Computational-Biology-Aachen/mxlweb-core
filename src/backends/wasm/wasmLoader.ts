@@ -584,16 +584,24 @@ async function watToWasm(wat: string, basePath: string): Promise<Uint8Array> {
   return wat2wasm(wat);
 }
 
-// Cache compiled model modules keyed by WAT string hash — module-scoped per
+// Cache compiled model modules keyed by a hash of the WAT — module-scoped per
 // Worker realm (see file docstring).
 const modelCache = new Map<string, WebAssembly.Module>();
 
+/**
+ * Two independent 32-bit hashes (polynomial, FNV-1a) and the length: a
+ * collision would run another model's module, so one 32-bit hash isn't
+ * enough. Not the WAT itself, which the cache would keep alive.
+ */
 function hashStr(s: string): string {
   let h = 0;
+  let f = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
-    h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+    const c = s.charCodeAt(i);
+    h = (Math.imul(31, h) + c) | 0;
+    f = Math.imul(f ^ c, 0x01000193);
   }
-  return h.toString(36);
+  return `${(h >>> 0).toString(36)}.${(f >>> 0).toString(36)}.${s.length.toString(36)}`;
 }
 
 /** Compile + instantiate a WAT-generated model module, sharing the
