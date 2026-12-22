@@ -3,7 +3,18 @@
  * runtime was loaded: wasmWorker.ts runs it in a browser Worker, nodeLoader.ts
  * makes it usable headless.
  */
-import { OT_SOLVERS, runtimeForSolver } from "./opTree.js";
+import {
+  OT,
+  OT_NODE_CHECKPOINT,
+  OT_NODE_RECORD,
+  OT_SOLVERS,
+  OT_SS_SENS_IFT,
+  OT_SS_WINDOWS,
+  opTreeStatus,
+  runTree,
+  runtimeForSolver,
+  type TreeRequest,
+} from "./opTree.js";
 import type { SimulationRequest } from "../../index.js";
 import type {
   CvodeModule,
@@ -246,6 +257,116 @@ function makeRhs(
   };
 }
 
+/** `n` evenly spaced times from `from` to `to` (one: `from`). */
+function uniformTimes(from: number, to: number, n: number): number[] {
+  return Array.from({ length: Math.max(n, 1) }, (_, k) =>
+    k === 0 ? from : k === n - 1 ? to : from + (k / (n - 1)) * (to - from),
+  );
+}
+
+/**
+ * The run of a model with events as one op tree, whose C code has the event
+ * loop: a SET and an INTEGRATE per protocol step, or a STEADY. Output times
+ * are {@link simulate}'s.
+ */
+async function runEvents(
+  mod: SimulationModule,
+  req: SimulationRequest,
+  solver: WasmSolver,
+  compile: (wat: string) => Promise<WebAssembly.Instance>,
+): Promise<{ time: number[]; y: number[][]; pars: number[][]; end: number[] }> {
+  const { protocol, tEval, steadyState, parNames, nTimePoints } = req;
+  if (req.tStart) {
+    throw new Error("A simulation with events starts at time 0 (tStart)");
+  }
+  const nY = req.initialValues.length;
+  const nPars = req.pars.length;
+  const tree: TreeRequest = {
+    type: "opTree",
+    requestId: req.requestId,
+    models: [{ rhsWat: req.rhsWat, fnWats: [], nY, nPars, events: req.events }],
+    parent: [-1],
+    nodeModel: [0],
+    flags: [OT_NODE_RECORD | OT_NODE_CHECKPOINT],
+    opStart: [0],
+    opCount: [],
+    opCode: [],
+    opIarg: [],
+    opDarg: [],
+    iargs: [],
+    dargs: [],
+    rootX: req.initialValues,
+    rootP: req.pars,
+    rootOffset: [0],
+    solverId: OT_SOLVERS[solver],
+    rtol: req.rtol ?? DEFAULT_RTOL,
+    atol: req.atol ?? DEFAULT_ATOL,
+    nmax: 0,
+  };
+  const op = (code: number, iargs: number[] = [], dargs: number[] = []) => {
+    tree.opCode.push(code);
+    tree.opIarg.push(tree.iargs.length);
+    tree.opDarg.push(tree.dargs.length);
+    tree.iargs.push(...iargs);
+    tree.dargs.push(...dargs);
+  };
+  op(OT.RESTART);
+  let end = 0;
+  if (steadyState) {
+    op(
+      OT.STEADY,
+      [OT_SS_WINDOWS, 0, OT_SS_SENS_IFT, 1, 1],
+      [steadyState.tol ?? DEFAULT_SS_TOL, steadyState.tMax ?? DEFAULT_SS_T_MAX],
+    );
+  } else {
+    const steps = protocol?.length ? protocol : [{ t_end: req.tEnd }];
+    let used = 0;
+    steps.forEach((step, i) => {
+      const set = Object.entries(step)
+        .map(([k, v]) => [parNames?.indexOf(k) ?? -1, v] as const)
+        .filter(([q]) => q >= 0);
+      if (set.length > 0) {
+        op(
+          OT.SET,
+          [-1, -1, 0, 0, set.length, ...set.map(([q]) => q), 0, 0, 0],
+          set.map(([, v]) => v),
+        );
+      }
+      let grid: number[];
+      if (tEval) {
+        // A boundary time belongs to the step ending there.
+        const from = used;
+        while (used < tEval.length && tEval[used] <= step.t_end) used++;
+        grid = tEval.slice(from, used);
+      } else {
+        grid = uniformTimes(end, step.t_end, nTimePoints).slice(i > 0 ? 1 : 0);
+      }
+      op(OT.INTEGRATE, [grid.length], [step.t_end, ...grid]);
+      end = step.t_end;
+    });
+    if (tEval && used < tEval.length) {
+      throw new Error(`tEval has times after the end of the run (${end})`);
+    }
+  }
+  op(OT.EMIT, [], [end]);
+  tree.opCount.push(tree.opCode.length);
+
+  const res = await runTree(mod as EmscriptenModule, tree, compile);
+  if (res.status[0] !== 0) {
+    throw new Error(
+      `${solver.toUpperCase()} failed: ${opTreeStatus(res.status[0])}`,
+    );
+  }
+  const rows = (flat: number[], n: number) =>
+    res.tLocal.map((_, k) => flat.slice(k * n, (k + 1) * n));
+  return {
+    time: res.tLocal,
+    y: rows(res.x, nY),
+    pars: rows(res.p, nPars),
+    end: res.checkpoints[0].x,
+  };
+}
+
 export interface SimulationOutput {
   time: number[];
   values: number[][];
@@ -325,7 +446,13 @@ export async function simulate(
     );
 
   try {
-    if (steadyState) {
+    if (req.events) {
+      const run = await runEvents(mod, req, solver, compile);
+      allTime = run.time;
+      allY = run.y;
+      allPars.push(...run.pars);
+      y.set(run.end);
+    } else if (steadyState) {
       // Same criterion as MxlPy's integrate_to_steady_state, so scans agree with
       // it: the state moves by less than `tol` over a whole step of length 100.
       const tol = steadyState.tol ?? DEFAULT_SS_TOL;

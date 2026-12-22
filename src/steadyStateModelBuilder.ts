@@ -44,6 +44,10 @@ export class SteadyStateModelBuilder extends ModelBuilderBase {
     return cl;
   }
 
+  protected setEvent(key: string): void {
+    throw new Error(`Event "${key}": a steady-state model has no events`);
+  }
+
   protected extraIntermediates(): Map<string, IntermediateDef> {
     return new Map();
   }

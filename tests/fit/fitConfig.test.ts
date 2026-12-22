@@ -1,5 +1,6 @@
 import { KineticModelBuilder } from "@computational-biology-aachen/mxlweb-core";
 import {
+  Minus,
   Mul,
   Name,
   Num,
@@ -302,6 +303,21 @@ describe("buildFitConfig: missing time-course observations", () => {
     expect(build({ csv: csvOf({ time: [0, 1], Y: [NaN, NaN] }) }).ok).toBe(
       false,
     );
+  });
+});
+
+describe("buildFitConfig: events", () => {
+  it("refuses a model with events under every backend, naming them", () => {
+    const model = drivenModel().addEvent("pulse", {
+      trigger: new Minus([new Name("time"), new Num(1)]),
+      assignments: { u: new Num(0) },
+    });
+    for (const backendChoice of ["lm", "lm-jacobian", "adjoint"] as const) {
+      const built = build({ model, backendChoice });
+      expect(!built.ok && built.error).toMatch(
+        /events \(the model has "pulse"/,
+      );
+    }
   });
 });
 

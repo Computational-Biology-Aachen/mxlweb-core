@@ -12,14 +12,24 @@ import type {
   SegmentOp,
   SwitchOp,
 } from "../../src/analysis/index.js";
+import type { ModelEvent } from "../../src/events.js";
 import {
   Add,
+  And,
   type Base,
+  GreaterEqual,
+  GreaterThan,
+  LessEqual,
+  LessThan,
+  Max,
+  Min,
   Mul,
   Name,
   nameRenamer,
+  nameSubstituter,
   Num,
   parseExpression,
+  Piecewise,
 } from "../../src/mathml/index.js";
 import { OdeModelBuilder } from "../../src/odeModelBuilder.js";
 
@@ -30,6 +40,20 @@ export interface Definition {
   parameters: Values;
   fns: Record<string, Record<string, string>>;
   link?: number[][];
+  events?: VectorEvent[];
+}
+export interface VectorEvent {
+  trigger: string;
+  roots: Array<{ expr: string; kind: "time" | "state" | "step" }>;
+  condition: string;
+  direction: "rising" | "falling" | "both";
+  once: boolean;
+  initial: boolean;
+  persistent: boolean;
+  values_at: "trigger" | "execution";
+  priority: string | null;
+  delay: string | null;
+  assign: Record<string, string>;
 }
 export interface Vector {
   name: string;
@@ -68,6 +92,81 @@ const vectorExpression = (src: string) =>
     src.replaceAll("**", "^").replace(/\bcos\(/g, `sin(${Math.PI / 2} + `),
   );
 
+const COMPARISONS = {
+  ">=": GreaterEqual,
+  "<=": LessEqual,
+  ">": GreaterThan,
+  "<": LessThan,
+};
+
+/** `src` split at `sep` outside parentheses. */
+function splitOutside(src: string, sep: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === "(") depth++;
+    else if (src[i] === ")") depth--;
+    else if (depth === 0 && src.startsWith(sep, i)) {
+      parts.push(src.slice(from, i));
+      from = i + sep.length;
+      i = from - 1;
+    }
+  }
+  return [...parts, src.slice(from)].map((p) => p.trim());
+}
+
+/**
+ * An event's (Python) expression: `and`, comparisons, `min` / `max` of two
+ * and numbers scaling one parenthesised comparison, on top of
+ * {@link vectorExpression}.
+ */
+export function eventExpression(src: string): Base {
+  const ands = splitOutside(src, " and ");
+  if (ands.length > 1) return new And(ands.map(eventExpression));
+  for (const [op, Node] of Object.entries(COMPARISONS)) {
+    const sides = splitOutside(src, op);
+    if (sides.length > 1) return new Node(sides.map(eventExpression));
+  }
+  const call = /^(min|max)\((.*)\)$/.exec(src);
+  if (call) {
+    const args = splitOutside(call[2], ",").map(eventExpression);
+    return call[1] === "min" ? new Min(args) : new Max(args);
+  }
+  const inner = /\(([^()]*[<>][^()]*)\)/.exec(src);
+  if (inner) {
+    const step = new Piecewise([
+      new Num(1),
+      eventExpression(inner[1]),
+      new Num(0),
+    ]);
+    return nameSubstituter(new Map([["__step", step]]))(
+      vectorExpression(src.replace(inner[0], "__step")),
+    );
+  }
+  const group = /^\((.*)\)$/.exec(src);
+  if (group && /min|max/.test(src)) return eventExpression(group[1]);
+  return vectorExpression(src);
+}
+
+/** The vector's event through the builder's fields. */
+export function vectorEvent(e: VectorEvent): ModelEvent {
+  return {
+    trigger: eventExpression(e.trigger),
+    assignments: Object.fromEntries(
+      Object.entries(e.assign).map(([k, v]) => [k, eventExpression(v)]),
+    ),
+    condition: eventExpression(e.condition),
+    direction: e.direction,
+    once: e.once,
+    fireAtInitialTime: e.initial,
+    persistentTrigger: e.persistent,
+    valuesAt: e.values_at,
+    ...(e.priority === null ? {} : { priority: eventExpression(e.priority) }),
+    ...(e.delay === null ? {} : { delay: eventExpression(e.delay) }),
+  };
+}
+
 /** The vector's model; `derived`: assignments by expression (a fit vector's derived targets). */
 export function buildModel(
   def: Definition,
@@ -86,6 +185,7 @@ export function buildModel(
   for (const [k, e] of Object.entries(derived)) {
     m.addAssignment(k, { fn: vectorExpression(e) });
   }
+  def.events?.forEach((e, i) => m.addEvent(`event_${i}`, vectorEvent(e)));
   // conserved totals an ODE model can't derive (a kinetic model would)
   const link = def.link;
   if (link) m.conservationLaws = () => link;
@@ -200,13 +300,13 @@ export function toSegment(
         case "set": {
           const pick = (names: unknown) =>
             Object.fromEntries(
-              (names as string[]).map(
+              ((names ?? []) as string[]).map(
                 (t) => [t, fnValue(s, o.pre, t)] as const,
               ),
             );
           const post = (names: unknown) =>
             Object.fromEntries(
-              (names as string[]).map(
+              ((names ?? []) as string[]).map(
                 (t) => [t, fnValue(s, o.post, t)] as const,
               ),
             );

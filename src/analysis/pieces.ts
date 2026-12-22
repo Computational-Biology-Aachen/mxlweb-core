@@ -136,6 +136,7 @@ export function memoCodegen<M extends ModelBuilderBase>(model: M): M {
     "buildWatDerived",
     "buildWatDerivedGrad",
     "buildWatDerivedDt",
+    "buildWatEvents",
     "conservationLaws",
   ] as const;
   const key = (args: unknown[]) =>

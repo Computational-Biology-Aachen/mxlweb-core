@@ -11,9 +11,11 @@
  * @module
  */
 
+import type { EventsWire } from "./events.js";
 import type { TreeFitWire } from "./backends/wasm/treeFit.js";
 
 export * from "./data.js";
+export * from "./events.js";
 export * from "./modelBuilderBase.js";
 export * from "./units/index.js";
 export * from "./modelIr.js";
@@ -76,6 +78,12 @@ export interface SimulationRequest {
   steadyState?: { tol?: number; tMax?: number };
   /** Also return dy/dt at each output point. */
   returnRhs?: boolean;
+  /**
+   * The model's events (`buildWatEvents`): without them the run ignores the
+   * events. An output time on an event has the state after it. Not with a
+   * `tStart` other than 0.
+   */
+  events?: EventsWire;
 }
 
 /**

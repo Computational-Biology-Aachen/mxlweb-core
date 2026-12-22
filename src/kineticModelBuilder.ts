@@ -259,6 +259,7 @@ export class KineticModelBuilder extends ModelBuilderBase {
     cl.nnWeights = new SvelteMap(this.nnWeights);
     cl.nnHiddenInitials = new SvelteMap(this.nnHiddenInitials);
     cl.terms = new SvelteMap(this.terms);
+    cl.events = new SvelteMap(this.events);
     cl.customUnits = new SvelteMap(this.customUnits);
     return cl;
   }

@@ -379,6 +379,20 @@ export interface EmscriptenModule extends SimulationModule {
   _ot_model_set_vjp(handle: number, vjp: number): number;
   /** ∂/∂time of the model's derived outputs (op_tree.h `derived_dt`). */
   _ot_model_set_derived_dt(handle: number, derivedDt: number): number;
+  /** A model's events (src-c/events_host.c); `fnsPtr`: a function per `EVENT_SLOTS`. */
+  _mxw_model_set_events(
+    handle: number,
+    nEvents: number,
+    flagsPtr: number,
+    nRoots: number,
+    rootEventPtr: number,
+    rootFlagsPtr: number,
+    assignStartPtr: number,
+    targetPtr: number,
+    readsStartPtr: number,
+    readsPtr: number,
+    fnsPtr: number,
+  ): number;
   _ot_run_tree_taped(
     nHandles: number,
     handlesPtr: number,

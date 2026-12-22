@@ -62,24 +62,45 @@ export function substituteName(
 
 /**
  * A function renaming every `Name` leaf found in `names` (others are kept),
- * everywhere in an expression's tree. Memoized per node across every call of
- * the returned function, so a densely shared DAG (an NN block's composed
- * dx/dt, see {@link substituteName}) — even one shared between several
- * expressions — is walked once per node, not once per path, and keeps its
- * sharing.
+ * everywhere in an expression's tree; see {@link nameSubstituter}.
  */
 export function nameRenamer(
   names: ReadonlyMap<string, string>,
+): (expr: Base) => Base {
+  return substituter((node) => {
+    const renamed = names.get(node.name);
+    return renamed === undefined || renamed === node.name
+      ? undefined
+      : new Name(renamed);
+  });
+}
+
+/**
+ * A function replacing every `Name` leaf found in `values` by its expression,
+ * all at once: the replacements themselves are not substituted into.
+ */
+export function nameSubstituter(
+  values: ReadonlyMap<string, Base>,
+): (expr: Base) => Base {
+  return substituter((node) => values.get(node.name));
+}
+
+/**
+ * Memoized per node across every call of the returned function, so a densely
+ * shared DAG (an NN block's composed dx/dt, see {@link substituteName}) — even
+ * one shared between several expressions — is walked once per node, not once
+ * per path, and keeps its sharing.
+ */
+function substituter(
+  replace: (name: Name) => Base | undefined,
 ): (expr: Base) => Base {
   const memo = new Map<Base, Base>();
   function walk(node: Base): Base {
     let out = memo.get(node);
     if (out === undefined) {
-      const renamed = node instanceof Name ? names.get(node.name) : undefined;
       out =
-        renamed === undefined || renamed === (node as Name).name
-          ? rebuild(node, walk)
-          : new Name(renamed);
+        (node instanceof Name ? replace(node) : undefined) ??
+        rebuild(node, walk);
       memo.set(node, out);
     }
     return out;

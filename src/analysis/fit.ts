@@ -327,6 +327,7 @@ export function buildTreeFit(
       edited.getParameterNames(),
       edited.resolveParameters(),
       edited.derivedNames(),
+      edited.buildWatEvents() ?? null,
     ]);
     let s = byContent.get(content);
     if (!s) {

@@ -23,6 +23,7 @@ import {
   nameRenamer,
   pushGated,
 } from "./mathml/index.js";
+import { type EventIR, mapEvent } from "./events.js";
 import { RESERVED, uniqueName } from "./identifiers.js";
 import {
   type Step,
@@ -79,6 +80,8 @@ export interface ModelIR {
    * array; every backend then evaluates arrays element by element.
    */
   data?: Map<string, number[]>;
+  /** The model's events, in declaration order; absent without any. */
+  events?: EventIR[];
 }
 
 const ZERO = new Num(0);
@@ -115,6 +118,14 @@ export function renameIR(
     ...(ir.data === undefined
       ? {}
       : { data: new Map([...ir.data].map(([k, v]) => [id(k), v])) }),
+    ...(ir.events === undefined
+      ? {}
+      : {
+          events: ir.events.map((ev) => ({
+            ...mapEvent(ev, rename),
+            targets: ev.targets.map(id),
+          })),
+        }),
   };
 }
 

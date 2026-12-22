@@ -427,6 +427,7 @@ function switchWithRows(
     [...carried.chain.keys()],
     from.parNames,
     to.parNames,
+    to.model.eventParameters(),
   );
   return {
     structure: to,
@@ -573,8 +574,8 @@ export function* forwardCalls(
       throw new Error(`"${k}" is neither a parameter nor a variable`);
     }
   }
-  // MxlPy's compiled_wrt: θ's parameters, then (sorted) those the chain sets
-  const sets = new Set<string>();
+  // MxlPy's compiled_wrt: θ's parameters, then (sorted) those the chain and events set
+  const sets = new Set(reached.flatMap((s) => s.model.eventParameters()));
   for (const p of path) {
     for (const o of [...(p.rootSet ? [p.rootSet] : []), ...p.ops]) {
       if (o.op === "set") Object.keys(o.parameters).forEach((k) => sets.add(k));

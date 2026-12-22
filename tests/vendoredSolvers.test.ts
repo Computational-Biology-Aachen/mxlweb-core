@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
 const DIRS = [
   {
     dir: resolve(process.cwd(), "src-c"),
-    local: new Set(["VENDORED", "no_cvodes.c"]),
+    local: new Set(["VENDORED", "no_cvodes.c", "events_host.c"]),
   },
   { dir: resolve(process.cwd(), "tests/vendor"), local: new Set(["VENDORED"]) },
 ];

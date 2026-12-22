@@ -11,6 +11,15 @@ import {
 } from "./mathml/index.js";
 import { arrayLengths, normaliseArrays, usesArrays } from "./arrays.js";
 import {
+  type EventIR,
+  eventExprs,
+  type EventsWire,
+  irToWatEvents,
+  lowerEvent,
+  mapEvent,
+  type ModelEvent,
+} from "./events.js";
+import {
   evalInitialAssignment,
   irToAdjointWat,
   irToDerivedDtWat,
@@ -483,6 +492,8 @@ export abstract class ModelBuilderBase {
   nnHiddenInitials: SvelteMap<string, number> = new SvelteMap();
   /** Terms in composition order — see {@link Term}. */
   terms: SvelteMap<string, Term> = new SvelteMap();
+  /** Events in declaration order, see {@link ModelEvent}. */
+  events: SvelteMap<string, ModelEvent> = new SvelteMap();
   /**
    * Model-specific unit kinds with no entry in the shared registry (e.g.
    * `OD600`), serialised as `.mxl.json` `model.units`. Declare one before any
@@ -680,6 +691,7 @@ export abstract class ModelBuilderBase {
       ...this.extraIntermediates().keys(),
       ...this.extraReadouts().keys(),
       ...this.terms.keys(),
+      ...this.events.keys(),
       ...this.data.keys(),
       ...this.getHiddenStateNames(),
       ...[...this.nnBlocks].flatMap(([key, config]) =>
@@ -869,6 +881,84 @@ export abstract class ModelBuilderBase {
   removeTerm(key: string) {
     this.terms.delete(key);
     return this;
+  }
+
+  // Events
+  /** Its targets and the names it reads are checked when the model is lowered. */
+  addEvent(key: string, event: ModelEvent) {
+    if (this.takenIds().has(key)) {
+      throw new Error(`addEvent: "${key}" is already taken`);
+    }
+    this.setEvent(key, event);
+    return this;
+  }
+  /** Replaces an existing event in place, keeping its position in the order. */
+  updateEvent(key: string, event: ModelEvent) {
+    if (!this.events.has(key)) {
+      throw new Error(`updateEvent: no event "${key}"`);
+    }
+    this.setEvent(key, event);
+    return this;
+  }
+  removeEvent(key: string) {
+    this.events.delete(key);
+    return this;
+  }
+
+  protected setEvent(key: string, event: ModelEvent): void {
+    const { delay } = event;
+    if (typeof delay === "number" && !(delay >= 0 && Number.isFinite(delay))) {
+      throw new Error(
+        `Event "${key}": the delay must be finite and not negative, got ${delay}`,
+      );
+    }
+    this.events.set(key, event);
+  }
+
+  /** The parameters events assign, sorted: a run's sensitivities need their directions. */
+  eventParameters(): string[] {
+    const variables = new Set(this.getNames());
+    const targets = [...this.events.values()].flatMap((e) =>
+      Object.keys(e.assignments),
+    );
+    return [...new Set(targets)].filter((k) => !variables.has(k)).sort();
+  }
+
+  /** The events over the model's ids with data folded; throws for one that names something the model doesn't have. */
+  private lowerEvents(): EventIR[] {
+    const targets = new Set([
+      ...this.getNames(),
+      ...this.getAllAddressableNames(),
+    ]);
+    const derived = new Set([
+      ...this.intermediateDefs().keys(),
+      ...this.allReadouts().keys(),
+    ]);
+    return [...this.events].map(([name, event]) => {
+      const ev = mapEvent(lowerEvent(name, event), (e) =>
+        this.foldData(e, name),
+      );
+      for (const target of ev.targets) {
+        if (derived.has(target) || !targets.has(target)) {
+          throw new Error(
+            `Event "${name}" assigns "${target}", which is ${derived.has(target) ? "a derived value" : "not a variable or parameter of the model"}`,
+          );
+        }
+      }
+      for (const expr of eventExprs(ev)) {
+        for (const s of expr.getSymbols(new Set())) {
+          if (
+            s !== "time" &&
+            !targets.has(s) &&
+            !derived.has(s) &&
+            !this.data.has(s)
+          ) {
+            throw new Error(`Event "${name}" reads unknown name "${s}"`);
+          }
+        }
+      }
+      return ev;
+    });
   }
 
   /**
@@ -1530,13 +1620,17 @@ export abstract class ModelBuilderBase {
       });
     }
     const initialValues = this.resolveInitialValues();
+    let events = this.lowerEvents();
     // Arrays that depend on more than data (mxl-schemas ADR 0015): check the
     // rules and rewrite the array nodes for the loop-emitting backends.
     let data: Map<string, number[]> | undefined;
     if (this.data.size > 0) {
       const values = this.dataValues();
       const rhs = [...dxdt].map(([k, expr]) => ({ name: `d${k}/dt`, expr }));
-      const all = [...intermediates, ...readouts, ...rhs];
+      const eventDefs = events
+        .flatMap(eventExprs)
+        .map((expr, i) => ({ name: `__event_${i}`, expr }));
+      const all = [...intermediates, ...readouts, ...rhs, ...eventDefs];
       if (
         usesArrays(
           all.map((d) => d.expr),
@@ -1550,12 +1644,17 @@ export abstract class ModelBuilderBase {
             ...this.scalarIntermediates(),
             ...readouts.map((r) => r.name),
             ...rhs.map((r) => r.name),
+            ...eventDefs.map((r) => r.name),
           ]),
         );
         const normal = normaliseArrays(
           [...intermediates, ...readouts],
-          rhs,
+          [...rhs, ...eventDefs],
           values,
+        );
+        const eventOutputs = normal.outputs.slice(rhs.length);
+        events = events.map((ev) =>
+          mapEvent(ev, () => eventOutputs.shift()!.expr),
         );
         intermediates.splice(
           0,
@@ -1600,6 +1699,7 @@ export abstract class ModelBuilderBase {
       dxdt,
       displayNames: this.getDisplayNames(),
       ...(data === undefined ? {} : { data }),
+      ...(events.length === 0 ? {} : { events }),
     };
   }
 
@@ -1704,6 +1804,17 @@ export abstract class ModelBuilderBase {
   buildWatValuesGrad(values: Base[]): string {
     const rename = nameRenamer(this.getCodegenNames());
     return irToWatValuesGrad(this.codegenIR().ir, values.map(rename));
+  }
+
+  /**
+   * The events for the C solvers, undefined without any. Every simulation, op
+   * tree and fit of {@link buildWat}'s model needs them too. `gradients`:
+   * with the derivatives sensitivities need.
+   */
+  buildWatEvents(
+    options: { gradients?: boolean } = {},
+  ): EventsWire | undefined {
+    return irToWatEvents(this.codegenIR().ir, options);
   }
 
   /** WAT module computing `selectedDerived` (see ADR 0004 in the mxlweb repo). */

@@ -1,3 +1,4 @@
+import type { EventsWire } from "../events.js";
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import type { WorkerPool } from "./workerPool.js";
 
@@ -8,6 +9,8 @@ export type BuildOpts = {
 
 export type BackendRequest = {
   rhsWat: string;
+  /** `model.buildWatEvents()`; required, so no backend forgets a model's events. */
+  events: EventsWire | undefined;
   allDerivedFn: string;
   selectDerivedFn: string;
   pars: number[];

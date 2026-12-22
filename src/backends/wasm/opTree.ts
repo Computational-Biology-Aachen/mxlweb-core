@@ -9,6 +9,7 @@
  * the tree uses is compiled and registered before the call; a node starts in
  * `nodeModel[k]` and an `OT.SWITCH` moves it to another one.
  */
+import { EVENT_SLOTS, type EventsWire } from "../../events.js";
 import type { EmscriptenModule, Runtime } from "./wasmLoader.js";
 
 /** op_tree.h's op codes. */
@@ -47,6 +48,14 @@ export function opTreeStatus(code: number): string {
     [-106]: "non-finite values",
     [-107]: "Pop without Push",
     [-108]: "the adjoint tape of one integration exceeds max_tape_bytes",
+    [-110]: "the events trigger each other without end",
+    [-111]: "too many events",
+    [-112]: "an event with an invalid delay or value",
+    [-113]:
+      "an event's trigger only touches zero, so its time has no derivative",
+    [-114]:
+      "events at the same time that depend on each other move differently",
+    [-115]: "an event on the way to the steady state, which has no adjoint",
     [-1000]: "CVODE isn't linked into radau5.wasm",
   };
   return known[code] ?? `the solver failed (code ${code})`;
@@ -87,6 +96,8 @@ export interface TreeModel {
   derived?: { n: number; wat: string; gradWat: string; dtWat?: string };
   /** What taped runs (treeAdjoint.ts) need besides; derived values there need `derived` too. */
   adjoint?: TreeModelAdjoint;
+  /** The model's events (`buildWatEvents`); sensitivities need their gradients. */
+  events?: EventsWire;
 }
 
 /** A structure's adjoint functions (op_tree.h `OtModel.jac`, `vjp`, `OtValueFn.grad`). */
@@ -222,6 +233,32 @@ export async function addTreeModels(
             }
           : undefined,
       );
+      if (m.events) {
+        const ev = m.events;
+        const slots: number[] = [];
+        for (const slot of EVENT_SLOTS) {
+          const wat = ev.fns[slot];
+          slots.push(wat === undefined ? 0 : await register(wat));
+        }
+        const rc = mod._mxw_model_set_events(
+          handle,
+          ev.names.length,
+          i32(ev.flags),
+          ev.rootEvent.length,
+          i32(ev.rootEvent),
+          i32(ev.rootFlags),
+          i32(ev.assignStart),
+          i32(ev.target),
+          i32(ev.readsStart),
+          i32(ev.reads),
+          i32(slots),
+        );
+        if (rc !== 0) {
+          throw new Error(
+            `the solvers refused the model's events (code ${rc})`,
+          );
+        }
+      }
       if (m.adjoint) {
         mod._ot_model_set_vjp(
           handle,

@@ -229,6 +229,13 @@ export function buildFitConfig(params: {
     }
   }
 
+  if (model.events.size > 0) {
+    return {
+      ok: false,
+      error: `This fit doesn't run events (the model has ${[...model.events.keys()].map((k) => `"${k}"`).join(", ")}); fit the model with an analysis instead.`,
+    };
+  }
+
   const derivedTargets = targets.filter((t) => t.kind === "derived");
   const derivedKeys = derivedTargets.map((t) => t.key);
 

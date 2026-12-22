@@ -188,7 +188,12 @@ export function lowerSegment(
   // parameter directions per model
   const feeds = fit ? wrtFeeds(segment) : [];
   const dirs: string[][] = fit
-    ? feeds.map((f) => f.filter((k): k is string => k !== null))
+    ? feeds.map((f, m) => [
+        ...new Set([
+          ...f.filter((k): k is string => k !== null),
+          ...segment.models[m].eventParameters(),
+        ]),
+      ])
     : forward
       ? forwardDirections(segment, parNames, varNames)
       : [];
@@ -200,6 +205,8 @@ export function lowerSegment(
       nY: varNames[m].length,
       nPars: parNames[m].length,
     };
+    const events = model.buildWatEvents({ gradients: mode !== "values" });
+    if (events) wire.events = events;
     if (fit || forward) {
       const d = dirs[m];
       wire.sens = {
@@ -310,6 +317,7 @@ export function lowerSegment(
     let current = models[node.model];
     if (!current) throw new Error(`Unknown model ${node.model}`);
     const sets = new Set(node.parent >= 0 ? setOnPath[node.parent] : []);
+    for (const q of current.model.eventParameters()) sets.add(q);
     setOnPath.push(sets);
     const fn = (exprs: Base[]) => {
       if (exprs.length === 0) return -1;
@@ -475,6 +483,7 @@ export function lowerSegment(
             [...o.defaults, ...rows.flat()],
           );
           current = target;
+          for (const q of target.model.eventParameters()) sets.add(q);
           break;
         }
       }
@@ -578,8 +587,12 @@ function forwardDirections(
       }
       reach(
         current,
-        segment.directions ??
-          wrt.filter((k) => own.includes(k) && !wrtVariables.has(k)),
+        segment.directions ?? [
+          ...new Set([
+            ...wrt.filter((k) => own.includes(k) && !wrtVariables.has(k)),
+            ...segment.models[current].eventParameters(),
+          ]),
+        ],
       );
     } else {
       current = end[node.parent];
@@ -594,6 +607,7 @@ function forwardDirections(
           dirs[current]!,
           parNames[current],
           parNames[o.model],
+          segment.models[o.model].eventParameters(),
         ),
       );
       current = o.model;
@@ -618,7 +632,7 @@ function fittedVariables(segment: Segment, varNames: string[][]): Set<string> {
  * The directions of a switch's target with parameters `free` (MxlPy
  * `ForwardCarrier.switched_wrt`): its fitted parameters, the source's
  * directions `from` it still has, then those it adds to the source's
- * parameters `before`.
+ * parameters `before` and those its events assign (`assigned`).
  */
 export function switchedDirections(
   wrt: string[],
@@ -626,6 +640,7 @@ export function switchedDirections(
   from: string[],
   before: string[],
   free: string[],
+  assigned: string[],
 ): string[] {
   const had = new Set(before);
   return [
@@ -633,6 +648,7 @@ export function switchedDirections(
       ...wrt.filter((k) => free.includes(k) && !wrtVariables.has(k)),
       ...from.filter((k) => free.includes(k)),
       ...free.filter((k) => !had.has(k)),
+      ...assigned,
     ]),
   ];
 }
