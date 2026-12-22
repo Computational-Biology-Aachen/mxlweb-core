@@ -206,6 +206,11 @@ export class OdeModelBuilder extends ModelBuilderBase {
    */
   buildMxlpy(): string {
     this.assertNoSpec05("buildMxlpy");
+    if (this.events.size > 0) {
+      throw new Error(
+        `buildMxlpy: MxlPy's OdeModelBuilder has no events (${[...this.events.keys()].join(", ")}); use a kinetic model`,
+      );
+    }
     const nnPlan = planNNBlockMxlpy(
       this.nnBlocks,
       [...this.variables.keys()],

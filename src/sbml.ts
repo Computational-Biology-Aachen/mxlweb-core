@@ -61,6 +61,13 @@ import {
   Xor,
 } from "./mathml/index.js";
 import { unrollArrays } from "./arrays.js";
+import {
+  eventCondition,
+  eventExprs,
+  type EventIR,
+  mapEvent,
+  type ModelEvent,
+} from "./events.js";
 import type { Stoichiometry } from "./kineticModelBuilder.js";
 import { irArrayLengths } from "./modelIr.js";
 import { KineticModelBuilder } from "./kineticModelBuilder.js";
@@ -228,6 +235,16 @@ function resolveSbmlUnits(
 
 // ─── MathML → AST ───────────────────────────────────────────────────────────
 
+/** A `<cn>`'s number; rationals and e-notation have two parts around `<sep/>`. */
+function cnValue(el: Element): number {
+  const [a, b] = [...el.childNodes]
+    .filter((n) => n.nodeType === 3)
+    .map((n) => parseFloat(n.textContent!.trim()))
+    .filter((v) => !isNaN(v));
+  if (b === undefined) return a ?? NaN;
+  return el.getAttribute("type") === "rational" ? a / b : Number(`${a}e${b}`);
+}
+
 /**
  * Recursively convert a MathML DOM element into an expression {@link Base} node.
  *
@@ -242,7 +259,7 @@ export function mathMLToAst(el: Element): Base {
   const tag = el.localName;
 
   if (tag === "ci") return new Name(el.textContent!.trim());
-  if (tag === "cn") return new Num(parseFloat(el.textContent!.trim()));
+  if (tag === "cn") return new Num(cnValue(el));
   if (tag === "true") return new Bool(true);
   if (tag === "false") return new Bool(false);
   if (tag === "pi") return new Pi();
@@ -438,21 +455,26 @@ export function mathMLToAst(el: Element): Base {
 function sbmlMath(model: KineticModelBuilder): {
   rules: Array<[string, Base]>;
   rates: Map<string, Base>;
+  events: EventIR[];
 } {
+  const lowered = model.lowerEvents();
   if (model.data.size === 0) {
     return {
+      events: lowered,
       rules: [...model.assignments].map(([id, a]) => [id, a.fn]),
       rates: new Map([...model.reactions].map(([id, r]) => [id, r.fn])),
     };
   }
   const ir = model.lower();
-  const { defs } = unrollArrays(
+  const events = ir.events ?? [];
+  const { defs, outputs } = unrollArrays(
     ir.intermediates,
-    [],
+    events.flatMap(eventExprs),
     ir.data ?? new Map(),
     irArrayLengths(ir),
   );
   return {
+    events: events.map((ev) => mapEvent(ev, () => outputs.shift()!)),
     rules: defs
       .filter((d) => !model.reactions.has(d.name))
       .map((d) => [d.name, d.expr]),
@@ -497,6 +519,19 @@ export function modelToSbml(model: KineticModelBuilder, name: string): string {
         ".mxl.json / mxlweb TS source instead.",
     );
   }
+  for (const [id, ev] of model.events) {
+    if ((ev.direction ?? "both") === "both") {
+      throw new Error(
+        `modelToSbml: event "${id}" fires in both directions, which SBML can't express: split it into a rising and a falling event`,
+      );
+    }
+    if (ev.once) {
+      throw new Error(
+        `modelToSbml: event "${id}" fires only once, which SBML can't express`,
+      );
+    }
+  }
+  const assigned = new Set(model.eventParameters());
   const modelId = name.replace(/[^A-Za-z0-9_]/g, "_") || "model";
 
   // One <unitDefinition> per distinct parameter unit, in first-use order.
@@ -531,7 +566,7 @@ export function modelToSbml(model: KineticModelBuilder, name: string): string {
     const items = [...model.parameters.entries()]
       .map(([id, p]) => {
         const displayName = p.displayName ?? id;
-        return `<parameter id="${escapeXml(id)}" name="${escapeXml(displayName)}" value="${p.value}"${unitRef(p.unit)} constant="true"/>`;
+        return `<parameter id="${escapeXml(id)}" name="${escapeXml(displayName)}" value="${p.value}"${unitRef(p.unit)} constant="${!assigned.has(id)}"/>`;
       })
       .join("\n      ");
     parametersXml = `<listOfParameters>\n      ${items}\n    </listOfParameters>`;
@@ -593,6 +628,32 @@ export function modelToSbml(model: KineticModelBuilder, name: string): string {
     reactionsXml = `<listOfReactions>\n      ${items}\n    </listOfReactions>`;
   }
 
+  // the math element of an event's part
+  const part = (tag: string, expr: Base | undefined, attributes = "") =>
+    expr === undefined
+      ? ""
+      : `
+        <${tag}${attributes}>${mathBlock(expr.toSBML())}</${tag}>`;
+  const eventItems = math.events.map((ev) => {
+    const displayName = model.events.get(ev.name)!.displayName ?? ev.name;
+    // EventIR's values are all over the state before the event, as SBML's
+    const assignments = ev.targets.map((target, i) =>
+      part("eventAssignment", ev.values[i], ` variable="${escapeXml(target)}"`),
+    );
+    return `<event id="${escapeXml(ev.name)}" name="${escapeXml(displayName)}" useValuesFromTriggerTime="${ev.valuesAt === "trigger"}">${part(
+      "trigger",
+      eventCondition(ev),
+      ` initialValue="${!ev.fireAtInitialTime}" persistent="${ev.persistentTrigger}"`,
+    )}${part("priority", ev.priority)}${part("delay", ev.delay)}
+        <listOfEventAssignments>${assignments.join("")}
+        </listOfEventAssignments>
+      </event>`;
+  });
+  const eventsXml =
+    eventItems.length > 0
+      ? `<listOfEvents>\n      ${eventItems.join("\n      ")}\n    </listOfEvents>`
+      : "";
+
   const unitDefsXml =
     unitDefs.length > 0
       ? `<listOfUnitDefinitions>\n      ${unitDefs
@@ -607,6 +668,7 @@ export function modelToSbml(model: KineticModelBuilder, name: string): string {
     parametersXml,
     rulesXml,
     reactionsXml,
+    eventsXml,
   ]
     .filter(Boolean)
     .join("\n    ");
@@ -630,10 +692,10 @@ export function modelToSbml(model: KineticModelBuilder, name: string): string {
  * reaction with unit stoichiometry) and reactions are all imported; net
  * stoichiometry is computed by combining reactants and products and dropping
  * boundary species. Individual elements that fail to parse are skipped with a
- * `console.warn` rather than aborting the whole import.
+ * `console.warn` rather than aborting the whole import, except events.
  *
- * @throws if the XML is malformed, contains no `<model>` element or has
- * events, which the model builder can't represent.
+ * @throws if the XML is malformed, contains no `<model>` element or has an
+ * event the model builder can't represent.
  */
 export function sbmlToModel(xmlString: string): KineticModelBuilder {
   const parser = new DOMParser();
@@ -646,16 +708,6 @@ export function sbmlToModel(xmlString: string): KineticModelBuilder {
 
   if (!doc.querySelector("model")) {
     throw new Error("No <model> element found in SBML");
-  }
-
-  const events = [...doc.querySelectorAll("listOfEvents > event")];
-  if (events.length > 0) {
-    const names = events.map(
-      (e, i) => e.getAttribute("id") || e.getAttribute("name") || `#${i + 1}`,
-    );
-    throw new Error(
-      `SBML events aren't supported (events: ${names.join(", ")})`,
-    );
   }
 
   const builder = new KineticModelBuilder();
@@ -875,5 +927,125 @@ export function sbmlToModel(xmlString: string): KineticModelBuilder {
     }
   }
 
+  // 8. Events
+  [...doc.querySelectorAll("listOfEvents > event")].forEach((el, i) => {
+    const id = el.getAttribute("id") || `event_${i + 1}`;
+    const event = sbmlEvent(id, el);
+    if (event) builder.addEvent(id, event);
+  });
+  builder.lowerEvents(); // throws for one that names something not imported
+
   return builder;
+}
+
+/**
+ * An `<event>` as MxlPy imports it: its trigger as a function the solver can
+ * follow to zero, with the exact boolean as the condition. Undefined for an
+ * event that never does anything (SBML allows no trigger, or one without math).
+ */
+function sbmlEvent(id: string, el: Element): ModelEvent | undefined {
+  const math = (parent: Element | null, what: string): Base | undefined => {
+    const content = parent?.querySelector("math")?.children[0];
+    if (!content) return undefined;
+    try {
+      return mathMLToAst(content);
+    } catch (e) {
+      throw new Error(`SBML event "${id}", ${what}: ${(e as Error).message}`, {
+        cause: e,
+      });
+    }
+  };
+  const trigger = el.querySelector("trigger");
+  const fires = math(trigger, "trigger");
+  if (!trigger || fires === undefined) return undefined;
+  const condition = eventCondition({ trigger: fires, condition: fires });
+  const assignments: Array<[string, Base]> = [];
+  for (const a of el.querySelectorAll("eventAssignment")) {
+    const target = a.getAttribute("variable");
+    const value = math(a, `assignment to "${target}"`);
+    if (target && value) assignments.push([target, value]);
+  }
+  const number = (v: Base | undefined) => (v instanceof Num ? v.value : v);
+  const delay = number(math(el.querySelector("delay"), "delay"));
+  const priority = number(math(el.querySelector("priority"), "priority"));
+  const name = el.getAttribute("name");
+  return {
+    trigger: continuousTrigger(condition) ?? condition,
+    condition,
+    assignments: Object.fromEntries(readersFirst(id, assignments)),
+    direction: "rising",
+    fireAtInitialTime: trigger.getAttribute("initialValue") === "false",
+    persistentTrigger: trigger.getAttribute("persistent") !== "false",
+    valuesAt:
+      el.getAttribute("useValuesFromTriggerTime") === "false"
+        ? "execution"
+        : "trigger",
+    ...(delay === undefined ? {} : { delay }),
+    ...(priority === undefined ? {} : { priority }),
+    ...(name && name !== id ? { displayName: name } : {}),
+  };
+}
+
+/**
+ * A continuous function that is positive where `condition` holds (`a > b`:
+ * a - b, And: min, Or: max, Not: negated), undefined if there is none.
+ */
+function continuousTrigger(condition: Base): Base | undefined {
+  const all = (
+    exprs: Array<Base | undefined>,
+    Node: new (children: Base[]) => Base,
+  ) => {
+    if (exprs.length === 0 || exprs.some((x) => x === undefined)) return;
+    return exprs.length === 1 ? exprs[0] : new Node(exprs as Base[]);
+  };
+  const pairs = (c: Base[], f: (a: Base, b: Base) => Base) =>
+    all(
+      c.slice(1).map((b, i) => f(c[i], b)),
+      Min,
+    );
+  if (condition instanceof GreaterThan || condition instanceof GreaterEqual) {
+    return pairs(condition.children, (a, b) => new Minus([a, b]));
+  }
+  if (condition instanceof LessThan || condition instanceof LessEqual) {
+    return pairs(condition.children, (a, b) => new Minus([b, a]));
+  }
+  if (condition instanceof And) {
+    return all(condition.children.map(continuousTrigger), Min);
+  }
+  if (condition instanceof Or) {
+    return all(condition.children.map(continuousTrigger), Max);
+  }
+  if (condition instanceof Not) {
+    const inner = continuousTrigger(condition.children[0]);
+    return inner && new Minus([inner]);
+  }
+  return undefined;
+}
+
+/**
+ * SBML assigns all at once, `addEvent` one after the other: whatever reads an
+ * assigned value goes before its assignment. Throws where that is impossible
+ * (a swap).
+ */
+function readersFirst(
+  id: string,
+  assignments: Array<[string, Base]>,
+): Array<[string, Base]> {
+  const left = [...assignments];
+  const ordered: Array<[string, Base]> = [];
+  while (left.length > 0) {
+    const next = left.findIndex(([target]) =>
+      left.every(
+        ([other, value]) =>
+          other === target || !value.getSymbols(new Set()).has(target),
+      ),
+    );
+    if (next < 0) {
+      throw new Error(
+        `SBML event "${id}" assigns ${left.map(([t]) => `"${t}"`).join(", ")} from each other's old values, which isn't supported`,
+      );
+    }
+    ordered.push(...left.splice(next, 1));
+  }
+  return ordered;
 }

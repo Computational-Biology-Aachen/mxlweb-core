@@ -5,12 +5,15 @@ import {
   evaluate,
   Minus,
   nameRenamer,
+  Name,
   substituteName,
   type JsonNode,
   type Value,
 } from "./mathml/index.js";
 import { arrayLengths, normaliseArrays, usesArrays } from "./arrays.js";
 import {
+  asBase,
+  eventCondition,
   type EventIR,
   eventExprs,
   type EventsWire,
@@ -915,6 +918,59 @@ export abstract class ModelBuilderBase {
     this.events.set(key, event);
   }
 
+  /**
+   * The events as a LaTeX `align*` block (empty without any), apart from
+   * {@link buildTex}'s equations: when each one fires, then its assignments.
+   */
+  buildTexEvents(): string {
+    const texNames = this.texNames();
+    const tex = (v: number | Base) => asBase(v).toTex(texNames);
+    const rows = [...this.events].flatMap(([id, ev]) => {
+      const title = (ev.displayName ?? id)
+        .replace(/[\\^~]/g, " ")
+        .replace(/[{}$&#_%]/g, "\\$&");
+      const when =
+        (ev.direction ?? "both") === "both"
+          ? `${tex(ev.trigger)} \\text{ changes its sign}`
+          : `${tex(eventCondition(ev))} \\text{ becomes true}`;
+      const notes = [
+        ev.once ? "\\text{only once}" : undefined,
+        ev.fireAtInitialTime ? "\\text{also at the start}" : undefined,
+        ev.delay ? `\\text{after a delay of } ${tex(ev.delay)}` : undefined,
+        ev.valuesAt === "execution"
+          ? "\\text{values computed at the execution}"
+          : undefined,
+        ev.persistentTrigger === false
+          ? "\\text{cancelled if it turns false}"
+          : undefined,
+        ev.priority === undefined
+          ? undefined
+          : `\\text{priority } ${tex(ev.priority)}`,
+      ].filter((n) => n !== undefined);
+      return [
+        `\\text{${title}: } & \\text{when } ${[when, ...notes].join(",\\ ")}`,
+        ...Object.entries(ev.assignments).map(
+          ([k, v]) => `& ${new Name(k).toTex(texNames)} \\leftarrow ${tex(v)}`,
+        ),
+      ];
+    });
+    if (rows.length === 0) return "";
+    return `\\begin{align*}\n  ${rows.join(" \\\\\n  ")}\n\\end{align*}`;
+  }
+
+  /** The LaTeX names of the model's ids that have one. */
+  protected texNames(): Map<string, string> {
+    const named = [
+      ...this.variables,
+      ...this.parameters,
+      ...this.assignments,
+      ...this.data,
+    ];
+    return new Map(
+      named.flatMap(([id, { texName }]) => (texName ? [[id, texName]] : [])),
+    );
+  }
+
   /** The parameters events assign, sorted: a run's sensitivities need their directions. */
   eventParameters(): string[] {
     const variables = new Set(this.getNames());
@@ -925,7 +981,7 @@ export abstract class ModelBuilderBase {
   }
 
   /** The events over the model's ids with data folded; throws for one that names something the model doesn't have. */
-  private lowerEvents(): EventIR[] {
+  lowerEvents(): EventIR[] {
     const targets = new Set([
       ...this.getNames(),
       ...this.getAllAddressableNames(),
@@ -1725,11 +1781,14 @@ export abstract class ModelBuilderBase {
 
   buildPython(userParameters: string[], selectedDerived?: string[]): string {
     const { ir, names } = this.codegenIR();
-    return irToPython(
+    const python = irToPython(
       ir,
       names(userParameters),
       selectedDerived === undefined ? undefined : names(selectedDerived),
     );
+    const events = (ir.events ?? []).map((ev) => ev.name);
+    if (events.length === 0) return python;
+    return `# Right-hand side only: the model's events (${events.join(", ")}) aren't included.\n${python}`;
   }
 
   buildWat(): string {
@@ -1900,6 +1959,12 @@ export abstract class ModelBuilderBase {
         ["texName", this.tsString(t.texName)],
       ]);
       chains.push(`    .addTerm(${JSON.stringify(id)}, ${opts})`);
+    }
+
+    for (const [id, ev] of this.events) {
+      chains.push(
+        `    .addEvent(${JSON.stringify(id)}, ${this.tsEvent(ev, collect)})`,
+      );
     }
 
     const className = this.builderType;
@@ -2432,6 +2497,37 @@ ${chains.join("\n")};
       ["unit", a.unit?.toTs()],
       ["displayName", this.tsString(a.displayName)],
       ["texName", this.tsString(a.texName)],
+    ]);
+  }
+
+  private tsEvent(ev: ModelEvent, collect: (expr: Base) => void): string {
+    const number = (v: number | Base | undefined) => {
+      if (!(v instanceof Base)) return v === undefined ? undefined : `${v}`;
+      collect(v);
+      return v.toTs();
+    };
+    const flag = (v: boolean | undefined) =>
+      v === undefined ? undefined : `${v}`;
+    return this.tsFields([
+      ["trigger", number(ev.trigger)],
+      [
+        "assignments",
+        this.tsFields(
+          Object.entries(ev.assignments).map(([k, v]) => [
+            JSON.stringify(k),
+            number(v),
+          ]),
+        ),
+      ],
+      ["direction", this.tsString(ev.direction)],
+      ["once", flag(ev.once)],
+      ["delay", number(ev.delay)],
+      ["condition", number(ev.condition)],
+      ["priority", number(ev.priority)],
+      ["fireAtInitialTime", flag(ev.fireAtInitialTime)],
+      ["valuesAt", this.tsString(ev.valuesAt)],
+      ["persistentTrigger", flag(ev.persistentTrigger)],
+      ["displayName", this.tsString(ev.displayName)],
     ]);
   }
 

@@ -27,7 +27,8 @@ import {
   nnBlockMxlpyImportNames,
   planNNBlockMxlpy,
 } from "./nnBlockMxlpy.js";
-import { pyMetaKwargs, usesSlider } from "./pyString.js";
+import { eventCondition, eventTrigger } from "./events.js";
+import { pyFloat, pyMetaKwargs, usesSlider } from "./pyString.js";
 import type { Unit } from "./units/index.js";
 
 /**
@@ -432,15 +433,19 @@ export class KineticModelBuilder extends ModelBuilderBase {
     return new Add(terms);
   }
 
-  /** Render the full ODE system `dx/dt = N · v` as a LaTeX `align*` block, one row per variable. */
-  buildTex(): string {
-    const texNames: Map<string, string> = getTexNames(
+  protected texNames(): Map<string, string> {
+    return getTexNames(
       this.variables.entries(),
       this.parameters.entries(),
       this.assignments.entries(),
       this.reactions.entries(),
       this.data.entries(),
     );
+  }
+
+  /** Render the full ODE system `dx/dt = N · v` as a LaTeX `align*` block, one row per variable. */
+  buildTex(): string {
+    const texNames = this.texNames();
 
     // Collect rhs terms per variable — this.reactions never contains a
     // block-owned entry (NNBlockConfig.mechanism's doc comment), so this is
@@ -569,6 +574,47 @@ export class KineticModelBuilder extends ModelBuilderBase {
     }
 
     emitReadouts();
+
+    const derivedSource = (fnName: string, expr: Base) => {
+      usesDerived = true;
+      return `Derived(fn=${fnName}, args=[${argList(emitFn(fnName, expr))}])`;
+    };
+    for (const [id, ev] of this.events) {
+      const numberOrFn = (field: string, v: number | Base) =>
+        v instanceof Base
+          ? derivedSource(`_${field}_${name(id)}`, v)
+          : pyFloat(v);
+      const triggerFn = `_trigger_${name(id)}`;
+      const triggerArgs = emitFn(triggerFn, eventTrigger(ev.trigger));
+      const assignments = Object.entries(ev.assignments).map(
+        ([target, v]) =>
+          `"${name(target)}": ${derivedSource(`_assign_${name(id)}__${name(target)}`, v)}`,
+      );
+      // a boolean trigger is exact, its -1 / 1 only marks the change
+      const condition =
+        ev.condition !== undefined || eventTrigger(ev.trigger) !== ev.trigger
+          ? eventCondition(ev)
+          : undefined;
+      const options = [
+        `trigger_args=[${argList(triggerArgs)}]`,
+        `assignments={${assignments.join(", ")}}`,
+        `direction="${ev.direction ?? "both"}"`,
+        ev.once ? "once=True" : undefined,
+        ev.delay ? `delay=${numberOrFn("delay", ev.delay)}` : undefined,
+        condition
+          ? `condition=${derivedSource(`_condition_${name(id)}`, condition)}`
+          : undefined,
+        ev.priority === undefined
+          ? undefined
+          : `priority=${numberOrFn("priority", ev.priority)}`,
+        ev.fireAtInitialTime ? "fire_at_initial_time=True" : undefined,
+        ev.valuesAt === "execution" ? 'values_at="execution"' : undefined,
+        ev.persistentTrigger === false ? "persistent_trigger=False" : undefined,
+      ].filter((o) => o !== undefined);
+      body.push(
+        `m.add_event("${name(id)}", ${triggerFn}, ${options.join(", ")})`,
+      );
+    }
 
     const imports = ["Model"];
     if (usesDerived) imports.push("Derived");

@@ -162,11 +162,14 @@ const symbols = (e: Base) => e.getSymbols(new Set());
 const has = (e: Base, types: ReadonlySet<string>): boolean =>
   types.has(e.nodeType) || operands(e).some((c) => has(c, types));
 
+const signOf = (e: Base) => new Piecewise([new Num(1), e, new Num(-1)]);
+
 /** A trigger or condition as a boolean: a number is true unless it is 0. */
 const asBoolean = (e: Base) =>
   isBoolean(e) ? e : new NotEqual([e, new Num(0)]);
 
-const asBase = (v: number | Base) => (typeof v === "number" ? new Num(v) : v);
+export const asBase = (v: number | Base) =>
+  typeof v === "number" ? new Num(v) : v;
 
 /** The values of `assignments` over the state before the event: a later one reads an earlier target's new value. */
 export function chainedValues(assignments: Record<string, Base>): Base[] {
@@ -177,6 +180,28 @@ export function chainedValues(assignments: Record<string, Base>): Base[] {
     return value;
   });
 }
+
+/** When the event is triggered, as a boolean: its condition, or the default one. */
+export function eventCondition(
+  event: Pick<ModelEvent, "trigger" | "condition" | "direction">,
+): Base {
+  const { trigger, condition } = event;
+  if (condition !== undefined) return asBoolean(condition);
+  const falling = event.direction === "falling";
+  if (isBoolean(trigger)) return falling ? new Not([trigger]) : trigger;
+  const sides = [trigger, new Num(0)];
+  return falling ? new LessThan(sides) : new GreaterThan(sides);
+}
+
+/** `trigger` as a number: a boolean is 1 or -1. */
+export const eventTrigger = (trigger: Base): Base =>
+  isBoolean(trigger) ? signOf(trigger) : trigger;
+
+/** A new value, delay or priority as a number: a boolean is 1 or 0. */
+const asNumber = (v: number | Base): Base => {
+  const e = asBase(v);
+  return isBoolean(e) ? new Piecewise([new Num(1), e, new Num(0)]) : e;
+};
 
 /** Fills in `event`'s defaults (see {@link EventIR}). */
 export function lowerEvent(name: string, event: ModelEvent): EventIR {
@@ -190,10 +215,10 @@ export function lowerEvent(name: string, event: ModelEvent): EventIR {
     persistentTrigger: event.persistentTrigger ?? true,
     trigger: event.trigger,
     ...(condition === undefined ? {} : { condition }),
-    ...(delay === undefined || delay === 0 ? {} : { delay: asBase(delay) }),
-    ...(priority === undefined ? {} : { priority: asBase(priority) }),
+    ...(delay === undefined || delay === 0 ? {} : { delay: asNumber(delay) }),
+    ...(priority === undefined ? {} : { priority: asNumber(priority) }),
     targets: Object.keys(event.assignments),
-    values: chainedValues(event.assignments),
+    values: chainedValues(event.assignments).map(asNumber),
   };
 }
 
@@ -379,21 +404,12 @@ export function irToWatEvents(
     const { trigger } = ev;
     const boolean = isBoolean(trigger);
     const zero = new Num(0);
-    const condition =
-      ev.condition !== undefined
-        ? asBoolean(ev.condition)
-        : boolean
-          ? falling
-            ? new Not([trigger])
-            : trigger
-          : falling
-            ? new LessThan([trigger, zero])
-            : new GreaterThan([trigger, zero]);
+    const condition = eventCondition(ev);
 
     const full = inline(trigger);
     for (const r of full === undefined ? [trigger] : roots(full, moving)) {
       const flag = full === undefined ? 0 : rootFlag(r, variables);
-      out.root.push(isBoolean(r) ? signOf(r) : r);
+      out.root.push(eventTrigger(r));
       wire.rootEvent.push(i);
       wire.rootFlags.push(flag);
       if (flag === ROOT_STEP && [...symbols(r)].some((s) => s !== "time")) {
@@ -471,5 +487,3 @@ export function irToWatEvents(
   }
   return wire;
 }
-
-const signOf = (e: Base) => new Piecewise([new Num(1), e, new Num(-1)]);
