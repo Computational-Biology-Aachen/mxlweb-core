@@ -83,9 +83,9 @@ int tree_residuals(TreeProblem *Q, const double *theta, double *fvec, double *mo
 
 /* The residuals' Jacobian w.r.t. x (θ = exp(x) where log_flags): fjac column-major with
  * ldfjac rows, the data and host rows only (the others untouched); a failed node's or
- * host experiment's rows are 0. *failed receives the first host experiment (n_nodes + h), or
- * node of a problem with events, whose Jacobian failed, -1 if none: zero rows would let the
- * fit stop there as if converged. Returns 0, or -1 out of memory. */
+ * host experiment's rows are 0. *failed receives the first node or host
+ * experiment (n_nodes + h) whose Jacobian failed, -1 if none: zero rows would let the fit stop
+ * there as if converged. Returns 0, or -1 out of memory. */
 int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, double *fjac,
                   int ldfjac, int *failed);
 

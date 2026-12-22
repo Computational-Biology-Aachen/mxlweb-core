@@ -601,10 +601,36 @@ static int jacobian_at(const OtModel *M, double t, const double *x, double *p, d
   return 0;
 }
 
-/* Least squares A X = B by Householder QR with column pivoting (A m x n column-major,
- * m >= n, B m x k column-major; both overwritten, X in B's first n rows). Returns 0, or
- * OT_SINGULAR if A's numerical rank is below n. */
-static int lstsq(int m, int n, double *A, int k, double *B, int *perm, double *norms) {
+#define RANK_TOL 1e-12
+
+/* A := A D with unit columns, D's diagonal in d: a change of variables, so the least-squares
+ * problem stays the same, but one fast reaction (a single large column) no longer makes the
+ * others look dependent in the rank test. A column that is negligible next to the largest
+ * counts as zero (OT_SINGULAR): scaling it up would take a variable that ran out for one that
+ * determines the steady state. */
+static int scale_columns(int m, int n, double *A, double *d) {
+  double largest = 0.0;
+  for (int j = 0; j < n; j++) {
+    double s = 0.0;
+    for (int i = 0; i < m; i++) s += A[(size_t)j * m + i] * A[(size_t)j * m + i];
+    d[j] = sqrt(s);
+    if (!isfinite(d[j])) return OT_SINGULAR;
+    if (d[j] > largest) largest = d[j];
+  }
+  for (int j = 0; j < n; j++) {
+    if (!(d[j] > RANK_TOL * largest)) return OT_SINGULAR;
+    d[j] = 1.0 / d[j];
+    for (int i = 0; i < m; i++) A[(size_t)j * m + i] *= d[j];
+  }
+  return 0;
+}
+
+/* Least squares A X = B by Householder QR with column scaling and pivoting (A m x n
+ * column-major, m >= n, B m x k column-major; both overwritten, X in B's first n rows).
+ * work: 2n. Returns 0, or OT_SINGULAR if A's numerical rank is below n. */
+static int lstsq(int m, int n, double *A, int k, double *B, int *perm, double *work) {
+  double *norms = work, *scale = work + n;
+  if (scale_columns(m, n, A, scale) != 0) return OT_SINGULAR;
   for (int j = 0; j < n; j++) {
     perm[j] = j;
     double s = 0.0;
@@ -636,7 +662,7 @@ static int lstsq(int m, int n, double *A, int k, double *B, int *perm, double *n
     for (int i = c; i < m; i++) alpha += a[i] * a[i];
     alpha = sqrt(alpha);
     if (c == 0) rmax = alpha;
-    if (!(alpha > 1e-12 * rmax) || !(rmax > 0.0)) return OT_SINGULAR;
+    if (!(alpha > RANK_TOL * rmax) || !(rmax > 0.0)) return OT_SINGULAR;
     if (a[c] > 0) alpha = -alpha;
     /* v = a[c..m) - alpha e_c, H = I - 2 v v^T / v^T v */
     a[c] -= alpha;
@@ -666,7 +692,7 @@ static int lstsq(int m, int n, double *A, int k, double *B, int *perm, double *n
       for (int i = c + 1; i < n; i++) s -= A[(size_t)i * m + c] * y[i];
       y[c] = s / A[(size_t)c * m + c];
     }
-    for (int c = 0; c < n; c++) b[perm[c]] = y[c];
+    for (int c = 0; c < n; c++) b[perm[c]] = scale[perm[c]] * y[c];
   }
   return 0;
 }
@@ -682,9 +708,9 @@ static int steady_sensitivities(const OtModel *M, State *s, const double *chain_
   double *z = (double *)calloc(nz(L->n), sizeof(double));
   double *f = (double *)malloc(nz(L->n) * sizeof(double));
   int *perm = (int *)malloc(nz(n) * sizeof(int));
-  double *norms = (double *)malloc(nz(n) * sizeof(double));
+  double *work = (double *)malloc(nz(2 * n) * sizeof(double));
   int rc = OT_NO_MEMORY;
-  if (!J || !A || !B || !z || !f || !perm || !norms) goto done;
+  if (!J || !A || !B || !z || !f || !perm || !work) goto done;
   if (jacobian_at(M, s->clock, s->x, s->p, J) != 0) goto done;
   /* df/dp_j: the parameter directions of the augmented RHS at S = 0 */
   memcpy(z, s->x, (size_t)n * sizeof(double));
@@ -708,7 +734,7 @@ static int steady_sensitivities(const OtModel *M, State *s, const double *chain_
       b[n + l] = t;
     }
   }
-  rc = lstsq(m, n, A, w, B, perm, norms);
+  rc = lstsq(m, n, A, w, B, perm, work);
   if (rc == 0) {
     for (int r = 0; r < w; r++) {
       for (int i = 0; i < n; i++) {
@@ -725,7 +751,7 @@ done:
   free(z);
   free(f);
   free(perm);
-  free(norms);
+  free(work);
   return rc;
 }
 
@@ -2203,11 +2229,12 @@ int ot_tape_recomputes(const OtTape *tp) { return tp ? tp->recompute : 0; }
 /* ------------------------------------------------------------------ */
 
 /* v = (A^+)^T mu for A m x n column-major of full column rank (overwritten): with the
- * pivoted Householder QR A P = Q R of lstsq, A^+ = P R^-1 Q^T, so v = Q R^-T P^T mu.
- * work: 3n. Returns 0 or OT_SINGULAR. */
+ * scaled and pivoted Householder QR A D P = Q R of lstsq, A^+ = D P R^-1 Q^T, so
+ * v = Q R^-T P^T D mu. work: 4n. Returns 0 or OT_SINGULAR. */
 static int lstsq_t(int m, int n, double *A, const double *mu, double *v, int *perm,
                    double *work) {
-  double *rdiag = work, *vhead = work + n, *vv = work + 2 * n;
+  double *rdiag = work, *vhead = work + n, *vv = work + 2 * n, *scale = work + 3 * n;
+  if (scale_columns(m, n, A, scale) != 0) return OT_SINGULAR;
   double rmax = 0.0;
   for (int j = 0; j < n; j++) perm[j] = j;
   for (int c = 0; c < n; c++) {
@@ -2236,7 +2263,7 @@ static int lstsq_t(int m, int n, double *A, const double *mu, double *v, int *pe
     for (int i = c; i < m; i++) alpha += a[i] * a[i];
     alpha = sqrt(alpha);
     if (c == 0) rmax = alpha;
-    if (!(alpha > 1e-12 * rmax) || !(rmax > 0.0)) return OT_SINGULAR;
+    if (!(alpha > RANK_TOL * rmax) || !(rmax > 0.0)) return OT_SINGULAR;
     if (a[c] > 0) alpha = -alpha;
     a[c] -= alpha;
     double s2 = 0.0;
@@ -2251,9 +2278,9 @@ static int lstsq_t(int m, int n, double *A, const double *mu, double *v, int *pe
     vhead[c] = a[c];
     vv[c] = s2;
   }
-  /* R^T z = P^T mu (R's strict upper part in A above the diagonal), z into v[0, n) */
+  /* R^T z = P^T D mu (R's strict upper part in A above the diagonal), z into v[0, n) */
   for (int c = 0; c < n; c++) {
-    double s = mu[perm[c]];
+    double s = scale[perm[c]] * mu[perm[c]];
     for (int i = 0; i < c; i++) s -= A[(size_t)c * m + i] * v[i];
     v[c] = s / rdiag[c];
   }
@@ -2644,7 +2671,7 @@ int ot_backward(OtTape *tp, const double *row_cot, double *out_grad, double *out
   B.f2 = (double *)malloc(nz(big) * sizeof(double));
   B.v = (double *)malloc(nz(big) * sizeof(double));
   B.v2 = (double *)malloc(nz(big) * sizeof(double));
-  B.work = (double *)malloc(nz(3 * n_y) * sizeof(double));
+  B.work = (double *)malloc(nz(4 * n_y) * sizeof(double));
   B.mat = (double *)malloc(nz((n_y + n_link) * n_y) * sizeof(double));
   B.mat2 = (double *)malloc(nz(n_y * n_y) * sizeof(double));
   B.perm = (int *)malloc(nz(n_y) * sizeof(int));
