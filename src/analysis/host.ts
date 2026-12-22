@@ -27,6 +27,7 @@ import {
   rootStart,
   segmentOf,
   structureTable,
+  type StructureTable,
 } from "./pieces.js";
 import { nearestRows } from "./nearest.js";
 import type { TreeNode } from "./tree.js";
@@ -48,6 +49,8 @@ export interface HostOptions {
   returnRhs?: boolean;
   /** Called when scenarios finish. */
   onProgress?: (done: number, total: number) => void;
+  /** Structures from earlier calls (made by `modelFor`): reused, not compiled again. */
+  table?: StructureTable;
 }
 
 async function mapLimited<T>(
@@ -69,7 +72,7 @@ export async function executeTrees(
   roots: TreeNode[],
   opts: HostOptions,
 ): Promise<Map<string, ScenarioOutcome>> {
-  const { byId, structureFor } = structureTable(opts.modelFor);
+  const { byId, structureFor } = opts.table ?? structureTable(opts.modelFor);
   const { pieces, rootPieces } = lowerPieces(
     roots,
     structureFor,

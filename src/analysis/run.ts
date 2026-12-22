@@ -13,7 +13,13 @@ import { eigenvalues } from "./eigen.js";
 import { expandScans, MCA_DEFAULTS, radau5Tolerances } from "./helpers.js";
 import { executeTrees, type ScenarioOutcome } from "./host.js";
 import { evalColumn, OPS, type Frame } from "./ops.js";
-import { parameterValues, setParameterValue, stableKey } from "./pieces.js";
+import {
+  parameterValues,
+  setParameterValue,
+  stableKey,
+  structureTable,
+  type StructureTable,
+} from "./pieces.js";
 import { bindDurations, lower } from "./tree.js";
 import type {
   Mca,
@@ -40,7 +46,39 @@ export type RunOptions = {
   onProgress?: (done: number, total: number) => void;
   /** The WASM method every scenario integrates with; default radau5. */
   method?: string;
+  /**
+   * Compiled structures shared by the calls given it ({@link runCache}): e.g.
+   * a scan's batches compile each structure once. The base model must not
+   * change while calls share the cache.
+   */
+  cache?: RunCache;
 };
+
+/** Compiled structures per base model and data, shared by `runValidation` calls. */
+export interface RunCache {
+  /** The structure table of `base` with `data`, made from `modelFor` on first use. */
+  tableFor(
+    base: ValidationModel,
+    data: Validation["data"],
+    modelFor: (edits: ModelEdit[]) => ModelBuilderBase,
+  ): StructureTable;
+}
+
+/** A {@link RunCache}: pass it as `RunOptions.cache` to every call that shares it. */
+export function runCache(): RunCache {
+  const noData = {};
+  const tables = new WeakMap<object, WeakMap<object, StructureTable>>();
+  return {
+    tableFor(base, data, modelFor) {
+      let byData = tables.get(base);
+      if (!byData) tables.set(base, (byData = new WeakMap()));
+      const key = data ?? noData;
+      let table = byData.get(key);
+      if (!table) byData.set(key, (table = structureTable(modelFor)));
+      return table;
+    },
+  };
+}
 
 export interface ValidationResult {
   /** Resolves an expression over every scenario, op and derived column. */
@@ -220,8 +258,13 @@ function execute(
   onProgress?: RunOptions["onProgress"],
 ): Promise<Map<string, ScenarioOutcome>> {
   const { validation, base, executor, options } = ctx;
+  const modelFor = (edits: ModelEdit[]) =>
+    editedModel(base, edits, validation.data);
   return executeTrees(lower(scenarios, validation.simulate), {
-    modelFor: (edits) => editedModel(base, edits, validation.data),
+    modelFor,
+    ...(options.cache
+      ? { table: options.cache.tableFor(base, validation.data, modelFor) }
+      : {}),
     solverFor: (s): SolverSettings => {
       const method = options.method ?? "radau5";
       const rtol = s.rtol ?? validation.rtol ?? 1e-8;

@@ -17,13 +17,13 @@
 import type { TreeRequest, TreeResult } from "../backends/wasm/opTree.js";
 import { modelsOf } from "../backends/wasm/opTree.js";
 import type { MxlDataDocument } from "../data.js";
-import { Base } from "../mathml/index.js";
 import type { ModelBuilderBase } from "../modelBuilderBase.js";
 import { mxlJsonToModel } from "../mxl.js";
 import type { SolverSettings } from "./executor.js";
 import type { FitData } from "./fit.js";
 import {
   fromChain,
+  memoCodegen,
   lowerPieces,
   type Piece,
   stableKey,
@@ -115,39 +115,6 @@ export function timeOrder(data: FitData): number[] {
 /** The residual rows of a host condition with this data. */
 export function hostRows(data: FitData): number {
   return Object.keys(data.values).length * data.time.length;
-}
-
-/**
- * `model` with its θ-independent codegen memoized: a host lowers its
- * structures at every θ, but compiles them once.
- */
-function memoCodegen<M extends ModelBuilderBase>(model: M): M {
-  const methods = [
-    "buildWat",
-    "buildJacobianWat",
-    "buildWatValues",
-    "buildWatValuesGrad",
-    "buildWatDerived",
-    "buildWatDerivedGrad",
-    "buildWatDerivedDt",
-    "conservationLaws",
-  ] as const;
-  const key = (args: unknown[]) =>
-    JSON.stringify(args, (_, v: unknown) =>
-      v instanceof Base ? `expr:${v.toJs()}` : v,
-    );
-  for (const name of methods) {
-    const fn = (model[name] as (...a: unknown[]) => unknown).bind(model);
-    const cache = new Map<string, unknown>();
-    Object.defineProperty(model, name, {
-      value: (...args: unknown[]) => {
-        const k = key(args);
-        if (!cache.has(k)) cache.set(k, fn(...args));
-        return cache.get(k);
-      },
-    });
-  }
-  return model;
 }
 
 /** Throws for a negative or non-finite step duration of `scenarios`. */

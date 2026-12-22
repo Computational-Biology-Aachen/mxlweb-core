@@ -115,8 +115,51 @@ export function switchGather(
   return { srcX, srcP, defaults };
 }
 
-/** A structure (`id`: its index among the caller's) of `model`. */
+const MEMOIZED = Symbol("memoized codegen");
+
+/**
+ * `model` with its codegen memoized (by arguments, expressions by their JS):
+ * a structure's model never changes, so the hosts lowering it again (a fit
+ * at every θ, a scan's batches sharing a `RunCache`) generate its code once.
+ * Idempotent; the model must not change afterwards.
+ */
+export function memoCodegen<M extends ModelBuilderBase>(model: M): M {
+  const marked = model as M & { [MEMOIZED]?: true };
+  if (marked[MEMOIZED]) return model;
+  const methods = [
+    "buildWat",
+    "buildJacobianWat",
+    "buildStateJacobianWat",
+    "buildAdjointWat",
+    "buildWatValues",
+    "buildWatValuesGrad",
+    "buildWatDerived",
+    "buildWatDerivedGrad",
+    "buildWatDerivedDt",
+    "conservationLaws",
+  ] as const;
+  const key = (args: unknown[]) =>
+    JSON.stringify(args, (_, v: unknown) =>
+      v instanceof Base ? `expr:${v.toJs()}` : v,
+    );
+  for (const name of methods) {
+    const fn = (model[name] as (...a: unknown[]) => unknown).bind(model);
+    const cache = new Map<string, unknown>();
+    Object.defineProperty(model, name, {
+      value: (...args: unknown[]) => {
+        const k = key(args);
+        if (!cache.has(k)) cache.set(k, fn(...args));
+        return cache.get(k);
+      },
+    });
+  }
+  Object.defineProperty(model, MEMOIZED, { value: true });
+  return model;
+}
+
+/** A structure (`id`: its index among the caller's) of `model`, its codegen memoized. */
 export function makeStructure(model: ModelBuilderBase, id: number): Structure {
+  memoCodegen(model);
   const varNames = model.getNames();
   const parNames = model.getAllAddressableNames();
   const derivedNames = model.derivedNames();

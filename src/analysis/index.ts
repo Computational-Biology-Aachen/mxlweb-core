@@ -17,7 +17,9 @@ export * from "./host.js";
 export * from "./wasmExecutor.js";
 export * from "./pool.js";
 export {
+  runCache,
   runValidation,
+  type RunCache,
   type RunOptions,
   type ValidationModel,
   type ValidationResult,
