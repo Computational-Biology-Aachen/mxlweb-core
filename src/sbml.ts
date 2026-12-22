@@ -632,7 +632,8 @@ export function modelToSbml(model: KineticModelBuilder, name: string): string {
  * boundary species. Individual elements that fail to parse are skipped with a
  * `console.warn` rather than aborting the whole import.
  *
- * @throws if the XML is malformed or contains no `<model>` element.
+ * @throws if the XML is malformed, contains no `<model>` element or has
+ * events, which the model builder can't represent.
  */
 export function sbmlToModel(xmlString: string): KineticModelBuilder {
   const parser = new DOMParser();
@@ -645,6 +646,16 @@ export function sbmlToModel(xmlString: string): KineticModelBuilder {
 
   if (!doc.querySelector("model")) {
     throw new Error("No <model> element found in SBML");
+  }
+
+  const events = [...doc.querySelectorAll("listOfEvents > event")];
+  if (events.length > 0) {
+    const names = events.map(
+      (e, i) => e.getAttribute("id") || e.getAttribute("name") || `#${i + 1}`,
+    );
+    throw new Error(
+      `SBML events aren't supported (events: ${names.join(", ")})`,
+    );
   }
 
   const builder = new KineticModelBuilder();

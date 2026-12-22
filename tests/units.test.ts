@@ -3,12 +3,23 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadPyodide } from "pyodide";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import { KineticModelBuilder } from "@computational-biology-aachen/mxlweb-core";
 import { mxlJsonToModel } from "@computational-biology-aachen/mxlweb-core/mxl";
 import { Name, Num } from "@computational-biology-aachen/mxlweb-core/mathml";
-import { modelToSbml } from "@computational-biology-aachen/mxlweb-core/sbml";
+import {
+  modelToSbml,
+  sbmlToModel,
+} from "@computational-biology-aachen/mxlweb-core/sbml";
 import {
   type CustomUnit,
   parseUnit,
@@ -290,6 +301,33 @@ describe("builder units", () => {
     expect(xml).toContain('id="n" name="n" value="4" constant="true"');
     expect(xml).toContain(
       '<unit kind="mole" exponent="1" scale="-3" multiplier="1"/>',
+    );
+  });
+});
+
+describe("sbmlToModel", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("refuses files with events, naming them", () => {
+    // The test environment has no DOMParser: a document with three events
+    const attributes = [{ id: "dose" }, { name: "division" }, {}];
+    const events = attributes.map((a: Record<string, string>) => ({
+      getAttribute: (k: string) => a[k] ?? null,
+    }));
+    vi.stubGlobal(
+      "DOMParser",
+      class {
+        parseFromString() {
+          return {
+            querySelector: (s: string) => (s === "model" ? {} : null),
+            querySelectorAll: (s: string) =>
+              s === "listOfEvents > event" ? events : [],
+          };
+        }
+      },
+    );
+    expect(() => sbmlToModel("")).toThrow(
+      "SBML events aren't supported (events: dose, division, #3)",
     );
   });
 });
