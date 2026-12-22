@@ -33,7 +33,7 @@ RADAU_FNS+='"_ot_run_tree_taped","_ot_backward_flat","_ot_tape_failed_node_flat"
 # Both modules link the same C; cvode.wasm adds SUNDIALS instead of the no_cvodes.c stubs.
 RADAU_SRC=($S/radau5.c $S/dc_decsol.c $S/decsol.c $S/dop853.c $S/dopri5.c $S/lsoda.c $S/mxs_lapack.c
   $S/radau5_wrapper.c $S/solver_common.c $S/libf2c_stubs.c $S/fit_experiments.c $S/fit_wrapper.c
-  $S/adjoint_wrapper.c $S/jacobian_wrapper.c $S/fit_tree.c $S/op_tree.c $S/op_tree_host.c $S/discrete_adjoint.c
+  $S/adjoint_wrapper.c $S/jacobian_wrapper.c $S/fit_tree.c $S/op_tree.c $S/op_tree_host.c $S/events.c $S/discrete_adjoint.c
   $S/minpack/{lmdif,lmder,dpmpar,enorm,fdjac2,qrfac,lmpar,qrsolv}.c)
 emcc "${RADAU_SRC[@]}" $S/no_cvodes.c \
   -DMXS_NO_CVODES -I $S -o static/wasm/radau5.js -s EXPORT_NAME=RadauModule "${COMMON[@]}" \

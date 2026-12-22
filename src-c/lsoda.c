@@ -1,4 +1,5 @@
 #include "lsoda.h"
+#include "interrupt.h"
 #include <float.h>
 #include <stdio.h>
 
@@ -2138,6 +2139,15 @@ void lsoda(
                     *t = S->tn;
                     goto exit;
                 }
+            }
+
+            // Not in ODEPACK: stopped from outside (interrupt.h)
+            if (S->interrupt && *S->interrupt)
+            {
+                *istate = MXS_INTERRUPTED;
+                for (int i = 0; i < S->n; i++) { y[i] = rwork[i + S->lyh]; }
+                *t = S->tn;
+                goto exit;
             }
 
             // Check for too many steps

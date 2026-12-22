@@ -13,6 +13,7 @@
  */
 
 #include "f2c.h"
+#include "interrupt.h"
 #include "lsoda.h"
 #include "solver_common.h"
 #include <stdint.h>
@@ -93,6 +94,25 @@ static doublereal radau5_interp(integer i, doublereal t, void *ctx) {
     return contr5_(&i, &t, d->cont, d->lrc);
 }
 
+/* The whole state from interp at t, for the step hook. */
+typedef struct {
+    InterpFn interp;
+    void *ctx;
+    integer n;
+} DenseState;
+
+static void dense_state(double t, double *out, void *ctx) {
+    DenseState *d = (DenseState *)ctx;
+    for (integer i = 1; i <= d->n; i++) out[i - 1] = d->interp(i, t, d->ctx);
+}
+
+/* The step hook after the step xold -> x (SOLOUT's first call comes before any step). */
+static int hook_step(integer nr, double xold, double x, const double *y, integer n, InterpFn interp, void *ctx) {
+    if (!step_hook || nr < 2) return 0;
+    DenseState d = {interp, ctx, n};
+    return call_step_hook(xold, x, y, dense_state, &d);
+}
+
 /* ------------------------------------------------------------------ */
 /* SOLOUT dispatcher                                                   */
 /* ------------------------------------------------------------------ */
@@ -101,15 +121,22 @@ static int solout_dispatch(integer *nr, doublereal *xold, doublereal *x,
                            doublereal *y, doublereal *cont, integer *lrc,
                            integer *n, doublereal *rpar, integer *ipar,
                            integer *irtrn) {
-    (void)xold; (void)rpar; (void)ipar;
+    (void)rpar; (void)ipar;
+    Radau5Dense d = {cont, lrc};
     if (grid_t) {
-        Radau5Dense d = {cont, lrc};
         record_grid_until(*nr, *x, y, *n, radau5_interp, &d);
     } else {
         record_point(*x, y);
     }
-    *irtrn = 1; /* continue */
+    const int stop = hook_step(*nr, *xold, *x, y, *n, radau5_interp, &d);
+    *irtrn = stop || mxs_interrupt ? -1 : 1; /* < 0 stops the solver with IDID = 2 */
     return 0;
+}
+
+/* IDID = 2: SOLOUT stopped the solver, for the step hook or for mxs_interrupt. */
+static int hairer_status(integer idid) {
+    if (idid != 2) return (int)idid;
+    return hook_stopped() ? MXS_HOOK_STOP : MXS_INTERRUPTED;
 }
 
 /* The status of a run whose output buffer couldn't grow: the recorded points are incomplete. */
@@ -135,7 +162,8 @@ static int solout_dispatch(integer *nr, doublereal *xold, doublereal *x,
  * Caller must call init_output(capacity, n) before and free_output() after, and may call
  * set_output_grid before (times monotone in the direction of integration, inside the span).
  *
- * Returns IDID:  1 = success,  2 = interrupted by SOLOUT,
+ * Returns IDID:  1 = success, 2 = stopped by the step hook (solver_common.h),
+ *               -97 = interrupted (interrupt.h),
  *               -1 = bad input, -2 = too many steps,
  *               -3 = step too small (also a non-finite RHS or a blow-up),
  *               -4 = singular matrix, -9 = allocation failed
@@ -201,7 +229,7 @@ static int radau5_impl(int n, double t_start, double t_end,
 
     free(work);
     free(iwork);
-    return (int)IDID;
+    return hairer_status(IDID);
 }
 
 /* The steps every driver shares around its solver call: input checks, the trivial cases, the
@@ -210,6 +238,7 @@ static int drive(int (*impl)(int, double, double, double *, double *, double, do
                  int n, double t_start, double t_end, double *y, double *rpar, double rtol, double atol,
                  double h_init, int nmax, int tuned, int bad_input_code, int success_code) {
     int status;
+    reset_hook_stopped();
     if (check_run_input(n, t_start, t_end, y, rtol, atol, h_init)) {
         status = bad_input_code;
     } else if (n == 0 || t_start == t_end) {
@@ -277,14 +306,15 @@ static int solout_dop853(integer *nr, doublereal *xold, doublereal *x,
                           integer *icomp, integer *nd,
                           doublereal *rpar, integer *ipar,
                           integer *irtrn, doublereal *xout) {
-    (void)xold; (void)rpar; (void)ipar; (void)xout;
+    (void)rpar; (void)ipar; (void)xout;
+    DopDense d = {contd8_, con, icomp, nd};
     if (grid_t) {
-        DopDense d = {contd8_, con, icomp, nd};
         record_grid_until(*nr, *x, y, *n, dop_interp, &d);
     } else {
         record_point(*x, y);
     }
-    *irtrn = 1;
+    const int stop = hook_step(*nr, *xold, *x, y, *n, dop_interp, &d);
+    *irtrn = stop || mxs_interrupt ? -1 : 1;
     return 0;
 }
 
@@ -294,18 +324,19 @@ static int solout_dopri5(integer *nr, doublereal *xold, doublereal *x,
                           integer *icomp, integer *nd,
                           doublereal *rpar, integer *ipar,
                           integer *irtrn) {
-    (void)xold; (void)rpar; (void)ipar;
+    (void)rpar; (void)ipar;
+    DopDense d = {contd5_, con, icomp, nd};
     if (grid_t) {
-        DopDense d = {contd5_, con, icomp, nd};
         record_grid_until(*nr, *x, y, *n, dop_interp, &d);
     } else {
         record_point(*x, y);
     }
-    *irtrn = 1;
+    const int stop = hook_step(*nr, *xold, *x, y, *n, dop_interp, &d);
+    *irtrn = stop || mxs_interrupt ? -1 : 1;
     return 0;
 }
 
-/* order 8 → DOP853, 5 → DOPRI5. With a grid, IOUT = 2 asks for dense output of every
+/* order 8 → DOP853, 5 → DOPRI5. With a grid or a step hook, IOUT = 2 asks for dense output of every
  * component (NRDENS = N), which costs DOP853 three extra RHS calls per step but doesn't
  * change the steps. */
 static int dop_impl(int n, double t_start, double t_end,
@@ -314,10 +345,11 @@ static int dop_impl(int n, double t_start, double t_end,
                     double h_init, int nmax, int order) {
     integer N    = (integer)n;
     integer ITOL = 0;
-    integer IOUT = grid_t ? 2 : 1;
+    const int dense = grid_t || step_hook;
+    integer IOUT = dense ? 2 : 1;
     integer IDID = 0;
     integer IPAR = 0;
-    integer NRDENS = grid_t ? N : 0;
+    integer NRDENS = dense ? N : 0;
 
     /* DOP853: LWORK = 11*N + 8*NRDENS + 21; DOPRI5: 8*N + 5*NRDENS + 21. LIWORK = NRDENS + 21. */
     integer LWORK  = order == 8 ? 11 * N + 8 * NRDENS + 21 : 8 * N + 5 * NRDENS + 21;
@@ -349,7 +381,7 @@ static int dop_impl(int n, double t_start, double t_end,
 
     free(work);
     free(iwork);
-    return (int)IDID;
+    return hairer_status(IDID);
 }
 
 /* Same contract as run_radau5; with set_output_grid the grid times come from the codes' own
@@ -393,6 +425,17 @@ static void record_grid_lsoda(double t, const double *y, double *rwork, lsoda_co
     }
 }
 
+typedef struct {
+    double *rwork;
+    lsoda_common_struct_t *S;
+} LsodaDense;
+
+static void lsoda_dense(double t, double *out, void *ctx) {
+    LsodaDense *d = (LsodaDense *)ctx;
+    int iflag = 0;
+    lsoda_intdy(t, 0, d->rwork, out, &iflag, d->S);
+}
+
 static int lsoda_impl(int n, double t_start, double t_end,
                       double *y, double *rpar,
                       double rtol, double atol,
@@ -432,7 +475,12 @@ static int lsoda_impl(int n, double t_start, double t_end,
         record_point(t, y);
     }
     while ((t_end - t) * dir > 0 && istate > 0) {
+        if (mxs_interrupt) {
+            istate = MXS_INTERRUPTED;
+            break;
+        }
         double tout = t_end;
+        const double t_old = t;
         lsoda(lsoda_dispatch, n, y, &t, &tout, 1, &rtol, &atol, &itask, &istate, &iopt,
               rwork, lrw, iwork, liw, NULL, 2, &S);
         if (istate < 0) break;
@@ -441,14 +489,16 @@ static int lsoda_impl(int n, double t_start, double t_end,
         } else {
             record_point(t, y);
         }
+        LsodaDense d = {rwork, &S};
+        if (call_step_hook(t_old, t, y, lsoda_dense, &d)) break;
         if (iwork[10] > NMAX) istate = -1; /* IWORK(11): steps so far */
         else if (S.nhnil >= 10) istate = -7;
     }
-    if (istate > 0 && iwork[10] > NMAX) istate = -1;
+    if (istate > 0 && !hook_stopped() && iwork[10] > NMAX) istate = -1;
 
     free(rwork);
     free(iwork);
-    return istate < 0 ? istate : 1;
+    return istate < 0 ? istate : hook_stopped() ? MXS_HOOK_STOP : 1;
 }
 
 /*
@@ -462,7 +512,7 @@ static int lsoda_impl(int n, double t_start, double t_end,
  * -2 too much accuracy requested, -3 bad input, -4 repeated error test
  * failures, -5 repeated convergence failures, -6 an error weight became zero.
  * Returns -7 if the step size became negligible (a singularity, a blow-up or a
- * non-finite RHS) and -9 if allocation fails.
+ * non-finite RHS), -9 if allocation fails and -97 if interrupted (interrupt.h).
  */
 int run_lsoda(int n, double t_start, double t_end,
               double *y, double *rpar,

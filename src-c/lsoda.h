@@ -43,6 +43,9 @@ typedef struct {
     /* Factor on the corrector's convergence constant (conit), 0 = 1: smaller
      * converges the corrector further, e.g. for discrete adjoints. */
     double conit_scale;
+    /* Polled before every step but the first of a call: nonzero returns with ISTATE =
+     * MXS_INTERRUPTED (interrupt.h), like the step limit. NULL if unused. */
+    const volatile int* interrupt;
 } lsoda_common_struct_t;
 
 #define LSODA_STATE_DOUBLE_SIZE 240

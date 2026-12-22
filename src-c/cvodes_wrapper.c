@@ -26,6 +26,7 @@
  * Only one solve runs at a time per process (the output buffer is global), like the others.
  */
 #include "cvodes_wrapper.h"
+#include "interrupt.h"
 #include "finite_jacobian.h"
 #include <cvodes/cvodes.h>
 #include <float.h>
@@ -118,10 +119,23 @@ static void record_until(void *mem, const CvsCtx *c, double t, N_Vector y, N_Vec
   }
 }
 
+/* The state (and sensitivities) inside the current step, for the step hook. */
+typedef struct {
+  void *mem;
+  const CvsCtx *c;
+  N_Vector tmp, *yS;
+} CvsDense;
+
+static void cvs_dense(double t, double *out, void *ctx) {
+  CvsDense *d = (CvsDense *)ctx;
+  assemble_row(d->mem, d->c, t, 0, NULL, d->tmp, d->yS, out);
+}
+
 static int cvs_run(CvsCtx *c, int adams, int ism, double t_start, double t_end, double *y_aug, double rtol,
                    double atol, double h_init, int nmax, double *stats) {
   const int n = c->n_y, n_s = c->n_s, n_aug = n * (1 + n_s);
   if (stats) memset(stats, 0, CVS_N_STATS * sizeof(double));
+  reset_hook_stopped();
   if (check_run_input(n_aug, t_start, t_end, y_aug, rtol, atol, h_init) || (n_s > 0 && ism != CVS_SIMULTANEOUS &&
                                                                           ism != CVS_STAGGERED)) {
     clear_output_grid();
@@ -206,15 +220,25 @@ static int cvs_run(CvsCtx *c, int adams, int ism, double t_start, double t_end, 
     }
   }
   while (flag >= 0 && (t_end - t) * dir > 0) {
+    if (mxs_interrupt) {
+      flag = MXS_INTERRUPTED;
+      break;
+    }
     long int steps = 0;
     CVodeGetNumSteps(mem, &steps);
     if (steps >= nmax) {
       flag = CV_TOO_MUCH_WORK;
       break;
     }
+    const double t_old = t;
     flag = CVode(mem, t_end, v, &t, CV_ONE_STEP);
     if (flag < 0) break;
     record_until(mem, c, t, v, tmp, yS, row);
+    if (step_hook) {
+      CvsDense d = {mem, c, tmp, yS};
+      assemble_row(mem, c, t, 1, v, tmp, yS, row);
+      if (call_step_hook(t_old, t, row, cvs_dense, &d)) break;
+    }
     double h = 0;
     CVodeGetLastStep(mem, &h);
     if (fabs(h) <= 4 * DBL_EPSILON * fabs(t) && ++tiny_steps >= 10) flag = CVS_STALLED;
@@ -261,7 +285,8 @@ static int cvs_run(CvsCtx *c, int adams, int ism, double t_start, double t_end, 
   if (flag >= 0 && output_failed()) flag = CVS_FAILED;
   clear_output_grid();
   if (flag < 0) return flag;
-  return all_finite(n_aug, y_aug) ? 1 : CVS_FAILED;
+  if (!all_finite(n_aug, y_aug)) return CVS_FAILED;
+  return hook_stopped() ? MXS_HOOK_STOP : 1;
 }
 
 /*
@@ -269,7 +294,8 @@ static int cvs_run(CvsCtx *c, int adams, int ism, double t_start, double t_end, 
  * or Adams-Moulton: records every step, or exactly the grid times; nmax (<= 0: 100000)
  * caps the total number of steps. Returns 1 on success, CV_ILL_INPUT (-22) on bad input,
  * CVODES' negative flag (-1 too many steps, -3 repeated error-test failures, -4 repeated
- * convergence failures, -8 the RHS kept failing, ...), CVS_STALLED or CVS_FAILED.
+ * convergence failures, -8 the RHS kept failing, ...), CVS_STALLED, CVS_FAILED or
+ * MXS_INTERRUPTED (interrupt.h).
  */
 int run_cvode(int n, double t_start, double t_end, double *y, double *rpar, double rtol, double atol,
               double h_init, int nmax, int adams) {

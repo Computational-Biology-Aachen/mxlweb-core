@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "events.h"
 #include "op_tree.h"
 
 /* ------------------------------------------------------------------ */
@@ -19,12 +20,26 @@ typedef struct {
   int *dir_par;
   double *link;
   OtValueFn *fns;
+  OtEvents *ev; /* a copy with its own arrays; on the heap, since g_slots moves as it grows */
 } Slot;
 
 static Slot *g_slots = NULL;
 static int g_n_slots = 0;
 
+static void events_free(OtEvents *ev) {
+  if (!ev) return;
+  free((void *)ev->flags);
+  free((void *)ev->root_event);
+  free((void *)ev->root_flags);
+  free((void *)ev->assign_start);
+  free((void *)ev->target);
+  free((void *)ev->reads_start);
+  free((void *)ev->reads);
+  free(ev);
+}
+
 static void slot_free(Slot *s) {
+  events_free(s->ev);
   free(s->dir_par);
   free(s->link);
   free(s->fns);
@@ -92,6 +107,42 @@ int ot_model_set_vjp(int handle, intptr_t vjp) {
 int ot_model_set_derived_dt(int handle, intptr_t derived_dt) {
   if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
   g_slots[handle].m.derived_dt = (DerivedFn)derived_dt;
+  return 0;
+}
+
+static int *copy_ints(const int *src, int n, int *ok) {
+  int *d = (int *)malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+  if (!d) *ok = 0;
+  else if (n > 0) memcpy(d, src, (size_t)n * sizeof(int));
+  return d;
+}
+
+int ot_model_set_events(int handle, const OtEvents *events) {
+  if (handle < 0 || handle >= g_n_slots || !g_slots[handle].used) return -1;
+  Slot *s = &g_slots[handle];
+  OtEvents *c = NULL;
+  if (events && events->n_events != 0) {
+    if (ot_check_events(events, s->m.n_y, s->m.n_pars) != 0) return -2;
+    const int ne = events->n_events, nr = events->n_roots, na = events->assign_start[ne];
+    if (!(c = (OtEvents *)malloc(sizeof *c))) return -1;
+    int ok = 1;
+    *c = *events;
+    c->flags = copy_ints(events->flags, ne, &ok);
+    c->root_event = copy_ints(events->root_event, nr, &ok);
+    c->root_flags = copy_ints(events->root_flags, nr, &ok);
+    c->assign_start = copy_ints(events->assign_start, ne + 1, &ok);
+    c->target = copy_ints(events->target, na, &ok);
+    const int has_reads = events->reads_start && events->reads;
+    c->reads_start = has_reads ? copy_ints(events->reads_start, ne + 1, &ok) : NULL;
+    c->reads = has_reads ? copy_ints(events->reads, events->reads_start[ne], &ok) : NULL;
+    if (!ok) {
+      events_free(c);
+      return -1;
+    }
+  }
+  events_free(s->ev);
+  s->ev = c;
+  s->m.events = c;
   return 0;
 }
 

@@ -41,6 +41,23 @@ extern double *grid_y;
 void set_output_grid(const double *t, int n);
 void clear_output_grid(void);
 
+/* Step hook: when set, every driver calls it after each accepted step from t_old to t (y: the
+ * state at t; dense: the solver's continuous output, valid on [t_old, t]). A nonzero return
+ * stops the solve, which then returns MXS_HOOK_STOP. Unlike the grid it stays set until
+ * set_step_hook(NULL, NULL). It may evaluate the model but not start a solve. */
+typedef struct {
+    void (*at)(double t, double *out, void *ctx);
+    void *ctx;
+} MxsDense;
+typedef int (*MxsStepHook)(void *ctx, double t_old, double t, const double *y, const MxsDense *dense);
+#define MXS_HOOK_STOP 2
+extern MxsStepHook step_hook;
+void set_step_hook(MxsStepHook hook, void *ctx);
+/* Calls the hook (if one is set) and remembers whether it stopped the solve. */
+int call_step_hook(double t_old, double t, const double *y, void (*at)(double, double *, void *), void *ctx);
+int hook_stopped(void);
+void reset_hook_stopped(void);
+
 /* Input checks shared by every driver (run_radau5, run_dop853, run_dopri5, run_lsoda and
  * mxlweb-core's run_cvode): 1 for what the solvers would turn into nonsense or an endless
  * loop — a non-finite span, state, tolerance or initial step, negative tolerances or initial

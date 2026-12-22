@@ -6,10 +6,14 @@
  */
 
 #include "solver_common.h"
+#include "interrupt.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Stops the running solve, see interrupt.h. */
+volatile int mxs_interrupt = 0;
 
 /* ------------------------------------------------------------------ */
 /* Model function pointer                                              */
@@ -128,6 +132,29 @@ void clear_output_grid(void) {
     free(grid_y);
     grid_y = NULL;
 }
+
+/* ------------------------------------------------------------------ */
+/* Step hook (event location, see events.c)                            */
+/* ------------------------------------------------------------------ */
+MxsStepHook step_hook = NULL;
+static void *step_hook_ctx = NULL;
+static int hook_stop_flag = 0;
+
+void set_step_hook(MxsStepHook hook, void *ctx) {
+    step_hook = hook;
+    step_hook_ctx = ctx;
+    hook_stop_flag = 0;
+}
+
+int call_step_hook(double t_old, double t, const double *y, void (*at)(double, double *, void *), void *ctx) {
+    if (!step_hook) return 0;
+    MxsDense dense = {at, ctx};
+    if (step_hook(step_hook_ctx, t_old, t, y, &dense)) hook_stop_flag = 1;
+    return hook_stop_flag;
+}
+
+int hook_stopped(void) { return hook_stop_flag; }
+void reset_hook_stopped(void) { hook_stop_flag = 0; }
 
 /* ------------------------------------------------------------------ */
 /* Input checks shared by every driver                                 */

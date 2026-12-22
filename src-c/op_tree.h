@@ -26,6 +26,12 @@
  *     its own grid. A zero-length step (t_end == clock) records the carried state.
  *   - Rows of a run are buffered and handed on by EMIT (with output time offset + local
  *     time), dropped by DISCARD. EMIT then moves the offset by its shift (NaN: the clock).
+ *   - A model with events (OtModel.events) runs its INTEGRATE / STEADY ops through the event
+ *     loop of events.h. Event state lives as long as a run: from RESTART (or the node's start)
+ *     to EMIT / DISCARD. Within it pending executions and `once` carry over the ops, a
+ *     parameter an event assigned keeps that value until a SET assigns it, and a SET that turns
+ *     a condition true fires the event at the next integration's start. After it, parameters
+ *     have the values the SETs gave them again, and only the variables carry on.
  *   - A failed op fails its node; its descendants are skipped (OT_SKIPPED).
  *
  * Derivatives (Phase 1): values only (n_wrt = 0) or forward sensitivities. A SET op
@@ -114,7 +120,7 @@ enum {
 /* Node status. */
 #define OT_OK 0
 #define OT_SKIPPED 1 /* an ancestor failed (or was never run) */
-/* Failures: a negative solver code, or one of these. */
+/* Failures: a negative solver code (-97: interrupted, interrupt.h), or one of these. */
 #define OT_NOT_CONVERGED (-100) /* no steady state within the windows */
 #define OT_NO_MEMORY (-101)
 #define OT_BAD_TREE (-102)      /* inconsistent arrays, an index out of range */
@@ -124,6 +130,13 @@ enum {
 #define OT_NONFINITE (-106)     /* a SET value or its gradient isn't finite */
 #define OT_POP_EMPTY (-107)
 #define OT_TAPE_TOO_LARGE (-108) /* one op's adjoint tape alone exceeds max_tape_bytes */
+/* Events (events.h). */
+#define OT_EVENT_CASCADE (-110)  /* more than OT_MAX_INSTANT executions at one instant */
+#define OT_EVENT_LIMIT (-111)    /* more than OT_MAX_EVENTS executions in one integration */
+#define OT_EVENT_VALUE (-112)    /* a delay < 0 or not finite, an assigned value not finite */
+#define OT_EVENT_GRAZING (-113)  /* derivatives: the trigger is tangent to zero (reserved) */
+#define OT_EVENT_TIED (-114)     /* derivatives: dependent simultaneous events (reserved) */
+#define OT_EVENT_STEADY (-115)   /* adjoint of a steady state with events (reserved) */
 #define OT_ABORTED (-199)       /* internal: a sink returned nonzero */
 
 /* ------------------------------------------------------------------ */
@@ -142,6 +155,57 @@ typedef struct {
  * and dtheta = -lam^T df/dp over all n_pars parameters. */
 typedef void (*OtVjpFn)(int n, double t, double *x, double *lam, double *p, double *dlam,
                         double *dtheta);
+
+/* Event flags. */
+#define OT_EV_RISING 1        /* fires when the trigger turns positive */
+#define OT_EV_FALLING 2       /* fires when it turns negative; both bits: either way */
+#define OT_EV_ONCE 4          /* fires once per run */
+#define OT_EV_INITIAL 8       /* fires at a run's first integration if its condition holds */
+#define OT_EV_NOT_PERSISTENT 16 /* a queued execution is cancelled when the condition turns false */
+#define OT_EV_AT_EXECUTION 32 /* the assigned values are computed at execution, not at the trigger */
+#define OT_EV_PRIORITY 64     /* priority's output is used (else: after all with a priority) */
+#define OT_EV_DELAYED 128     /* delay's output is used */
+/* Root flags. */
+#define OT_ROOT_TIME 1 /* affine in time, reads no state: solved exactly, a stop time */
+#define OT_ROOT_STEP 2 /* piecewise constant (a relation the host couldn't split): bisection */
+
+/*
+ * The events of a model. Every function is a DerivedFn, fn(n_y, t, x, out, p); a grad writes
+ * per output [d/dx (n_y), d/dp (n_pars)], a _dt the partial derivative by time. The gradients
+ * may be NULL: runs of values need none, and derivatives aren't supported yet.
+ *
+ * trigger decides *whether* an event fires: its sign changes in the event's direction (0 is no
+ * sign, so a boolean trigger is lowered to -1 / 1). The roots only say *where* to look: a
+ * trigger built of min / max / and / or has one per relation, any other is its own root. A sign
+ * change of a trigger without one of its roots is missed. condition (nonzero: true) is the exact
+ * boolean form used for state checks: initial-time events, chaining, cancellation.
+ */
+typedef struct {
+  int n_events;
+  const int *flags; /* OT_EV_* per event, in declaration order */
+  int n_roots;
+  const int *root_event; /* owner of each root */
+  const int *root_flags; /* OT_ROOT_* */
+  OtValueFn root;        /* n_roots outputs */
+  DerivedFn root_dt;
+  OtValueFn trigger; /* n_events outputs */
+  DerivedFn trigger_dt;
+  DerivedFn condition; /* n_events outputs */
+  OtValueFn delay;     /* n_events outputs; NULL if no event is delayed */
+  DerivedFn delay_dt;
+  DerivedFn priority; /* n_events outputs; NULL if no event has one */
+  /* Event e assigns target[k] = output k for assign_start[e] <= k < assign_start[e + 1]; a
+   * target below n_y is a variable, else parameter target - n_y. The values of one event are
+   * applied together: the host inlines an assignment that reads an earlier one's result. */
+  const int *assign_start; /* n_events + 1 */
+  const int *target;
+  OtValueFn assign; /* assign_start[n_events] outputs */
+  DerivedFn assign_dt;
+  /* What event e reads (its x and p slots, numbered as target), for derivatives of
+   * simultaneous events: reads[reads_start[e] .. reads_start[e + 1]). May be NULL. */
+  const int *reads_start;
+  const int *reads;
+} OtEvents;
 
 /* One model structure: everything the executor calls. Borrowed, never freed by ot_run. */
 typedef struct {
@@ -172,6 +236,9 @@ typedef struct {
   /* ∂(derived)/∂t at fixed x and p, n_derived outputs; NULL: no derived value reads time.
    * ot_backward needs it where op_tau's dO isn't 0 (it can't tell that it is missing). */
   DerivedFn derived_dt;
+  /* NULL: no events. Values only for now: n_wrt > 0, taped runs and sink->traj are
+   * OT_UNSUPPORTED with a model that has events (events.h has the rules). */
+  const OtEvents *events;
 } OtModel;
 
 /* ------------------------------------------------------------------ */
@@ -324,6 +391,9 @@ int ot_model_set_vjp(int handle, intptr_t vjp);
 /* Sets d(derived)/dt at fixed x, p (a DerivedFn, n_derived outputs; ABI 14), 0: no derived
  * value reads time, directly or through other derived values. 0, or -1 for no handle. */
 int ot_model_set_derived_dt(int handle, intptr_t derived_dt);
+/* Sets a handle's events (ABI 17), copying the arrays; NULL or n_events = 0 removes them. 0, -1
+ * for no handle or out of memory, -2 invalid arguments. Not while a run uses the handle. */
+int ot_model_set_events(int handle, const OtEvents *events);
 /* Frees a handle (its slot is reused). 0, or -1 if it isn't one. */
 int ot_model_remove(int handle);
 void ot_model_clear(void);

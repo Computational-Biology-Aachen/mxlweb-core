@@ -41,7 +41,8 @@
 #define DA_REUSE_JACOBIAN 1 /* RADAU5's tuned Jacobian reuse (mxn_radau's reuse_jacobian) */
 #define DA_FORWARD_JAC 2    /* the forward solver uses jac instead of finite differences */
 
-/* da_forward / da_backward status codes, besides the solver's negative IDID. */
+/* da_forward / da_backward status codes, besides the solver's negative IDID and
+ * MXS_INTERRUPTED (interrupt.h). */
 #define DA_NO_MEMORY (-1001)
 #define DA_NOT_FINITE (-1002)
 #define DA_TAPE_TOO_LARGE (-1003)
@@ -92,7 +93,7 @@ int da_backward(DaTape *tape, intptr_t adjoint, intptr_t derived_grad, int n_the
  * out_pred. With the recorded parameters this reproduces da_forward's
  * predictions up to its Newton tolerance; da_backward's gradient is the
  * exact derivative of this function. For tests and gradient checks.
- * Returns 0, DA_SINGULAR if a Newton iteration fails, or another DA_* code.
+ * Returns 0, DA_SINGULAR if a Newton iteration fails, MXS_INTERRUPTED or another DA_* code.
  */
 int da_replay(const DaTape *tape, const double *seg_pars, const double *y0, double *out_pred);
 

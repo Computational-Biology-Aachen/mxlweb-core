@@ -40,6 +40,7 @@
  */
 #include "discrete_adjoint.h"
 #include "finite_jacobian.h"
+#include "interrupt.h"
 
 #include "f2c.h"
 #include "lsoda.h"
@@ -389,6 +390,11 @@ static int rd_solout(integer *nr, doublereal *xold, doublereal *x, doublereal *y
   DaTape *T = R.T;
   const int n = (int)*n_;
   *irtrn = 1;
+  if (mxs_interrupt) {
+    R.status = MXS_INTERRUPTED;
+    *irtrn = -1;
+    return 0;
+  }
   if (*nr < 2) {
     /* The initial point: only t = 0 can be recorded here, a segment's
      * start point belongs to the previous segment. */
@@ -648,6 +654,7 @@ static int ls_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
     memset(&S, 0, sizeof(S));
     S.tape = &NT_HOOKS;
     S.conit_scale = newton_scale;
+    S.interrupt = &mxs_interrupt; /* ITASK = 1: many steps per call */
     int itask = 1, istate = 1, iopt = 1;
     R.seg = g;
     R.pars = T->seg_pars + (size_t)g * (size_t)T->n_pars;
@@ -660,6 +667,7 @@ static int ls_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
               iwork, liw, (options & DA_FORWARD_JAC) ? ls_jac : NULL,
               (options & DA_FORWARD_JAC) ? 1 : 2, &S);
         if (istate > 0 && iwork[10] > nmax) istate = -1; /* IWORK(11): steps so far */
+        if (mxs_interrupt) istate = MXS_INTERRUPTED;
         if (istate < 0) {
           status = istate;
           break;
@@ -700,6 +708,7 @@ static int cv_rhs(sunrealtype t, N_Vector y, N_Vector dydt, void *user_data) {
   (void)user_data;
   int n = (int)N_VGetLength(y);
   double *f = N_VGetArrayPointer(dydt);
+  if (mxs_interrupt) return -1; /* unrecoverable: CV_NORMAL takes many steps per call */
   R.T->model(n, t, N_VGetArrayPointer(y), f, R.pars);
   for (int i = 0; i < n; i++) {
     if (!isfinite(f[i])) return 1; /* recoverable: CVODE retries with a smaller step */
@@ -787,6 +796,7 @@ static int cv_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
         }
         CVodeSetMaxNumSteps(mem, nmax - steps_before - steps);
         flag = CVode(mem, tout, v, &tret, CV_NORMAL);
+        if (mxs_interrupt) flag = MXS_INTERRUPTED;
         if (flag < 0) break;
         t = tout;
       }
@@ -1095,6 +1105,10 @@ static int rd_backward(const DaTape *T, DaBack *B, const double *cotangent, doub
   int status = (w && dense && zbar && M && J && ip) ? 0 : DA_NO_MEMORY;
   int j = T->n_points - 1;
   for (int s = T->n_steps - 1; status == 0 && s >= 0; s--) {
+    if (mxs_interrupt) {
+      status = MXS_INTERRUPTED;
+      break;
+    }
     memset(zbar, 0, (size_t)n3 * sizeof(double));
     memset(dense, 0, (size_t)n * sizeof(double));
     const double *rec = T->steps + (size_t)s * (size_t)T->rec;
@@ -1141,6 +1155,10 @@ static int nt_backward(const DaTape *T, DaBack *B, const double *cotangent, doub
   int ab_nonzero = 0;
 #define ZB(k) (Zb + (size_t)(k) * (size_t)n)
   for (int o = T->n_ops - 1; status == 0 && o >= 0; o--) {
+    if (mxs_interrupt) {
+      status = MXS_INTERRUPTED;
+      break;
+    }
     const double *op = T->ops + T->op_off[o];
     const int code = (int)op[0];
     const double *a = op + 1;
@@ -1430,6 +1448,10 @@ static int rd_replay(const DaTape *T, const double *seg_pars, const double *y0,
   int status = (steps && y && M && J && G && F && stage && ip) ? 0 : DA_NO_MEMORY;
   if (status == 0 && bytes > 0) memcpy(steps, T->steps, bytes);
   for (int s = 0; status == 0 && s < T->n_steps; s++) {
+    if (mxs_interrupt) {
+      status = MXS_INTERRUPTED;
+      break;
+    }
     double *rec = steps + (size_t)s * (size_t)T->rec;
     const double *pars = seg_pars + (size_t)T->step_seg[s] * (size_t)T->n_pars;
     status = rd_replay_step(T, rec, y, pars, M, J, G, F, stage, ip);
@@ -1478,6 +1500,10 @@ static int nt_replay(const DaTape *T, const double *seg_pars, const double *y0,
   int status = (Z && tmp && acor && carry && y && f && G && M && J && ip) ? 0 : DA_NO_MEMORY;
 #define ZC(k) (Z + (size_t)(k) * (size_t)n)
   for (int o = 0; status == 0 && o < T->n_ops; o++) {
+    if (mxs_interrupt) {
+      status = MXS_INTERRUPTED;
+      break;
+    }
     const double *op = T->ops + T->op_off[o];
     const int code = (int)op[0];
     const double *a = op + 1;
