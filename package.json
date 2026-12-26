@@ -120,7 +120,7 @@
     "@computational-biology-aachen/design": "*",
     "chart.js": ">=4.5.0",
     "papaparse": "^5.7.2",
-    "svelte": ">=5.61.1"
+    "svelte": ">=5.63.0"
   },
   "peerDependenciesMeta": {
     "@computational-biology-aachen/design": {
@@ -144,16 +144,16 @@
     "@types/papaparse": "^5.5.3",
     "eslint": ">=10.15.0",
     "eslint-config-prettier": ">=10.2.0",
-    "globals": ">=17.15.0",
+    "globals": ">=17.15.1",
     "jsdom": "^31.3.0",
     "papaparse": "^5.7.2",
     "prettier": ">=3.10.3",
     "pyodide": "^314.0.8",
-    "svelte": ">=5.61.1",
-    "svelte-check": ">=4.8.1",
+    "svelte": ">=5.63.0",
+    "svelte-check": ">=4.8.2",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
-    "typescript-eslint": ">=8.76.0",
+    "typescript-eslint": ">=8.77.0",
     "vitest": "^4.1.11",
     "wat-compiler": "^1.1.1"
   }
