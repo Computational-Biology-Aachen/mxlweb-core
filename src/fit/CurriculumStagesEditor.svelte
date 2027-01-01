@@ -368,6 +368,7 @@
           type="button"
           class="split-button"
           title="Split this stage"
+          aria-label="Split stage {seg.index + 1}"
           onclick={(e) => onSplitClick(e, seg)}>+</button
         >
         <div
@@ -423,6 +424,7 @@
           aria-valuemin="0"
           aria-valuemax={tEnd}
           aria-valuenow={stage.cutoffT}
+          aria-valuetext="t={fmtTime(stage.cutoffT)}"
           onpointerdown={(e) => startDividerDrag(e, i)}
           onkeydown={(e) => onDividerKeydown(e, i)}
         >
@@ -432,6 +434,7 @@
           type="button"
           class="remove-button"
           title="Remove this cutoff"
+          aria-label="Remove stage {i + 1} cutoff"
           onclick={(e) => {
             e.stopPropagation();
             removeDivider(i);
@@ -584,6 +587,13 @@
   .split-button:focus-visible {
     opacity: 1;
   }
+  /* Hover-revealed controls stay visible where there is no hover (touch). */
+  @media (hover: none) {
+    .split-button,
+    .remove-button {
+      opacity: 1;
+    }
+  }
 
   .divider {
     display: flex;
@@ -617,7 +627,7 @@
     position: absolute;
     top: -0.9rem;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-    border: 2px solid white;
+    border: 2px solid var(--color-surface, white);
     border-radius: var(--radius-lg);
     background: var(--color-accent);
     width: 0.9rem;

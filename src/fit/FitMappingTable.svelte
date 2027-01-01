@@ -148,7 +148,7 @@
     font-size: 0.875rem;
   }
   th {
-    background-color: #e5e7eb;
+    background-color: var(--color-border, #e5e7eb);
     font-weight: var(--weight-bold);
     font-size: 0.7rem;
     text-transform: uppercase;

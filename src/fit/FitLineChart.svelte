@@ -313,13 +313,13 @@
 
   .loading-container p {
     margin: 0;
-    color: rgba(0, 0, 0, 0.6);
+    color: var(--color-text-muted, rgba(0, 0, 0, 0.6));
     font-size: 0.95rem;
   }
 
   .spinner {
     animation: spin 1s linear infinite;
-    border: 3px solid rgba(0, 0, 0, 0.1);
+    border: 3px solid var(--color-overlay, rgba(0, 0, 0, 0.1));
     border-top-color: currentColor;
     border-radius: var(--radius-full);
     width: 40px;
