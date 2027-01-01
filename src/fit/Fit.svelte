@@ -136,6 +136,7 @@
      * pages. Applied once, when the popover is created. */
     preset?: FitPreset;
   } = $props();
+  const uid = $props.id();
 
   // Every field below is this popover's own transient config — fitting is
   // never persisted (not in .mxl.json, no localStorage/URL) and this popover
@@ -1918,9 +1919,12 @@
         </thead>
         <tbody>
           <tr hidden={joint}>
-            <td>Fit backend</td>
+            <td><label for="{uid}-backend">Fit backend</label></td>
             <td>
-              <select bind:value={backendChoice}>
+              <select
+                id="{uid}-backend"
+                bind:value={backendChoice}
+              >
                 <option value="lm">Levenberg-Marquardt</option>
                 <option value="lm-jacobian"
                   >Levenberg-Marquardt (analytic Jacobian)</option
@@ -1930,9 +1934,10 @@
             </td>
           </tr>
           <tr>
-            <td>Function evaluations per progress update</td>
+            <td><label for="{uid}-progress">Function evaluations per progress update</label></td>
             <td>
               <input
+                id="{uid}-progress"
                 type="number"
                 step="any"
                 bind:value={progressUpdateInterval}
@@ -1940,9 +1945,10 @@
             </td>
           </tr>
           <tr>
-            <td>Maximum total function evaluations</td>
+            <td><label for="{uid}-maxfev">Maximum total function evaluations</label></td>
             <td>
               <input
+                id="{uid}-maxfev"
                 type="number"
                 step="any"
                 bind:value={maxFunctionEvaluations}
@@ -1950,9 +1956,10 @@
             </td>
           </tr>
           <tr>
-            <td>Stop once residual norm reaches</td>
+            <td><label for="{uid}-target">Stop once residual norm reaches</label></td>
             <td>
               <input
+                id="{uid}-target"
                 type="number"
                 step="any"
                 bind:value={targetResidualNorm}
@@ -1963,10 +1970,11 @@
             <tr>
               <td
                 title="A condition counts as steady once ‖dy/dt‖ / max(‖y‖, 1) drops below this"
-                >Steady-state tolerance</td
+                ><label for="{uid}-sstol">Steady-state tolerance</label></td
               >
               <td>
                 <input
+                  id="{uid}-sstol"
                   type="number"
                   step="any"
                   min="0"
@@ -1977,10 +1985,11 @@
             <tr>
               <td
                 title="A condition that hasn't reached steady state by this time counts as a failed simulation"
-                >Steady-state max. time</td
+                ><label for="{uid}-sstmax">Steady-state max. time</label></td
               >
               <td>
                 <input
+                  id="{uid}-sstmax"
                   type="number"
                   step="any"
                   min="0"
@@ -1991,9 +2000,10 @@
           {/if}
           {#if mode === "ensemble"}
             <tr>
-              <td>Ensemble size</td>
+              <td><label for="{uid}-ensemble">Ensemble size</label></td>
               <td>
                 <input
+                  id="{uid}-ensemble"
                   type="number"
                   step="1"
                   min="1"
@@ -2007,9 +2017,10 @@
               </td>
             </tr>
             <tr>
-              <td>Random seed</td>
+              <td><label for="{uid}-seed">Random seed</label></td>
               <td>
                 <input
+                  id="{uid}-seed"
                   type="number"
                   step="1"
                   value={ensembleSeed}
@@ -2028,9 +2039,10 @@
               </td>
             </tr>
             <tr>
-              <td>Filter residual outliers</td>
+              <td><label for="{uid}-outliers">Filter residual outliers</label></td>
               <td>
                 <input
+                  id="{uid}-outliers"
                   type="checkbox"
                   checked={filterOutliers}
                   onchange={(e) =>
@@ -2166,11 +2178,13 @@
       </thead>
       <tbody>
         {#each paramRows as row (row.id)}
+          {@const name = model.getDisplayNames().get(row.id) ?? row.id}
           <tr class:not-fitted={!row.fit}>
-            <td>{model.getDisplayNames().get(row.id) ?? row.id}</td>
+            <td>{name}</td>
             <td>
               <input
                 type="checkbox"
+                aria-label="Fit {name}"
                 checked={row.fit}
                 onchange={(e) =>
                   updateParamRow(row.id, {
@@ -2181,6 +2195,7 @@
             <td>
               <input
                 type="checkbox"
+                aria-label="Log-space {name}"
                 checked={row.logSpace}
                 disabled={!row.fit}
                 title={row.fit
@@ -2630,7 +2645,7 @@
     appearance: none;
     border: 0 solid;
     border-radius: var(--radius-full, 999px);
-    background: #e5e7eb;
+    background: var(--color-border, #e5e7eb);
     width: 100%;
     height: 0.5rem;
     overflow: clip;
@@ -2666,7 +2681,7 @@
     font-size: 0.875rem;
   }
   th {
-    background-color: #e5e7eb;
+    background-color: var(--color-border, #e5e7eb);
     font-weight: var(--weight-bold);
     font-size: 0.7rem;
     text-transform: uppercase;
